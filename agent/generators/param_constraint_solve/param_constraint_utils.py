@@ -21,12 +21,14 @@ from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.common_utils.logger_util import LazyLogger
 from agent.generators.data_definition.constants import ParamModelConfig, DataMatchMap
-from agent.generators.data_definition.param_models_def import ParameterPropertyData, ParamRangeValueType
+from agent.generators.data_definition.param_models_def import ParameterPropertyData, ParamRangeValueType, \
+    ParamShapeRoleRules
 from agent.generators.operator_param_combine.combination_result_generator.constraint.remover import \
     remove_missing_param_exprs
 from agent.generators.operator_param_combine.generate_combination_input.combination_constraint_generate import \
     CombinationConstraintGenerate
 from agent.generators.operator_param_models.case_generate import CaseGenerate
+from agent.generators.operator_param_models.param_shape_models import ParamShapeModel
 from agent.generators.param_constraint_solve.customize_expression_solver_utils import CustomizeConstraintPatch
 from agent.generators.param_constraint_solve.case_expr_evaluator import build_namespace, eval_constraint
 from agent.generators.param_constraint_solve.z3_expression_solver_utils import (
@@ -1416,6 +1418,67 @@ class ParamConstraintUtils(CommonDispatcher):
         else:
             constraint_exprs.extend(length_static_value_expr_list)
 
+    def _shape_dim_cap_exempt_params(self, builder: Z3ConstraintBuilder, constraints) -> set:
+        """找出不加"65535"限制的 tensor 参数。
+
+        只有从词表类参数出发的才不加限制：
+        一是按参数名查到的 shape 候选池在 SHAPE_DIM_CAP_EXEMPT_POOLS 里（如词表大小池，本身就有 100000、150000 这样的值）；
+        二是和这类参数整个 shape 相等（``X.shape == Y.shape``）的参数，两者的维必须相同，限制它就等于限制了前者。
+        两个都是普通参数的 ``X.shape == Y.shape`` 不在此列，两边都照常限制。
+        """
+        # 候选池按参数名查：优先复用组合阶段建好的模型，没有就新建一个
+        shape_model = (getattr(getattr(self, "case_generate_instance", None), "param_shape_instance", None)
+                       or ParamShapeModel(self.operator_name))
+        tensors = {name for name, var in builder.var_map.items()
+                   if getattr(var, "type", None) in ("tensor", "tensor_list")}
+        exempt = {name for name in tensors
+                  if shape_model.get_strategy_pool(ParamShapeRoleRules.TYPICAL.value, name)[2]
+                  in ParamModelConfig.SHAPE_DIM_CAP_EXEMPT_POOLS}
+        partners = defaultdict(set)
+        for constraint in constraints or []:
+            expr = getattr(constraint, "expr", None)
+            if not isinstance(expr, str) or not expr.strip():
+                continue
+            try:
+                replaced = ExpressionPreprocessor.apply_keyword_replace(expr)
+                if not ExpressionPreprocessor.validate_expression(replaced, self._expr_param_names):
+                    continue
+                tree = ExpressionPreprocessor.parse_expression(replaced, self._expr_param_names)
+            except Exception:  # noqa: BLE001 表达式解析失败就跳过这条
+                continue
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.Eq)):
+                    continue
+                names = [operand.value.id for operand in [node.left, *node.comparators]
+                         if isinstance(operand, ast.Attribute) and operand.attr == "shape"
+                         and isinstance(operand.value, ast.Name) and operand.value.id in tensors]
+                for name in names:
+                    partners[name].update(names)
+        stack = list(exempt)
+        while stack:
+            for name in partners.get(stack.pop(), ()):
+                if name not in exempt:
+                    exempt.add(name)
+                    stack.append(name)
+        if exempt:
+            logger.info(f"[DimCap] tensor params without 65535 cap (exempt pool / shape-equal partners) "
+                        f": '{sorted(exempt)}'")
+        return exempt
+
+    def build_shape_dim_cap_constraint(self, constraint_exprs: List[str], builder: Z3ConstraintBuilder,
+                                       exempt_params: set) -> None:
+        """给每个 tensor 加一条"所有维都不超过 65535"的求解条件。
+
+        候选池给出的初值本来不超过 65535，但初值和文档约束冲突被丢弃后，Z3 会重新取值，可能取到接近 1 亿。
+        这条条件只在和文档约束冲突时才丢弃，所以文档要求某一维更大时仍然按文档取值。
+        每个 tensor 只写一条 all(...)、不按维拆开：按维拆开在高维算子上条件数太多，会明显拖慢求解。
+        """
+        cap = ParamModelConfig.TENSOR_SHAPE_MAX_VALUE
+        constraint_exprs.extend(
+            f"all(d <= {cap} for d in {name}.shape)"
+            for name, var in builder.var_map.items()
+            if getattr(var, "type", None) in ("tensor", "tensor_list") and name not in exempt_params)
+
     def set_param_is_present(self, builder: Z3ConstraintBuilder):
         """
         设置求解器中is_present的取值，因为在组合生成阶段，已根据allowed_range_value和部分is_None表达式，预处理参数的is_present取值，
@@ -1949,6 +2012,10 @@ class ParamConstraintUtils(CommonDispatcher):
         # 同理：约束推出的列表长度上限也必须硬断言，否则 range(len(p)) / sum() 的展开窗口会大于实际可达长度，原不等式被悄悄削弱
         domain_static.extend(getattr(self, "_len_hard_exprs", None) or [])
         self.build_param_length_constraint(all_static, builder, check=False)
+        # 每个 tensor"所有维 <= 65535"的求解条件，放在初值之后：冲突时先丢初值，后丢它
+        self.build_shape_dim_cap_constraint(
+            all_static, builder,
+            self._shape_dim_cap_exempt_params(builder, constraint_after_solve_no))
 
         # 文档声明的标量取值域（allowed_range_value enum/range）是硬约束：在偏好
         # 消解之前永久断言。旧实现把它与 dtype/长度等偏好静态同权重送入

@@ -7,6 +7,7 @@
 """
 import ast
 import json
+import math
 import os
 import random
 from typing import Dict, List
@@ -167,6 +168,11 @@ class CaseGenerate:
             if param_type in ParamModelConfig.TENSOR_ATK_TYPE:
                 param_shape = self.generate_param_shape(param_name, param_attributes.shape_property.dim_count,
                                                         param_attributes.shape_property.dim_value_profile)
+                if param_type == "tensors" and isinstance(param_length, int) and param_length > 1:
+                    # tensorList 元素总数 = 单张乘积 × 张数，不能超过 TENSOR_LIST_TOTAL_ELEMENT_LIMIT。
+                    # 初值阶段就把张数压下来，否则初值和 Z3 里的总量限制冲突，求解时要逐个丢弃初值重检
+                    param_length = min(param_length, max(
+                        1, ParamModelConfig.TENSOR_LIST_TOTAL_ELEMENT_LIMIT // math.prod(param_shape)))
                 param_range = self.generate_param_range(param_name, param_attributes.range_value_profile, param_dtype,
                                                         param_shape)
                 input_case_config = InputCaseConfig(name=param_name, type=param_type, dtype=param_dtype,

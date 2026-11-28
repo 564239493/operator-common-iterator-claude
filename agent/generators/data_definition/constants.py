@@ -42,6 +42,10 @@ class ParamModelConfig:
     TENSOR_SHAPE_MIN_VALUE = 1
     # tensor中所有元素个数上限，即shape中所有元素的乘积
     TENSOR_TENSOR_ELEMENT_LIMIT = 100_000_000
+    # tensorList元素总数上限 = 单个tensor的shape乘积 × 张量个数
+    TENSOR_LIST_TOTAL_ELEMENT_LIMIT = 2_500_000_000
+    # 不被 TENSOR_SHAPE_MAX_VALUE 单维限制的 shape 候选池
+    SHAPE_DIM_CAP_EXEMPT_POOLS = ["vocab_size"]
     # tensor shape数据模型中用于区分高维和低维的边界，小于此值为低维矩阵，对应shape建模配置文件中的small_integers，
     # 否则为高维矩阵，对应配置文件中的high_dimensional_shape
     TENSOR_HIGH_DIMENSION_BOUNDARY = 4

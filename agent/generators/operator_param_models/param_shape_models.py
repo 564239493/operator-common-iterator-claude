@@ -176,7 +176,8 @@ class ParamShapeModel(CommonDispatcher):
         确保所有典型的、高频使用的、已知的边界值（如 Llama 的标准参数）在测试初期被 100% 覆盖。
         阶段二：高斯模糊。当取遍典型值时，算法自动切换为基于池子分布特征的 高斯分布采样。以池子的最小/最大值为区间，
         生成正态分布的随机整数，探索非标准维度。分布参数遵循"3σ"  准则覆盖池定义的范围
-        同时对选择的d_k的上下限做处理：choose_shape_value = Clip(d_k, 1. 65535)
+        同时对选择的d_k的上下限做处理：choose_shape_value = Clip(d_k, 1. 65535)；
+        豁免池（SHAPE_DIM_CAP_EXEMPT_POOLS，如 vocab_size）里的值本身就是合法大维度，不做截断
         :param param_name: 参数名称，用于统计当前该参数shape取值已生成次数，即k
         :param pool_name: 候选池的名称
         :param strategy_pool: 策略对应的shape取值候选池
@@ -184,12 +185,17 @@ class ParamShapeModel(CommonDispatcher):
         """
         if not strategy_pool:
             return ParamModelConfig.TENSOR_SHAPE_MIN_VALUE
+        dim_cap = (None if pool_name in ParamModelConfig.SHAPE_DIM_CAP_EXEMPT_POOLS
+                   else ParamModelConfig.TENSOR_SHAPE_MAX_VALUE)
+
+        def _clip(value):
+            value = max(ParamModelConfig.TENSOR_SHAPE_MIN_VALUE, value)
+            return min(value, dim_cap) if dim_cap is not None else value
+
         param_choose_count = self.param_counter.get(param_name, {}).get(pool_name, 0)
         # 阶段一
         if param_choose_count < len(strategy_pool):
-            shape_value = max(ParamModelConfig.TENSOR_SHAPE_MIN_VALUE,
-                              min(strategy_pool[param_choose_count], ParamModelConfig.TENSOR_SHAPE_MAX_VALUE))
-            return shape_value
+            return _clip(strategy_pool[param_choose_count])
         # 阶段二
         min_pool_value = min(strategy_pool)
         max_pook_value = max(strategy_pool)
@@ -199,9 +205,7 @@ class ParamShapeModel(CommonDispatcher):
         normal_distribution_sigma = (max_pook_value - min_pool_value) / 6.0
         normal_distribution_random_value = random.gauss(normal_distribution_mu, normal_distribution_sigma)
         random_shape_value = int(round(normal_distribution_random_value))
-        shape_value = max(ParamModelConfig.TENSOR_SHAPE_MIN_VALUE,
-                          min(random_shape_value, ParamModelConfig.TENSOR_SHAPE_MAX_VALUE))
-        return shape_value
+        return _clip(random_shape_value)
 
     def fill_shape_safely(self, shape_list, indices_to_index, pool_name: str, pool, param_name=None):
         """
