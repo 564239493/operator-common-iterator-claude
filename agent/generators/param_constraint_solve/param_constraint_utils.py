@@ -31,6 +31,11 @@ from agent.generators.operator_param_models.case_generate import CaseGenerate
 from agent.generators.operator_param_models.param_shape_models import ParamShapeModel
 from agent.generators.param_constraint_solve.customize_expression_solver_utils import CustomizeConstraintPatch
 from agent.generators.param_constraint_solve.case_expr_evaluator import build_namespace, eval_constraint
+from agent.generators.param_constraint_solve.static_prefilter import (
+    run_static_prefilter,
+    static_prefilter_enabled,
+    static_prefilter_repair_enabled,
+)
 from agent.generators.param_constraint_solve.z3_expression_solver_utils import (
     Z3ConstraintBuilder,
     ASTtoZ3Converter,
@@ -2045,6 +2050,20 @@ class ParamConstraintUtils(CommonDispatcher):
                 logger.error(
                     f"hard domain static assert failed, expr : '{domain_expr}', "
                     f"err msg : '{str(e)}'")
+
+        # 确定性预检。进 Z3 冲突消解之前，先用 Python 把采样值代入文档约束逐条求值，按固定顺序摘掉必然冲突的软静态
+        # 修复优先（STATIC_PREFILTER_REPAIR）开启时，本该摘的软静态先就地修复并写回采样值。
+        if all_static and static_prefilter_enabled():
+            all_static = run_static_prefilter(
+                operator_name=self.operator_name,
+                case_input_map=self.case_input_map,
+                constraint_exprs=expr_list + [d for d in domain_static if d and d.strip()],
+                static_exprs=all_static,
+                output_params=set(getattr(self.operator_rule_data, "outputs", None) or {}),
+                derived_params=self._detect_derived_params(
+                    self.inter_param_constraints, set(self.case_input_map.keys())),
+                param_names=self._expr_param_names,
+                repair=static_prefilter_repair_enabled()).static_exprs
 
         if all_static:
             self.choice_no_conflicts_expr_core(builder=builder, param_union_expr=expr_list,
