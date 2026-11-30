@@ -23,6 +23,12 @@ description: 根据 analysis.json 的所有约束类失败簇，对复制后的 
    未触及语义来源的条目必须原样保留；新增条目必须带该字段（新引用文档条款的行号，
    从 `inputs/` 快照核实）；修改条目表达式但来源条款不变时保持原值，引用了新条款时
    追加/更正对应行号。
+4b. `allowed_range_value.src_text` 以 `fallback_range:` 开头的条目，不是文档摘录，是知识模块
+   `non_tensor_fallback_range` 给的建议取值范围。怎么处理：
+   - finding 没提到这个参数 → 原样保留；
+   - finding 说这个范围把文档允许的取值挡住了 → 先 skill 加载 `aclnn-non-tensor-fallback-range`，
+     按它 §何时用 的规则处理：优先把上下限放宽，让那个取值落在范围内；放不进去就删掉这条建议范围；
+   - 不管怎么改，`src_text` 都保持 `fallback_range:` 开头，不要改得像文档摘录。
 4. `before` 必须来自 `.pre_update`，`after` 必须来自更新后的 constraints；basis 必须可追溯。
 5. expected_effect 必须说明哪些失败 case 将被拒绝/修正，并检查代表性已通过 case 不被排除。
 6. 不允许空改、格式重写、无关数组重排或把特定失败 shape/value 写成黑名单。
