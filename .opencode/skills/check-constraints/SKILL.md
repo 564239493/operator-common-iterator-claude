@@ -87,6 +87,14 @@ Agent 对话的完整隔离禁令以 constraint-checker agent 定义为唯一权
    例外：`origin=param_pin` 的条目是用户在 PARAM PIN PROBE 里裁决的长度，
    `src_text` 记的是确认依据而非文档条款，本来就没有文档行号——不报 `src_txt_line`
    缺失，只核对它是否与文档约束、其它约束冲突（冲突照常记 blocking issue）。
+   例外：`allowed_range_value.src_text` 以 `fallback_range:` 开头的条目，是知识模块
+   `non_tensor_fallback_range` 给的建议取值范围（提取器写入），不是文档摘录——所以不要求有文档依据，
+   也不要按“无依据新增”记 issue。只核对下面四件事，任何一件不满足就记 issue（修复方式：放宽或删除）：
+   (1) 这个参数在文档里确实没有取值范围、枚举或固定值；
+   (2) 它不是“文档建议传入 2147483647 表示不限制”的参数（如 `preTokens`/`nextTokens`），
+       不是由多个值拼接组成的参数（如 `groupSize`），不是由框架传入的参数，也不是 NaN/Inf 替换值；
+   (3) 文档的示例值、建议值、默认值都落在这个范围内；
+   (4) 整型参数的上下限是整数。
 4. `validate_artifacts.py constraints` 通过只说明结构/确定性规则合法，不能替代本检查。
 5. 使用 read 显示的实际行号记录错误；`line` 必须指向当前约束中最直接的错误行。
 6. 第 2 轮起逐条复核原有 open/unfixed：已正确则 fixed，仍错误则 unfixed 并更新

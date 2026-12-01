@@ -173,6 +173,20 @@ skill 例外以 constraint-extractor agent 定义为唯一权威，此处不再�
      - `type.value=="aclDataType"` 时按 ACLNN 快照处理 dtype 与 enum；
        `type.value=="aclIntArray"` 时按 ACLNN 快照处理元素 dtype，不能把关联 Tensor
        dtype 误写给数组。
+     - 非张量参数的建议取值范围：必载清单含 `non_tensor_fallback_range` 时，对文档没给取值范围
+       （或只给单边不等式）、也没给枚举/固定值的非张量参数，这样处理：
+       1. skill 加载 `aclnn-non-tensor-fallback-range`，看参数名、「描述」、「使用说明」三处判断它属于哪一类
+          （名字相同但含义不同时，以描述为准）；
+       2. 对上了某一类，就写
+          `{"value": [[lo, hi]], "type": "range", "src_text": "fallback_range:<类id> <类名>"}`；
+          文档的单边不等式照旧写，两者并存；
+       3. 写之前逐条自检，任何一条不满足就不写（只写表达式）：
+          - 文档的示例值、建议值、默认值都落在这个范围内；
+          - 不是“文档建议传入 2147483647 表示不限制”的参数，不是由多个值拼接组成的参数，
+            不是由框架传入的参数；
+          - 上界不依赖其他参数（依赖的写成表达式）。
+       `src_text` 必须以 `fallback_range:` 开头，不要写成文档摘录的样子；必载清单里没有这个模块时，
+       不得出现这类条目。`extraction_provenance.json` 的 `modules_applied` 里列出本算子用到的类 id。
 6. 写入 `<iter-dir>/constraints.json` 与 `<iter-dir>/extraction_provenance.json`
    （provenance 格式见「必载知识协议」）。`constraints_in_parameters` 每平台列表中的
    每条约束条目必须带 `id` 字段：全局唯一、格式 `C-<NNN>`，按条目在文件中的出现

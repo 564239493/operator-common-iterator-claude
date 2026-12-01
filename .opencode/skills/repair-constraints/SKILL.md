@@ -22,6 +22,12 @@ description: 根据 constraint_check.json 对当前 constraints.json 做最小�
   （当前最大编号 +1，全局唯一）。
 - `src_txt_line`（文档快照行号数组）为溯源字段：修复保留原条目时原样保留，新增条目
   必须带该字段（从 `inputs/` 快照核实），来源条款不变时保持原值。
+- `allowed_range_value.src_text` 以 `fallback_range:` 开头的条目，不是文档摘录，是知识模块 `non_tensor_fallback_range` 给的建议取值范围（提取器写进来的）。
+  怎么处理：
+  - issue 没提到这个参数 → 不要动它；
+  - issue 说这个范围把文档允许的取值挡住了 → 先 skill 加载 `aclnn-non-tensor-fallback-range`，按它 §何时用 的规则处理：
+    优先把上下限放宽，让那个取值落在范围内；实在放不进去（说明这个参数本来就不该套建议范围）就把这条建议范围删掉；
+  - 不管怎么改，`src_text` 都保持 `fallback_range:` 开头，不要改得像文档摘录。
 - 关键字参数名（`keyword.iskeyword`，如 `from`）相关修复：表达式层使用 `<参数名>_`
   别名（如 `from_.range_value <= to.range_value`），`relation_params`、参数卡 key、`id`
   与执行层参数名仍用真实名 `from`；不得因参数名是关键字而继续降级 `description`。
