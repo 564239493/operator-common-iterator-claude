@@ -333,19 +333,50 @@ def test_repair_when_scalar_is_free_finds_nearest_dim_with_a_legal_divisor():
     assert cases["keyIn"].shape == [2, 65520]
 
 
-def test_repair_is_rejected_when_it_breaks_a_constraint_that_held(monkeypatch):
-    """回代会把另一条原先成立的约束弄坏，或让元素总数超限：不采纳，退回摘除。"""
+def test_repair_falls_back_to_next_candidate_when_first_is_rejected(monkeypatch):
+    """排第一的候选修不了（会弄坏原先成立的约束，或元素总数超限）就换下一个；都修不了才摘。"""
     cases = {"x": _case("x", shape=[16, 4]), "y": _case("y", shape=[4, 4])}
     statics = ["x.shape == [16, 4]", "y.shape == [4, 4]"]
+    # 输出 y 改成 x 的 shape 会弄坏 y.shape[0] == 4 → 改输入 x 去迁就 y
     result = _run(cases, ["y.shape == x.shape", "y.shape[0] == 4"], statics, outputs={"y"}, repair=True)
-    assert result.repaired == [] and result.static_exprs == ["x.shape == [16, 4]"]
-    assert cases["y"].shape == [4, 4]                         # 撤销了写回
+    assert result.dropped == [] and result.static_exprs == ["x.shape == [4, 4]", "y.shape == [4, 4]"]
+    assert result.stats["repaired"] == 1
 
     monkeypatch.setattr(ParamModelConfig, "TENSOR_TENSOR_ELEMENT_LIMIT", 100)
     cases = {"x": _case("x", shape=[16, 16]), "y": _case("y", shape=[1, 1])}
     result = _run(cases, ["y.shape == x.shape"], ["x.shape == [16, 16]", "y.shape == [1, 1]"],
                   outputs={"y"}, repair=True)
+    # y 改成 [16, 16] 是 256 个元素，超限 → 改成把 x 缩到 y
+    assert result.dropped == [] and result.static_exprs == ["x.shape == [1, 1]", "y.shape == [1, 1]"]
+
+    # 两侧都被别的约束钉死，谁都不能改 → 摘排第一的（输出 y）
+    cases = {"x": _case("x", shape=[16, 16]), "y": _case("y", shape=[1, 1])}
+    result = _run(cases, ["y.shape == x.shape", "y.shape[0] == 1", "x.shape[0] == 16"],
+                  ["x.shape == [16, 16]", "y.shape == [1, 1]"], outputs={"y"}, repair=True)
     assert result.repaired == [] and result.static_exprs == ["x.shape == [16, 16]"]
+
+
+def test_repair_check_is_per_conjunct():
+    """``A and B`` 整条为假时 A 是成立的。按整条记的话，修 B 把 A 弄坏查不出来，
+    同一个采样值会被来回改两次再被摘掉（真机运行里 positions.shape 65534→4096→2 就是这么来的）。"""
+    cases = {"p": _case("p", shape=[65534]), "a": _case("a", shape=[4096, 1]), "b": _case("b", shape=[2, 16])}
+    statics = ["p.shape == [65534]", "a.shape == [4096, 1]", "b.shape == [2, 16]"]
+    result = _run(cases, ["p.shape[-1] == a.shape[0] and p.shape[-1] == b.shape[0]"], statics, repair=True)
+    assert result.dropped == []
+    # 先把 p 改成 4096 满足 A；再满足 B 时 p 改成 2，A 被弄坏 → 改另一侧 a 把 A 修回来。一条不摘
+    assert result.static_exprs == ["p.shape == [2]", "a.shape == [2, 1]", "b.shape == [2, 16]"]
+    assert result.stats["repaired"] == 3
+
+
+def test_an_input_never_follows_an_output_and_the_element_limit_still_holds():
+    """p 是输出：p 改了把 A 弄坏时，不能反过来改输入 a 去迁就它；改 b 又会超过元素总数上限 → 摘 p。"""
+    cases = {"p": _case("p", shape=[65534]), "a": _case("a", shape=[4096, 1]), "b": _case("b", shape=[2, 65534])}
+    statics = ["p.shape == [65534]", "a.shape == [4096, 1]", "b.shape == [2, 65534]"]
+    result = _run(cases, ["p.shape[-1] == a.shape[0] and p.shape[-1] == b.shape[0]"], statics,
+                  outputs={"p"}, repair=True)
+    assert result.static_exprs == ["a.shape == [4096, 1]", "b.shape == [2, 65534]"]
+    assert cases["b"].shape == [2, 65534]                       # 超限的写回被撤销
+    assert cases["a"].shape == [4096, 1]
 
 
 def test_repair_switch(monkeypatch):
@@ -365,3 +396,110 @@ def test_repair_switch(monkeypatch):
     assert _run(cases, ["y.shape == x.shape"], statics, outputs={"y"}).static_exprs == ["x.shape == [16, 4]"]
     monkeypatch.setattr(GlobalConfig, "STATIC_PREFILTER_REPAIR", False)
     assert _run(cases, ["y.shape == x.shape"], statics, outputs={"y"}, repair=True).repaired
+
+
+# ---------------------------------------------------------------------------
+# 连带更新：照着 X 回代出来的采样值，X 变了要跟着变
+# ---------------------------------------------------------------------------
+
+
+def test_repair_cascades_to_a_shape_that_was_back_substituted():
+    """输出 y 先照着输入 x 改好；之后 x 自己要改，y 要跟着变，而不是让 x 的修改被判成「弄坏了 y」。"""
+    cases = {"x": _case("x", shape=[4096, 1]), "y": _case("y", shape=[4, 4])}
+    statics = ["x.shape == [4096, 1]", "y.shape == [4, 4]"]
+    result = _run(cases, ["y.shape == x.shape", "x.shape[1] % 16 == 0"], statics, outputs={"y"}, repair=True)
+    assert result.dropped == []
+    assert result.static_exprs == ["x.shape == [4096, 16]", "y.shape == [4096, 16]"]
+    assert cases["y"].shape == [4096, 16]
+
+
+def test_without_cascade_the_input_repair_is_rejected_and_both_get_dropped():
+    """只摘不修（关掉修复优先）时同样这组采样值：x、y 都要摘。对照用，说明连带更新保住了什么。"""
+    cases = {"x": _case("x", shape=[4096, 1]), "y": _case("y", shape=[4, 4])}
+    statics = ["x.shape == [4096, 1]", "y.shape == [4, 4]"]
+    result = _run(cases, ["y.shape == x.shape", "x.shape[1] % 16 == 0"], statics, outputs={"y"}, repair=False)
+    assert result.static_exprs == []
+
+
+def test_repair_cascade_follows_a_chain():
+    cases = {"x": _case("x", shape=[4096, 1]), "y": _case("y", shape=[4, 4]), "z": _case("z", shape=[2, 2])}
+    statics = ["x.shape == [4096, 1]", "y.shape == [4, 4]", "z.shape == [2, 2]"]
+    result = _run(cases, ["y.shape == x.shape", "z.shape == y.shape", "x.shape[1] % 16 == 0"], statics,
+                  outputs={"y", "z"}, repair=True)
+    assert result.dropped == []
+    assert result.static_exprs == ["x.shape == [4096, 16]", "y.shape == [4096, 16]", "z.shape == [4096, 16]"]
+
+
+def test_cascade_is_rejected_if_the_dependent_would_exceed_the_element_limit(monkeypatch):
+    """x 的第 0 维改大后，照它改过的 y 会超限 → 整次修复不采纳，两边都写回原值。"""
+    cases = {"x": _case("x", shape=[2, 4]), "y": _case("y", shape=[2, 1000])}
+    statics = ["x.shape == [2, 4]", "y.shape == [2, 1000]"]
+    result = _run(cases, ["y.shape[0] == x.shape[0]", "x.shape[0] % 4 == 0"], statics, outputs={"y"}, repair=True)
+    assert result.dropped == [] and result.static_exprs == ["x.shape == [4, 4]", "y.shape == [4, 1000]"]
+
+    monkeypatch.setattr(ParamModelConfig, "TENSOR_TENSOR_ELEMENT_LIMIT", 3000)
+    cases = {"x": _case("x", shape=[2, 4]), "y": _case("y", shape=[2, 1000])}
+    result = _run(cases, ["y.shape[0] == x.shape[0]", "x.shape[0] % 4 == 0"], statics, outputs={"y"}, repair=True)
+    assert result.static_exprs == ["y.shape == [2, 1000]"]          # x 修不了 → 摘 x；y 写回原值
+    assert cases["y"].shape == [2, 1000] and cases["x"].shape == [2, 4]
+
+
+def test_divisibility_repair_also_cascades():
+    """整除式就近改 keyIn.shape[1] 时，照它回代过的 out.shape 要跟着变。"""
+    cases = {"queryIn": _case("queryIn", dtype="fp32", shape=[8, 65536]),
+             "keyIn": _case("keyIn", dtype="fp32", shape=[2, 65534]),
+             "out": _case("out", dtype="fp32", shape=[4, 4]),
+             "headSize": _case("headSize", "attr", "int64")}
+    statics = ["queryIn.shape == [8, 65536]", "keyIn.shape == [2, 65534]", "out.shape == [4, 4]"]
+    result = _run(cases, ROPE_CONSTRAINTS + ["out.shape == keyIn.shape"], statics, outputs={"out"}, repair=True)
+    assert result.dropped == []
+    assert result.static_exprs == ["queryIn.shape == [8, 65536]", "keyIn.shape == [2, 65520]",
+                                  "out.shape == [2, 65520]"]
+
+
+# ---------------------------------------------------------------------------
+# 整 shape 修复改成不同维度数：原来的维度数意图一并摘掉
+# ---------------------------------------------------------------------------
+
+
+def test_whole_shape_repair_to_another_rank_drops_the_stale_rank_intent():
+    """输出 y 照输入 x 回代成 2 维后，``len(y.shape) == 1`` 已经不对：不摘的话 Z3 会把修好的 shape 和它
+    一起摘掉，修了等于白修（随机抽样 30 个算子：203 次整 shape 修复里 95 次如此，EluBackward 50 次）。"""
+    cases = {"x": _case("x", shape=[2, 3]), "y": _case("y", shape=[4])}
+    statics = ["x.shape == [2, 3]", "len(x.shape) == 2", "y.shape == [4]", "len(y.shape) == 1"]
+    result = _run(cases, ["y.shape == x.shape"], statics, outputs={"y"}, repair=True)
+    assert result.static_exprs == ["x.shape == [2, 3]", "len(x.shape) == 2", "y.shape == [2, 3]"]
+    assert _reasons(result) == {"len(y.shape) == 1": sp.REASON_RANK_FOLLOW}
+    assert result.stats["dropped_rank_follow"] == 1 and result.stats["kept"] == 3
+    assert cases["y"].shape == [2, 3]
+    # 维度数没变的整 shape 修复不碰维度数意图
+    cases = {"x": _case("x", shape=[2, 3]), "y": _case("y", shape=[4, 5])}
+    statics = ["x.shape == [2, 3]", "len(x.shape) == 2", "y.shape == [4, 5]", "len(y.shape) == 2"]
+    result = _run(cases, ["y.shape == x.shape"], statics, outputs={"y"}, repair=True)
+    assert result.dropped == []
+    assert result.static_exprs == ["x.shape == [2, 3]", "len(x.shape) == 2", "y.shape == [2, 3]", "len(y.shape) == 2"]
+
+
+def test_rank_intent_comes_back_when_the_shape_repair_is_rolled_back():
+    """两侧都被别的约束钉死、只能摘 shape 时：撤销要把维度数意图恢复——维度数还钉着，shape 交给 Z3。"""
+    cases = {"x": _case("x", shape=[2, 3]), "y": _case("y", shape=[4])}
+    statics = ["x.shape == [2, 3]", "len(x.shape) == 2", "y.shape == [4]", "len(y.shape) == 1"]
+    result = _run(cases, ["y.shape == x.shape", "y.shape[0] == 4", "x.shape[0] == 2"], statics,
+                  outputs={"y"}, repair=True)
+    assert result.repaired == []
+    assert result.static_exprs == ["x.shape == [2, 3]", "len(x.shape) == 2", "len(y.shape) == 1"]
+    assert _reasons(result) == {"y.shape == [4]": sp.REASON_NON_SEED}
+    assert cases["y"].shape == [4] and cases["x"].shape == [2, 3] and result.stats["dropped_rank_follow"] == 0
+
+
+def test_rank_intent_follows_a_cascaded_shape_too():
+    """y 先照 x 回代（维度数不变）；x 之后照 w 改成 3 维，y 连带跟着改成 3 维，y 的维度数意图也要摘。"""
+    cases = {"x": _case("x", shape=[2, 3]), "y": _case("y", shape=[4, 5]), "w": _case("w", shape=[5, 6, 7])}
+    statics = ["x.shape == [2, 3]", "len(x.shape) == 2", "y.shape == [4, 5]", "len(y.shape) == 2",
+               "w.shape == [5, 6, 7]", "len(w.shape) == 3"]
+    result = _run(cases, ["y.shape == x.shape", "x.shape == w.shape"], statics, outputs={"y"}, repair=True)
+    assert result.static_exprs == ["x.shape == [5, 6, 7]", "y.shape == [5, 6, 7]", "w.shape == [5, 6, 7]",
+                                   "len(w.shape) == 3"]
+    assert _reasons(result) == {"len(x.shape) == 2": sp.REASON_RANK_FOLLOW,
+                                "len(y.shape) == 2": sp.REASON_RANK_FOLLOW}
+    assert cases["y"].shape == [5, 6, 7] and result.stats["repaired"] == 3

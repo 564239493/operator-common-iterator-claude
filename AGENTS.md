@@ -206,6 +206,7 @@ opencode  # 启动 opencode
   日志 `[Unroll]` / `[Unroll-Range]` 只表示发生展开，不是报错。
 - `param_constraint_solve/static_prefilter.py` → 确定性预检（默认开启）：进 Z3 冲突消解（`choice_no_conflicts_expr_core`）之前， 
   用 Python 把文档约束在采样值上逐条求值，按固定顺序处理必然冲突的软静态；能就地修复的先修复（回代 / 就近重采样，值写回采样值），修不好才摘。
+  整 shape 修成不同维度数时，该参数原来的维度数意图（`len(x.shape) == N`）一并摘掉，撤销时恢复。
   只动软静态、不改文档约束；dtype/format 不摘；Python 判不了的一律不碰，仍由 Z3 兜底；预检自身出错原样放行（fail-open）。
   摘谁不再取决于 Z3 每轮返回的冲突核。
   开关 `GlobalConfig.STATIC_PREFILTER_ENABLED` / `STATIC_PREFILTER_REPAIR`，

@@ -21,6 +21,8 @@
       从当前值就近找一个使该式成立的值；整除式 ``A % S == 0`` 对自由的 S 无解时同理。
     每次修复都要过三道检查才采纳：触发约束成立、同一参数原先成立的约束不回退、张量元素总数不超限；
     同一条软静态最多修 2 次，防止两条约束来回拉锯。修复值写回采样值和软静态，Z3 拿到的是钉死的合法值。
+    整 shape 修成不同维度数时，该参数原来的维度数意图（``len(x.shape) == N``）一并摘掉，撤销时恢复：
+    留着就和修好的 shape 矛盾，Z3 会把两条一起摘掉，修了等于白修。
 
 不做什么
     - 不替换 choice_no_conflicts_expr_core：Python 判不了的冲突仍由它兜底。
@@ -68,6 +70,7 @@ REASON_SEED_SELF = "self-invalid-seed"
 REASON_NON_SEED = "conflict-non-seed"
 REASON_SEED = "conflict-seed"
 REASON_DIVISIBILITY = "divisibility-infeasible"
+REASON_RANK_FOLLOW = "shape-repaired-rank-changed"
 
 _EVAL_BUILTINS = dict(SAFE_BUILTINS)
 _EVAL_BUILTINS.setdefault("range", range)
@@ -550,6 +553,8 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
         refs = _channels(unit, set(ns))
         found = []
         for s in alive:
+            if s in invalidated:
+                continue
             channel = channel_of[s]
             if channel is None:
                 continue
@@ -557,18 +562,18 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
                 found.append(s)
         return found
 
-    def pick(cands: List[str]) -> str:
+    def ordered(cands: List[str]) -> List[str]:
+        """候选按处理优先级排好序：输出侧（维度数意图除外）> 派生侧 > 登记顺序。"""
         outs = [s for s in cands if channel_of[s][0] in output_params and not _is_rank_pin(s)]
-        if outs:
-            return outs[0]
-        ders = [s for s in cands if channel_of[s][0] in derived_params]
-        if ders:
-            return ders[0]
-        return cands[0]
+        ders = [s for s in cands if channel_of[s][0] in derived_params and s not in outs]
+        return outs + ders + [s for s in cands if s not in outs and s not in ders]
 
     alive = list(statics)
     dropped: List[Tuple[str, str, str]] = []
     repaired: List[Tuple[str, Any, Any]] = []
+    # 整 shape 修复改成不同维度数后作废的维度数意图：只记在这里、不从 alive 里拿走，
+    # 拿走会让后面的软静态位置前移，撤销时写不回原处；产出结果时再过滤
+    invalidated: Set[str] = set()
     # 同一条软静态最多修 2 次、一轮预检的总修复次数有上限：防止两条约束来回拉锯
     repair_counts: Dict[Tuple[str, str], int] = {}
     repair_budget = 2 * len(statics) + 4
@@ -590,12 +595,26 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
         logger.debug(f"[prefilter] drop '{static_expr[:80]}' ({reason}) : '{trigger}'")
 
     # ---- 修复优先（开关关闭时 try_repair* 恒返回 False，退化为只摘）----
-    def related_nodes(param: str) -> List[ast.expr]:
-        return [node for _, node in parsed
-                if any(isinstance(n, ast.Name) and n.id == param for n in ast.walk(node))]
+    def related_units(param: str) -> List[ast.expr]:
+        """引用该参数的约束，拆到合取单元。
+
+        回退检查必须按单元比：``A and B`` 整条为假时 A 其实是成立的，只记整条的话，
+        「修 B 把 A 弄坏」查不出来，同一个采样值会被来回改两次再被摘掉
+        （2026-11-30 aclnnRopeWithSinCosCacheV2 真机运行实证：positions.shape 65534→4096→2）。
+        """
+        return [unit for _, node in parsed
+                if any(isinstance(n, ast.Name) and n.id == param for n in ast.walk(node))
+                for unit in _leaf_units(node, ns, keywords)]
+
+    def snapshot(param: str) -> List[Tuple[ast.expr, Optional[bool]]]:
+        """修复前，该参数涉及的每个合取单元的成立情况。"""
+        return [(unit, _eval_node(unit, ns, keywords)) for unit in related_units(param)]
+
+    # 写回栈：一次修复（含连带、连带中被弄坏约束的再修复）的所有写回都在上面，不采纳时整体撤销
+    undo_stack: List[tuple] = []
 
     def write_value(param: str, channel: str, index: Optional[int], value) -> tuple:
-        """把修复值写回采样值、软静态和命名空间；返回用于撤销的旧状态。"""
+        """把修复值写回采样值、软静态和命名空间；返回写回状态（压入写回栈，用于撤销）。"""
         p, case_input = ns[param], case_input_map[param]
         if channel == CHANNEL_SHAPE:
             old = list(case_input.shape)
@@ -615,14 +634,33 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
             case_input.length = int(value)
             p._length = int(value)
             text = f"len({param}) == {int(value)}"
-        position = next(i for i, s in enumerate(alive) if channel_of[s] == (param, channel))
+        position = next(i for i, s in enumerate(alive)
+                        if s not in invalidated and channel_of[s] == (param, channel))
         old_text = alive[position]
         alive[position] = text
         channel_of[text] = (param, channel)
-        return param, channel, old, old_text, position
+        # 整 shape 改成了不同维度数：该参数原来的维度数意图 len(p.shape) == N 已经不对，一并摘掉。
+        # 不摘的话 Z3 会同时拿到「shape == 新值」和「len(shape) == 旧维度数」，把两条一起摘掉，修了等于白修
+        # （2026-12-01 随机抽样 30 个算子：203 次整 shape 修复里 95 次如此，EluBackward 一个算子 50 次）。
+        stale: List[str] = []
+        if channel == CHANNEL_SHAPE and index is None and len(new) != len(old):
+            for s in alive:
+                if s not in invalidated and channel_of[s] == (param, CHANNEL_RANK):
+                    invalidated.add(s)
+                    p.unpin(CHANNEL_RANK)
+                    dropped.append((s, REASON_RANK_FOLLOW, text))
+                    stale.append(s)
+                    logger.debug(f"[prefilter] drop '{s}' ({REASON_RANK_FOLLOW}) : '{text}'")
+        state = (param, channel, old, old_text, position, stale)
+        undo_stack.append(state)
+        return state
 
     def undo_write(state):
-        param, channel, old, old_text, position = state
+        for i in range(len(undo_stack) - 1, -1, -1):
+            if undo_stack[i] is state:
+                del undo_stack[i]
+                break
+        param, channel, old, old_text, position, stale = state
         p, case_input = ns[param], case_input_map[param]
         if channel == CHANNEL_SHAPE:
             case_input.shape = list(old)
@@ -634,32 +672,148 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
             case_input.length = old
             p._length = old
         alive[position] = old_text
+        for s in stale:                                   # 维度数意图随 shape 一起恢复
+            invalidated.discard(s)
+            p._rank = int(_RE_STATIC_RANK.match(s).group(2))
 
-    def accepted(unit: ast.expr, before, param: str) -> bool:
-        """修复后的三道检查：触发约束成立、同一参数原先成立的约束不回退、张量元素总数不超限。"""
-        if _eval_node(unit, ns, keywords) is not True:
-            return False
-        if any(_eval_node(node, ns, keywords) is not True for node, was in before if was is True):
-            return False
-        return _element_count_ok(ns[param])
+    def mark() -> dict:
+        """记下当前现场，供 rollback 整体回到这里。"""
+        return {"undo": len(undo_stack), "repaired": len(repaired), "links": len(links),
+                "link_undo": len(link_undo), "counts": dict(repair_counts), "dropped": len(dropped)}
 
-    def try_repair(unit: ast.expr, target_static: str) -> bool:
+    def rollback(mark) -> None:
+        while len(undo_stack) > mark["undo"]:
+            undo_write(undo_stack[-1])
+        while len(link_undo) > mark["link_undo"]:
+            link, source_value, dep_value = link_undo.pop()
+            link["source_value"] = source_value
+            link["dep_value"] = dep_value
+        del repaired[mark["repaired"]:]
+        del links[mark["links"]:]
+        del dropped[mark["dropped"]:]
+        repair_counts.clear()
+        repair_counts.update(mark["counts"])
+
+    def no_regression(before) -> bool:
+        """修复前成立的约束单元，修复后必须仍然成立。"""
+        return all(_eval_node(other, ns, keywords) is True for other, was in before if was is True)
+
+    def channel_value(p: _Param, channel: str):
+        """某个通道当前的完整取值（shape 是整个列表）；没值返回 None。"""
+        if channel == CHANNEL_SHAPE:
+            return list(p._shape) if isinstance(p._shape, list) else None
+        if channel == CHANNEL_VALUE:
+            return p._value.value if p._value is not None else None
+        return p._length
+
+    # 连带更新：回代时记下「谁的采样值是照着谁改出来的」。来源参数之后变了，照它改过的采样值要跟着变，
+    # 否则再改来源就会被判成「弄坏了已经改好的那一方」，最后两边都被摘
+    # （2026-11-30 aclnnRopeWithSinCosCacheV2 真机运行实证：queryOut 照 queryIn 改好后，queryIn 再要改就被拒）。
+    links: List[Dict[str, Any]] = []
+    # 回代关系被连带更新改动的撤销记录：(回代关系, 改动前的来源值, 改动前的依赖方值)
+    link_undo: List[tuple] = []
+
+    def cascade(param: str, channel: str, index: Optional[int], extra_before: List) -> List[tuple]:
+        """把照着 (param, channel) 回代出来的采样值更新到它现在的新值；返回写回状态（用于撤销）。
+
+        只在依赖方仍等于上次回代结果时才更新：它若已被别的修复改走，就不再跟着动，交给回退检查裁决。
+        来源没有变化时什么都不做。
+        """
+        written: List[tuple] = []
+        touched = {(param, channel)}
+        for _ in range(len(links) + 1):
+            changed = False
+            for link in links:
+                src_param, src_channel, src_index = link["src"]
+                if (src_param, src_channel) not in touched:
+                    continue
+                if src_index is not None and index is not None and src_index != index:
+                    continue
+                source_now = channel_value(ns[src_param], src_channel)
+                new_source = source_now if src_index is None else (source_now[src_index] if source_now is not None else None)
+                if new_source is None or new_source == link["source_value"]:
+                    continue
+                dep_param, dep_channel, dep_index = link["dep"]
+                if channel_value(ns[dep_param], dep_channel) != link["dep_value"]:
+                    continue        # 依赖方已经被别的修复改走
+                if dep_index is not None and not isinstance(new_source, (int, float)):
+                    continue
+                value = list(new_source) if dep_index is None and isinstance(new_source, list) else new_source
+                if dep_channel == CHANNEL_VALUE and isinstance(value, list):
+                    continue
+                extra_before.append((snapshot(dep_param), dep_param))
+                written.append(write_value(dep_param, dep_channel, dep_index, value))
+                # 记下这条回代关系改动前的样子：整次修复不采纳时，回代关系也要一起还原，
+                # 否则下一次尝试会因为「依赖方的值对不上」而不再连带
+                link_undo.append((link, link["source_value"], link["dep_value"]))
+                link["source_value"] = list(new_source) if isinstance(new_source, list) else new_source
+                link["dep_value"] = channel_value(ns[dep_param], dep_channel)
+                touched.add((dep_param, dep_channel))
+                changed = True
+            if not changed:
+                break
+        return written
+
+    def may_follow(other: str, param: str) -> bool:
+        """连带修复只允许「输出 / 派生侧跟着变」或「输入之间互相迁就」；不让输入去迁就输出的修改。"""
+        if other in output_params or other in derived_params:
+            return True
+        return param not in output_params and param not in derived_params
+
+    def fix_broken_units(before, param: str) -> bool:
+        """X 改完后，把因这次改动由成立变成不成立的约束单元修回来（改等号另一侧的采样值）。
+
+        只管这次改动之前就成立的单元；逐个尝试修另一侧，有一个修不回来就整体算失败。
+        """
+        for other, was in before:
+            if was is True and _eval_node(other, ns, keywords) is False:
+                cands = [s for s in ordered(candidates_of(other, alive))
+                         if channel_of[s][0] != param and may_follow(channel_of[s][0], param)]
+                if not any(try_repair(other, s, depth=1) for s in cands):
+                    return False
+        return True
+
+    def dependents_ok(extra_before) -> bool:
+        return all(no_regression(dep_before) and _element_count_ok(ns[dep_param])
+                   for dep_before, dep_param in extra_before)
+
+    def remember_link(param, channel, index, source):
+        if source is not None and source[0] != param:
+            links.append({"dep": (param, channel, index), "src": source,
+                          "source_value": channel_value(ns[source[0]], source[1]) if source[2] is None
+                          else channel_value(ns[source[0]], source[1])[source[2]],
+                          "dep_value": channel_value(ns[param], channel)})
+
+    def try_repair(unit: ast.expr, target_static: str, depth: int = 0) -> bool:
         key = channel_of[target_static]
         if not do_repair or len(repaired) >= repair_budget or repair_counts.get(key, 0) >= 2:
             return False
         param, channel = key
-        before = [(node, _eval_node(node, ns, keywords)) for node in related_nodes(param)]
-        for index, value in _repair_plans(unit, param, channel, ns, keywords):
+        before = snapshot(param)
+        for index, value, source in _repair_plans(unit, param, channel, ns, keywords):
+            saved = mark()
             try:
                 state = write_value(param, channel, index, value)
             except Exception:  # noqa: BLE001 写回失败（如找不到对应软静态）就换下一个候选
+                rollback(saved)
                 continue
-            if accepted(unit, before, param):
+            extra_before: List = []
+            cascade_states = cascade(param, channel, index, extra_before)
+            ok = (_eval_node(unit, ns, keywords) is True and _element_count_ok(ns[param])
+                  and dependents_ok(extra_before))
+            if ok and not no_regression(before) and depth == 0:
+                # 这次改动把原先成立的约束弄坏了：试着改另一侧把它修回来
+                ok = fix_broken_units(before, param)
+            if ok and no_regression(before):
                 repair_counts[key] = repair_counts.get(key, 0) + 1
                 repaired.append((f"{param}.{channel}", state[2], value))
+                remember_link(param, channel, index, source)
+                for dep_state in cascade_states:
+                    repaired.append((f"{dep_state[0]}.{dep_state[1]}", dep_state[2],
+                                    channel_value(ns[dep_state[0]], dep_state[1])))
                 logger.debug(f"[prefilter] repair '{param}.{channel}' {state[2]} -> {value} : '{unit_text(unit)}'")
                 return True
-            undo_write(state)
+            rollback(saved)
         return False
 
     def try_repair_divisibility(unit, left_node, shape_static, a: int, scalar_name: str) -> bool:
@@ -671,35 +825,44 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
         index = _const_index(left_node, param)
         if index is None:
             return False
-        before = [(node, _eval_node(node, ns, keywords)) for node in related_nodes(param)]
+        before = snapshot(param)
         for delta in range(1, 257):
             for value in (a - delta, a + delta):
                 if not 1 <= value <= ParamModelConfig.TENSOR_SHAPE_MAX_VALUE:
                     continue
+                saved = mark()
                 state = write_value(param, CHANNEL_SHAPE, index, value)
+                extra_before: List = []
+                cascade_states = cascade(param, CHANNEL_SHAPE, index, extra_before)
                 if (_divisibility_feasible(value, scalar_name, unit, parsed, ns, keywords)
-                        and all(_eval_node(node, ns, keywords) is True for node, was in before if was is True)
-                        and _element_count_ok(ns[param])):
+                        and no_regression(before) and _element_count_ok(ns[param])
+                        and dependents_ok(extra_before)):
                     repair_counts[key] = repair_counts.get(key, 0) + 1
                     repaired.append((f"{param}.shape[{index}]", a, value))
+                    for dep_state in cascade_states:
+                        repaired.append((f"{dep_state[0]}.{dep_state[1]}", dep_state[2],
+                                        channel_value(ns[dep_state[0]], dep_state[1])))
                     logger.debug(f"[prefilter] repair '{param}.shape[{index}]' {a} -> {value} : '{unit_text(unit)}'")
                     return True
-                undo_write(state)
+                rollback(saved)
         return False
 
     # ---- 3. 摘除（能修则先修）：自相矛盾的种子 → 非种子 → 其余种子 ----
     def run_phase(choose) -> int:
-        """反复调用 choose() 选出 (软静态, 原因, 违例单元)：能修就修，修不好才摘；直到选不出为止。"""
+        """反复调用 choose() 选出 (按优先级排好的候选, 原因, 违例单元)，直到选不出为止。
+
+        候选按优先级逐个尝试修复：排第一的修不了（或修了会让原先成立的约束不成立）就换下一个；
+        都修不了才摘掉排第一的那个。
+        """
         count = 0
         for _ in range(3 * len(statics) + repair_budget + 1):
             target = choose()
             if target is None:
                 return count
-            static_expr, reason, unit = target
-            if try_repair(unit, static_expr):
-                continue
-            drop(static_expr, reason, unit_text(unit))
-            count += 1
+            cands, reason, unit = target
+            if not any(try_repair(unit, static_expr) for static_expr in cands):
+                drop(cands[0], reason, unit_text(unit))
+                count += 1
         return count
 
     def choose_seed_self():
@@ -711,19 +874,19 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
         for unit, cands in false_units_by_expr():
             if (all(_is_seed(s) for s in cands) and len({channel_of[s][0] for s in cands}) == 1
                     and not _touches_dtype_or_format(unit)):
-                return pick(cands), REASON_SEED_SELF, unit
+                return ordered(cands), REASON_SEED_SELF, unit
         return None
 
     def choose_non_seed():
         for unit, cands in false_units_by_expr():
             non_seed = [s for s in cands if not _is_seed(s)]
             if non_seed:
-                return pick(non_seed), REASON_NON_SEED, unit
+                return ordered(non_seed), REASON_NON_SEED, unit
         return None
 
     def choose_seed():
         for unit, cands in false_units_by_expr():
-            return pick(cands), REASON_SEED, unit
+            return ordered(cands), REASON_SEED, unit
         return None
 
     n_seed_self = run_phase(choose_seed_self)
@@ -747,20 +910,24 @@ def _prefilter(operator_name, case_input_map, constraint_exprs, statics, output_
             n_divisibility += 1
 
     unevaluable = skipped + sum(1 for _, node in parsed if _eval_node(node, ns, keywords) is None)
+    kept = [s for s in alive if s not in invalidated]
+    n_rank_follow = sum(1 for _, reason, _ in dropped if reason == REASON_RANK_FOLLOW)
     stats = {
         "constraints": len(parsed) + skipped, "unevaluable": unevaluable, "statics": len(statics),
         "dropped_seed_self": n_seed_self, "dropped_non_seed": n_non_seed, "dropped_seed": n_seed,
-        "dropped_divisibility": n_divisibility, "repaired": len(repaired), "kept": len(alive),
+        "dropped_divisibility": n_divisibility, "dropped_rank_follow": n_rank_follow,
+        "repaired": len(repaired), "kept": len(kept),
     }
     summary = (f"[prefilter] operator '{operator_name}': {stats['constraints']} hard constraints "
                f"({unevaluable} unevaluable), {len(statics)} statics | dropped {len(dropped)} "
                f"(self-invalid seed {n_seed_self}, non-seed {n_non_seed}, seed {n_seed}, "
-               f"divisibility {n_divisibility}), repaired {len(repaired)} | kept {len(alive)}")
+               f"divisibility {n_divisibility}, shape-repaired rank-changed {n_rank_follow}), "
+               f"repaired {len(repaired)} | kept {len(kept)}")
     if dropped:
         logger.info(summary)
     else:
         logger.debug(summary)
-    return PrefilterResult(static_exprs=alive, dropped=dropped, repaired=repaired, stats=stats)
+    return PrefilterResult(static_exprs=kept, dropped=dropped, repaired=repaired, stats=stats)
 
 
 def _element_count_ok(p) -> bool:
@@ -899,29 +1066,58 @@ def _near_candidates(unit: ast.expr, hole_node: ast.AST, current, ns, keywords, 
     return in_range[:128]
 
 
-def _repair_plans(unit: ast.expr, param: str, channel: str, ns, keywords) -> List[Tuple[Optional[int], Any]]:
-    """待修采样值的候选修复值 (下标或 None, 值)，按优先级排列；空列表表示修不了。
+def _hole_of_any(node: ast.AST, names) -> Optional[Tuple[str, str, Optional[int]]]:
+    """子式如果正好是某个参数的采样值，返回它是哪个参数的哪个通道。
+
+    ``X.shape`` / ``X.shape[i]`` / ``X.range_value`` / 裸 ``X`` / ``len(X)`` 能认出来；
+    ``2 * X.shape[1]`` 这类要计算的不认（没法连带更新）。
+    """
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in names:
+        if node.attr == "shape":
+            return (node.value.id, CHANNEL_SHAPE, None)
+        if node.attr == "range_value":
+            return (node.value.id, CHANNEL_VALUE, None)
+        return None
+    if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "shape" and isinstance(node.value.value, ast.Name)
+            and node.value.value.id in names):
+        index = _const_index(node, node.value.value.id)
+        return (node.value.value.id, CHANNEL_SHAPE, index) if index is not None else None
+    if isinstance(node, ast.Name) and node.id in names:
+        return (node.id, CHANNEL_VALUE, None)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len"
+            and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in names):
+        return (node.args[0].id, CHANNEL_LENGTH, None)
+    return None
+
+
+def _repair_plans(unit: ast.expr, param: str, channel: str, ns, keywords) -> List[Tuple[Optional[int], Any, Optional[tuple]]]:
+    """待修采样值的候选修复值 (下标或 None, 值, 值的来源)，按优先级排列；空列表表示修不了。
 
     1. 回代：等号一侧是这个采样值，另一侧能求出具体值（``y.shape == x.shape``、``a.shape[1] == 2*b.shape[1]``、
        ``n.range_value == x.shape[0]``、``len(x) == 3``）。
     2. 就近重采样：这条约束只涉及这一个可摘通道，按区间 / 同余 / 成员从当前值就近找。
+
+    「值的来源」是另一侧正好是哪个参数的哪个通道（来源参数之后变了，这个采样值要跟着变），
+    要计算的式子和就近重采样没有来源，记 None。
     """
-    plans: List[Tuple[Optional[int], Any]] = []
+    plans: List[Tuple[Optional[int], Any, Optional[tuple]]] = []
     if isinstance(unit, ast.Compare) and len(unit.ops) == 1 and isinstance(unit.ops[0], ast.Eq):
         for hole_side, value_side in ((unit.left, unit.comparators[0]), (unit.comparators[0], unit.left)):
             hole = _hole_of(hole_side, param, channel)
             if hole is None:
                 continue
             value = _eval_value(value_side, ns, keywords)
+            source = _hole_of_any(value_side, set(ns))
             if hole[0] == CHANNEL_SHAPE:
                 if hole[1] is None and isinstance(value, (list, tuple)) and value and all(_is_dim(d) for d in value):
-                    plans.append((None, list(value)))
+                    plans.append((None, list(value), source))
                 elif hole[1] is not None and _is_dim(value):
-                    plans.append((hole[1], value))
+                    plans.append((hole[1], value, source))
             elif hole[0] == CHANNEL_LENGTH and _is_dim(value):
-                plans.append((None, int(value)))
+                plans.append((None, int(value), source))
             elif hole[0] == CHANNEL_VALUE and isinstance(value, (int, float)) and not isinstance(value, bool):
-                plans.append((None, value))
+                plans.append((None, value, source))
 
     # 就近重采样：约束判得出为假，说明它引用的通道都已钉住；只要待修通道在式子里只有一个「洞」，
     # 就按区间 / 同余 / 成员从当前值就近找（其余通道原样不动，成立与否由整条约束重新求值确认）。
@@ -942,7 +1138,7 @@ def _repair_plans(unit: ast.expr, param: str, channel: str, ns, keywords) -> Lis
     candidates = _near_candidates(unit, hole_node, current, ns, keywords)
     if channel == CHANNEL_SHAPE:
         candidates = [c for c in candidates if _is_dim(c)]     # 维度不超过 65535（与软上限一致）
-    plans.extend((index, candidate) for candidate in candidates)
+    plans.extend((index, candidate, None) for candidate in candidates)
     return plans
 
 
