@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from agent.generators.operator_param_combine.combination_result_generator.coverage.coverage import CoverageTracker
 from agent.generators.operator_param_combine.combination_result_generator.coverage.pair_builder import PairBuilder
@@ -354,3 +354,48 @@ class TestCoverageDrivenGenerator:
         result = gen.generate()
         assert result is not None
         assert result.coverage_rate > 0
+
+class _HeadFailingCandidateGenerator:
+    """队首种子恒定失败的候选生成器（M5：验证不可达种子不会卡死推进）。"""
+
+    def __init__(self, real: CandidateGenerator, head_seed) -> None:
+        self._real = real
+        self._head_seed = head_seed
+
+    @property
+    def is_greedy(self) -> bool:
+        return True
+
+    def generate_candidate(self, fixed_values=None):
+        if fixed_values == self._head_seed:
+            raise RuntimeError("head seed is unreachable")
+        return self._real.generate_candidate(fixed_values=fixed_values)
+
+
+class TestUnreachableSeedAdvance:
+
+    def test_head_seed_failure_advances_to_next_seed(self):
+        """队首 pair 补不出用例时，必须登记不可达并在下一次换种子，而不是原地重试。"""
+        config = create_simple_config()
+        universe, tracker, builder = build_universe_and_tracker(config)
+        real = CandidateGenerator(config, random_seed=42)
+
+        head_seed, head_idx = PairSeedGenerator(universe, tracker).next_seed_and_index()
+        assert head_idx == 0
+        assert head_seed is not None
+
+        gen = CoverageDrivenGenerator(
+            universe=universe,
+            coverage_tracker=tracker,
+            constraint=None,
+            config=GeneratorOptions(max_iterations=100),
+            candidate_generator=_HeadFailingCandidateGenerator(real, head_seed),
+            pair_builder=builder,
+        )
+
+        # 第一次：命中队首种子 -> 失败并登记索引 0
+        assert gen._select_best_candidate() is None
+        assert gen._unreachable_seeds == {0}
+
+        # 第二次：跳过已登记索引，换到下一个种子 -> 能产出候选（旧实现会永远返回 None）
+        assert gen._select_best_candidate() is not None
