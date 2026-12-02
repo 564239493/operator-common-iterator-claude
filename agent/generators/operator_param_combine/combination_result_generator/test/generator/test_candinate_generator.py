@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from agent.generators.operator_param_combine.combination_result_generator.constraint.interfaces import (
     ConstraintProtocol,
@@ -6,6 +6,7 @@ from agent.generators.operator_param_combine.combination_result_generator.constr
 
 from agent.generators.operator_param_combine.combination_result_generator.generator.candidate_generator import (
     CandidateGenerator,
+    _node_budget,
 )
 
 from agent.generators.operator_param_combine.combination_result_generator.generator.exceptions import (
@@ -429,3 +430,29 @@ class TestCandidateGenerator:
         assert len(
             testcase.values["x"]
         ) > 1
+
+class TestNodeBudget:
+    """M6：回溯节点预算按待填属性数放大，并有下限与硬上限。"""
+
+    def test_floor_keeps_small_operator_unchanged(self):
+        # 19 因子（aclnnAffineGrid 档）：8*19=152 < 下限 200，应完全等于历史值
+        assert _node_budget(19) == 200
+
+    def test_scales_with_attr_count(self):
+        # 实测四档：54 / 86 / 114 因子
+        assert _node_budget(54) == 432
+        assert _node_budget(86) == 688
+        assert _node_budget(114) == 912
+
+    def test_monotonic_non_decreasing(self):
+        counts = [1, 19, 24, 46, 54, 61, 78, 86, 93, 114, 200, 500, 1000]
+        budgets = [_node_budget(c) for c in counts]
+        assert budgets == sorted(budgets)
+
+    def test_ceiling_caps_large_model(self):
+        assert _node_budget(500) == 4000
+        assert _node_budget(100000) == 4000
+
+    def test_zero_or_negative_attr_count(self):
+        assert _node_budget(0) == 200
+        assert _node_budget(-5) == 200

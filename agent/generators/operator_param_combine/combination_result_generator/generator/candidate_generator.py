@@ -18,6 +18,26 @@ from agent.generators.operator_param_combine.combination_result_generator.genera
 from agent.generators.operator_param_combine.combination_result_generator.model.generator_config import GeneratorConfig
 
 
+# 每个待填属性分到的搜索节点数：8 表示「一次下行 + 约 7 次回溯」的搜索余量。
+# 下限 200 保持小算子（19 因子）行为与历史一致；上限 4000 防止大算子单次候选
+# 从毫秒级膨胀到分钟级（单次 _check_value_partial 实测 0.616ms）。
+_NODE_BUDGET_PER_ATTR = 8
+_NODE_BUDGET_FLOOR = 200
+_NODE_BUDGET_CEILING = 4000
+
+
+def _node_budget(attr_count: int) -> int:
+    """按待填属性数给出回溯节点预算。
+
+    :param attr_count: 待填属性个数，即 attrs_to_fill 的长度
+    :return: 落在 [FLOOR, CEILING] 内的节点预算
+    """
+    return max(
+        _NODE_BUDGET_FLOOR,
+        min(_NODE_BUDGET_PER_ATTR * max(1, attr_count), _NODE_BUDGET_CEILING),
+    )
+
+
 class CandidateGenerator:
 
     def __init__(
@@ -88,7 +108,9 @@ class CandidateGenerator:
                 p: dict(attrs) for p, attrs in seed_testcase.values.items()
             }
 
-            nodes = [200]
+            # 节点预算按待填属性数放大：固定 200 对 86 因子的模型只够 2.3 次下行，
+            # 一次回溯都用不上（gmmV5 实证：467 次候选仅 9 次成功）。
+            nodes = [_node_budget(len(attrs_to_fill))]
             success = self._backtrack_fill(
                 testcase, attrs_to_fill, 0,
                 uncovered_mask, sort_by_gain=use_greedy, nodes_remaining=nodes,
