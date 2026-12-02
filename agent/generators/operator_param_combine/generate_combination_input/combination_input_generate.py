@@ -471,13 +471,13 @@ class CombinationInputGenerate:
             self.constraint_generate.check_constraint_expr(parameters=parameters, param_type_dict=param_type_dict))
         dtype_support_constraint, dtype_relation_param = self.constraint_generate.solve_dtype_support_description()
         format_support_constraint, format_relation_param = self.constraint_generate.solve_format_support_map()
-        if dtype_support_constraint is not None:
+        if dtype_support_constraint:
             valid_expr_list.append(dtype_support_constraint)
             dtype_constraint_in_param = InterParamConstraint(expr_type=InterConstraintsRuleType.TYPE_DEPENDENCY.value,
                                                              expr=dtype_support_constraint,
                                                              relation_params=dtype_relation_param)
             self.operator_rule_data.constraints_in_parameters.append(dtype_constraint_in_param)
-        if format_support_constraint is not None:
+        if format_support_constraint:
             valid_expr_list.append(format_support_constraint)
             format_constraint_in_param = InterParamConstraint(expr_type=InterConstraintsRuleType.FORMAT_EQUALITY.value,
                                                               expr=format_support_constraint,
