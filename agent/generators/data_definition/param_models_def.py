@@ -185,6 +185,8 @@ class ParameterPropertyData(BaseModel):
     range_value_profile: Any
     memory_continuity: bool = False
     length: int | None = None
+    length_expr: Optional[List[Any]] = None
+    length_pref_expr: Optional[str] = None
     is_present: bool = True
     is_operator_param : bool = True
 

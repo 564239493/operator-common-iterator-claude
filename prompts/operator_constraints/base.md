@@ -179,15 +179,27 @@ python scripts/validate_artifacts.py constraints <constraints.json>
 | `array_length` | 是 | `ValueWithSrcText` 或 `str "N/A"` | 数组参数：单一区间用 `value=[min, max]` / `[len, len]`；多个可选区间用 `value=[[min1,max1],[min2,max2]]`；标量或无明确长度约束用 `value=[]` |
 | `array_length.type` | 否 | `str` 或 `null` | 固定长度 → `"range"`；离散枚举 → `"enum"`；不适用 → `null` |
 | `array_length.src_text` | 是 | `str` | 摘录原文（如 `"长度为2"`） |
+| `array_length_expr` | 否 | `ValueWithSrcText` 或 `"N/A"` | 文档用符号/关系表达容器长度、静态 `array_length` 表达不出来时填写：`value` 为候选列表（整数、场景轴表达式如 `"B"`/`">B"`/`"B + 1"`，或参数锚点如 `"query.shape[0]"`/`">query.shape[0]"`）；`src_text` 摘录原文；`type="enum"`。此时 `array_length.value` 仍写 `[]` |
 
 `array_length.value` 的强制规则：
 
 - `array_length` 必须始终为对象，禁止写 `"N/A"` 或 JSON `null`。
 - `value` **禁止为 JSON `null`**；标量、不适用或没有明确长度约束时必须写 `[]`。
 - 原文给出由“或 / 或者 / 或是”连接的多个闭区间时，必须逐区间保留，禁止合并成覆盖范围。
-- 例如原文 `"tensorList长度支持[1, 128]或者[1, 1024]"` 必须提取为：
+-   例如原文 `"tensorList长度支持[1, 128]或者[1, 1024]"` 必须提取为：
   `{"value": [[1, 128], [1, 1024]], "src_text": "tensorList长度支持[1, 128]或者[1, 1024]", "type": "range"}`；
   禁止错误合并为 `[1, 1024]`。
+
+**`array_length_expr`（条件长度）**：长度列/正文写成 `（1）或（B）或（>B）`、
+`[B, >B]` 这类无法用静态整数/区间表达的候选时：
+
+- 每个候选转 token：`1` → `1`，`B` → `"B"`，`>B` → `">B"`（严格大于取 B+1 代表值）。
+- 场景指令 / `dim_axes` 给出轴名时用轴名（如 `"B"`、`"B + 1"`）；没有场景轴时用
+  参数锚点（如 `"query.shape[0]"`、`">query.shape[0]"`），锚点参数必须在该文档
+  `inputs` 中存在且语义就是 batch 等目标维。
+- `array_length.value` 保持 `[]`，避免静态默认 1 覆盖条件候选；两者都填时以
+  `array_length` 静态值为准。
+- 本字段只是生成期长度偏好，不是求解表达式；`expr` 中仍禁止写 `.array_length`。
 | `dtype.value` | 是 | `List[str]` | 支持的 dtype 字符串（见 `knowledge/aclnn/common/platform_dtype.md` §dtype）；标量参数允许填写其自身类型字符串（如 `"bool"`、`"char"`、`"int"`）；不适用 → `[]` |
 | `dtype.src_text` | 是 | `str` | 摘录原文 |
 | `dimensions.value` | 是 | `List[int]` 或 `[]` | **合法 rank 的显式枚举**：列表中的每个整数都是一个真实可选 rank，不表示区间；如 `[1, 2, 3]` 表示支持 1～3 维，`[1, 3]` 表示只支持 1 维或 3 维；固定 3 维写 `[3]`；不适用 → `[]` |

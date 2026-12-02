@@ -1261,7 +1261,7 @@ def _main() -> int:
 
     if args.test_framework == "ttk":
         selected_materialized_source: Path | None = None
-        if operator_name == "aclnnScatterPaKvCache":
+        if csv_plugin_path is None and operator_name == "aclnnScatterPaKvCache":
             from scripts.atk_to_ttk_aclnn import (
                 materialize_scatter_pa_kv_cache_cases,
             )
@@ -1305,7 +1305,7 @@ def _main() -> int:
                 ),
                 encoding="utf-8",
             )
-        if operator_name == "torch_npu.npu_mla_prolog_v3":
+        if csv_plugin_path is None and operator_name == "torch_npu.npu_mla_prolog_v3":
             from scripts.atc_to_ttk import materialize_mla_prolog_v3_ttk_cases
 
             per_platform_materialization: dict[str, Any] = {}
@@ -1348,7 +1348,7 @@ def _main() -> int:
                 ),
                 encoding="utf-8",
             )
-        if operator_name == "torch_npu.npu_sparse_flash_attention":
+        if csv_plugin_path is None and operator_name == "torch_npu.npu_sparse_flash_attention":
             from scripts.atc_to_ttk import materialize_sparse_attention_ttk_cases
 
             per_platform_materialization: dict[str, Any] = {}
@@ -1372,7 +1372,7 @@ def _main() -> int:
                 json.dumps(materialization_report, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-        if operator_name == "torch_npu.npu_quant_lightning_indexer":
+        if csv_plugin_path is None and operator_name == "torch_npu.npu_quant_lightning_indexer":
             from scripts.atc_to_ttk import (
                 materialize_quant_lightning_indexer_ttk_cases,
             )
@@ -1435,13 +1435,12 @@ def _main() -> int:
         from scripts.operator_aux_params import inject_aux_params_into_file
 
         if csv_plugin_path is not None:
-            # ``--csv-plugin`` owns the document-driven auxiliary-parameter
-            # construction. Keep only the ttk_plugin value contract
-            # (plugin_requirements.json + value_constraints.json); do not run
-            # doc/knowledge detection or write inputs/aux_params.json.
-            from scripts.operator_aux_params import detect_plugin_value_specs
-
-            specs = detect_plugin_value_specs(output_dir.parent, constraints)
+            # ``--csv-plugin`` owns ALL serialized-tensor content. Skip the
+            # plugin value-contract detection/injection entirely: no
+            # ``*_values`` are generated or injected into cases; the external
+            # script writes them into the final CSV. Only the structural CSV
+            # (shapes/dtypes/formats/attributes skeleton) is produced here.
+            specs = []
         else:
             from scripts.operator_aux_params import ensure_run_aux_specs
 
@@ -1520,6 +1519,7 @@ def _main() -> int:
 
     if (
         args.test_framework == "ttk"
+        and csv_plugin_path is None
         and any(
             spec.get("value_kind") == "tensor_values" for spec in specs
         )
@@ -1548,13 +1548,26 @@ def _main() -> int:
                 if spec.get("target_param")
                 and spec.get("value_kind") == "tensor_values"
             }
+            if csv_plugin_path is not None:
+                # Values come from the external plugin, but the *shape* of the
+                # value-carrying tensors must stay concrete so the plugin can
+                # derive lengths/totals from ``tensor_view_shapes``. Keep them
+                # out of the ``plugin_always`` sentinel set by reading target
+                # params straight from the static plugin requirements (if any).
+                from scripts.operator_aux_params import (
+                    plugin_value_target_params,
+                )
+
+                plugin_value_params |= plugin_value_target_params(
+                    output_dir.parent
+                )
             conversion = convert_file(
                 cases_json_path, ttk_temporary, constraints=constraints,
                 plugin_value_params=plugin_value_params,
             )
             aux_materializations: list[dict[str, Any]] = []
             group_list_report = None
-            if aux_report.get("updated_params"):
+            if csv_plugin_path is None and aux_report.get("updated_params"):
                 from scripts.materialize_group_list_data import materialize_csv
 
                 for spec in specs:
@@ -1666,6 +1679,14 @@ def _main() -> int:
                 "output": str(ttk_output),
                 "adapter": "scripts.atk_to_ttk_aclnn.convert_file",
                 "csv_plugin": _csv_plugin_summary(csv_plugin_report),
+                "serialized_tensor_generation": {
+                    "mode": (
+                        "external_csv_plugin"
+                        if csv_plugin_path is not None else "builtin"
+                    ),
+                    "builtin_skipped": csv_plugin_path is not None,
+                    "value_params": sorted(plugin_value_params),
+                },
                 "aux_params": aux_report,
                 "aux_params_report": (
                     str(output_dir / "aux_params_report.json")

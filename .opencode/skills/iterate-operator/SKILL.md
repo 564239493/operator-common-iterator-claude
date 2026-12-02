@@ -238,8 +238,15 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
      barrier（两者都完成）后进补充。`operator_src_snapshot` 为空时只委派
      `constraint-extractor`，退回纯文档驱动。
    - **PLUGIN VALUE CONTRACT（EXTRACT barrier 后；Metadata/TTK 条件触发）**：
-     当 `run_state.test_framework="ttk"` 且 `run_state.ttk_plugin` 非空时，运行
-     `python scripts/prepare_plugin_values.py --run-dir <run-dir>`。分析器**静态**解析
+     当 `run_state.test_framework="ttk"` 且 `run_state.ttk_plugin` 非空**且
+     `run_state.csv_plugin` 为空**时才运行
+     `python scripts/prepare_plugin_values.py --run-dir <run-dir>`。
+     **`--csv-plugin` 非空时整段跳过**：`csv-plugin` 脚本接管全部序列化 tensor 内容
+     （它在 CSV 里写 `*_values`），因此不分析插件值契约、不产
+     `plugin_requirements.json`/`value_constraints.candidates.json`/`value_constraints.json`、
+     不委派 `plugin-contract-analyst`、CHECK 不做步骤 M；`ttk_plugin` 仍只用于 EXECUTE
+     的 `ttk --plugin`。GENERATE 只产出结构 CSV（shapes/dtypes/formats/attributes 骨架），
+     序列化值由 `csv-plugin` 写入最终 CSV。分析器**静态**解析
      插件源码（不执行），从真实 kwargs/attribute 读取（含非 `*_values` 名称、f-string
      模板+调用点实参、常量元组循环、`AUX_TARGETS`）产出
      `inputs/plugin_requirements.json`（schema 1.1，含 `resolution`/`confidence`/
@@ -361,10 +368,12 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
         `constraint-checker`。消息必须给绝对路径：run_state、算子文档快照、本轮最终
         constraints、report，以及存在的 scene directive、supplementary-doc、
         supplement_constraints、conflict_candidates、conflict_resolution；
-        Metadata/TTK 运行还必须给 `inputs/plugin_requirements.json` 与
-        `inputs/value_constraints.candidates.json`（checker 逐条核对候选规则与文档，
-        确认后才允许 `--confirm` 落盘）。**首轮 check
-        还必须给** `<iter>/extraction_provenance.json` 与 `inputs/prompt_preanalysis.json`
+         Metadata/TTK 运行且 `run_state.csv_plugin` 为空时还必须给
+         `inputs/plugin_requirements.json` 与
+         `inputs/value_constraints.candidates.json`（checker 逐条核对候选规则与文档，
+         确认后才允许 `--confirm` 落盘）；`run_state.csv_plugin` 非空时这两项不存在，
+         跳过步骤 M（值由 csv-plugin 接管）。**首轮 check
+         还必须给** `<iter>/extraction_provenance.json` 与 `inputs/prompt_preanalysis.json`
         路径（checker 据此做必载知识审计：命中未应用 = open issue）。
         checker 只写 report、不改约束；
         每轮完整扫描并复核旧 open/unfixed，只有 checker 可标 fixed。

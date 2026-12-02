@@ -650,6 +650,32 @@ def write_run_aux_specs(
     return payload
 
 
+def plugin_value_target_params(run_dir: Path) -> set[str]:
+    """Return target tensor names (casefold) for the plugin's ``*_values``.
+
+    Read statically from ``inputs/plugin_requirements.json``; independent of
+    ``value_constraints.json``. Used to keep value-carrying tensors out of the
+    ``plugin_always`` sentinel set (so their concrete shapes survive) even when
+    an external ``--csv-plugin`` owns the value content.
+    """
+    requirements_path = Path(run_dir) / "inputs" / "plugin_requirements.json"
+    if not requirements_path.is_file():
+        return set()
+    try:
+        requirements = json.loads(
+            requirements_path.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return set()
+    targets: set[str] = set()
+    for item in requirements.get("required_value_attrs") or []:
+        if isinstance(item, dict):
+            target = item.get("target_param")
+            if target:
+                targets.add(str(target).casefold())
+    return targets
+
+
 def detect_plugin_value_specs(
     run_dir: Path, constraints: dict[str, Any],
 ) -> list[dict[str, Any]]:
@@ -658,6 +684,9 @@ def detect_plugin_value_specs(
     No operator name is hardcoded: the plugin analyzer reports which
     ``*_values`` attributes the plugin reads, and ``value_constraints.json``
     supplies the generator/validator + options for each value.
+
+    When ``run_state.csv_plugin`` is set the external csv plugin owns ALL
+    serialized-tensor content, so no built-in value specs are produced.
     """
     run_dir = Path(run_dir)
     requirements_path = run_dir / "inputs" / "plugin_requirements.json"
@@ -667,6 +696,8 @@ def detect_plugin_value_specs(
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
             iteration = int(state.get("current_iteration") or 1)
+            if str(state.get("csv_plugin") or "").strip():
+                return []
         except (OSError, ValueError, json.JSONDecodeError):
             iteration = 1
     constraints_path = run_dir / f"iter_{iteration:03d}" / "value_constraints.json"

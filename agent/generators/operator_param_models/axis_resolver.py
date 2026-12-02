@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import ast
 from typing import Dict, List, Optional, Tuple
 
 from agent.generators.common_utils.logger_util import LazyLogger
@@ -63,6 +64,17 @@ class AxisShapeResolver:
                 self._case_index, self._layout, name, index, values[name],
             )
         values = self.scene.enforce_element_limit(self._layout, values)
+        # 场景级断言：缺的依赖轴（未出现在当前布局）按本例确定性补算后再校验，
+        # 不满足直接报错，绝不静默改动轴值。
+        assert_values = dict(values)
+        missing = self.scene.assert_axis_names() - set(assert_values)
+        if missing:
+            assert_values.update(
+                self.scene.resolve_axes_for_tokens(
+                    sorted(missing), self._case_index, self.seed
+                )
+            )
+        self.scene.evaluate_asserts(assert_values)
         self._axis_values = values
 
     def resolve(self, param_name: str) -> Tuple[List[int], Dict[str, int], str]:
@@ -90,6 +102,22 @@ class AxisShapeResolver:
         values = self.scene.resolve_axes_for_tokens(tokens, self._case_index, self.seed)
         shape, used = self.scene.build_shape_from_tokens(tokens, values)
         return shape, used, self._layout or ""
+
+    def resolve_axis_expression(self, expr: str) -> int:
+        """按当前用例的场景轴取值求值一个轴表达式（如 B、B + 1、2 * B）。
+
+        表达式引用的轴若不在当前布局直接使用的轴集合内，会按需补算；仍无法
+        解析时抛 ``DimAxesError``，由调用方决定跳过候选还是回退默认长度。
+        """
+        try:
+            tree = ast.parse(expr.strip(), mode="eval")
+        except SyntaxError as exc:
+            raise DimAxesError(f"轴表达式语法错误 {expr!r}: {exc}") from exc
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        values = self.scene.resolve_axes_for_tokens(
+            sorted(names), self._case_index, self.seed)
+        values.update(self._axis_values)
+        return int(_eval_expr(tree, values, expr))
 
     def layout_for_case(self) -> str:
         return self.layout

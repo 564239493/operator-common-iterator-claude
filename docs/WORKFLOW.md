@@ -295,8 +295,12 @@ adapter 生成 `cases_ttk.csv` 和转换审计。torch_npu/E2E 额外生成 Gold
 ACLNN 使用 constraints 中的 GetWorkspaceSize 或一段式 callable 签名生成原生 ACLNN CSV。
 `run_state.csv_plugin` 非空时，TTK 在基础 CSV 后调用该脚本
 （`--input_case_csv/--output_case_csv`），基础文件保留为 `cases_ttk.pre_plugin.csv`，
-插件输出继续写 `cases_ttk.csv`；同时跳过文档驱动的 aux 参数构造与 groupListData
-materialize。插件失败即阻断 GENERATE，不进入 EXECUTE。
+插件输出继续写 `cases_ttk.csv`。此时**跳过全部内置序列化 tensor 流程**：插件值契约分析
+（`plugin_requirements`/`value_constraints`）、`*_values` 生成与注入、
+`apply_plugin_case_contract`、文档驱动 aux 参数构造、groupListData materialize 及算子专属
+materialize 都不执行，只产出结构 CSV（shapes/dtypes/formats/attributes 骨架），序列化
+tensor 由 `csv-plugin` 写入最终 CSV；`ttk_plugin` 仍仅用于 EXECUTE 的前置 metadata。
+插件失败即阻断 GENERATE，不进入 EXECUTE。
 完成条件：`cases.json` 非空；TTK 还要求 CSV 与 audit 结构合法。
 失败策略：不让 LLM 手工“补齐”用例，保留 generator_bug 证据。
 

@@ -1432,11 +1432,21 @@ class ParamConstraintUtils(CommonDispatcher):
                 logger.debug(
                     f"Skip length constraint of undeclared param : '{param}'")
                 continue
-            if self.case_input_map.get(param).type in ParamModelConfig.LIST_ATK_TYPE and self.case_input_map.get(
-                    param).length is not None:
+            case_param = self.case_input_map.get(param)
+            if case_param.type not in ParamModelConfig.LIST_ATK_TYPE:
+                continue
+            # array_length_expr 产出的长度偏好是关系表达式（如 query.shape[0] + 1），
+            # 与 shape 一起交给 Z3 求解，避免生成期锚点 shape 被后续改写导致不一致。
+            param_property = self.param_combinations.get(param) if self.param_combinations else None
+            length_pref_expr = getattr(param_property, "length_pref_expr", None)
+            if length_pref_expr:
                 logger.debug(
-                    f"******************* param.length : len({param}) == {self.case_input_map.get(param).length} ******************")
-                length_static_value_expr_list.append(f"len({param}) == {self.case_input_map.get(param).length}")
+                    f"******************* param.length_pref : len({param}) == {length_pref_expr} ******************")
+                length_static_value_expr_list.append(f"len({param}) == {length_pref_expr}")
+            elif case_param.length is not None:
+                logger.debug(
+                    f"******************* param.length : len({param}) == {case_param.length} ******************")
+                length_static_value_expr_list.append(f"len({param}) == {case_param.length}")
         if check:
             self.choice_no_conflicts_expr(builder=builder, param_union_expr=constraint_exprs,
                                           param_static_expr_list=length_static_value_expr_list)

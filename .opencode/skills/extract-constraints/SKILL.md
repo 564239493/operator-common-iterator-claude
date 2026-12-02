@@ -170,9 +170,19 @@ skill 例外以 constraint-extractor agent 定义为唯一权威，此处不再�
        `"空"`；仅原文明示零长度容器时使用空容器候选。
      - `epsilon`/`eps` 明确作为除 0 或分母保护值且当前提示词允许推导时，合并严格
        正值与文档上界。
-     - `type.value=="aclDataType"` 时按 ACLNN 快照处理 dtype 与 enum；
-       `type.value=="aclIntArray"` 时按 ACLNN 快照处理元素 dtype，不能把关联 Tensor
-       dtype 误写给数组。
+      - `type.value=="aclDataType"` 时按 ACLNN 快照处理 dtype 与 enum；
+        `type.value=="aclIntArray"` 时按 ACLNN 快照处理元素 dtype，不能把关联 Tensor
+        dtype 误写给数组。
+      - 标量参数若文档定义为"某张量轴的根号倒数/1/√(d)"（典型如 `scaleValue = 1/sqrt(d)`），
+        该值随 d 逐用例变化，**禁止**落成固定枚举/区间或随机取值；改用通用字段
+        `value_expr` 引用命名轴表达，例如
+        `"value_expr": {"value": "1/sqrt(query.D)", "src_text": "公式中d开根号的倒数", "type": null}`。
+        `d` 属于哪根轴（如 = query 的 D 轴）按算子知识模块判定；表达式支持
+        `tensor.axis`、`tensor.shape[i]`、`+ - * / **`、`sqrt()`。
+      - 文档标注“不支持/暂不支持/不可用”的**必填标量**参数（典型如 `antiquantMode`），
+        其取值列虽写“不支持”，仍必须按其**调用示例或默认值**把 `allowed_range_value`
+        钉成**单值**（如 `enum [0]`，`src_text` 引用该示例/默认值），**不得留空**——留空
+        会让生成器按角色随机取值，产出非法的非 0 值。
      - 非张量参数的建议取值范围：必载清单含 `non_tensor_fallback_range` 时，对文档没给取值范围
        （或只给单边不等式）、也没给枚举/固定值的非张量参数，这样处理：
        1. skill 加载 `aclnn-non-tensor-fallback-range`，看参数名、「描述」、「使用说明」三处判断它属于哪一类

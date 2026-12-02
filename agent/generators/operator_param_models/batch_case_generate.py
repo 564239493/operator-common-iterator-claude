@@ -20,7 +20,7 @@ from agent.generators.data_definition.param_models_def import OperatorParameterC
 from agent.generators.operator_param_combine.combination_generator_main import PairwiseParamCombinationGenerator
 # [PAIRWISE] 替换旧随机生成器为 Pairwise 策略生成器
 # from operator_param_combine.param_combination_generate import ParamCombinationGenerator
-from agent.generators.operator_param_models.case_generate import CaseGenerate, eval_storage_layout
+from agent.generators.operator_param_models.case_generate import CaseGenerate, eval_storage_layout, eval_value_expr
 from agent.generators.param_constraint_solve.param_constraint_utils import ParamConstraintUtils
 from agent.generators.common_model_definition import OperatorRule, InterParamConstraint
 
@@ -237,6 +237,51 @@ class OperatorCaseGenerator:
             else:
                 self._apply_item_storage_shape(item, case, operator_rule_instance)
 
+    def apply_derived_scalar_values(self, case: CaseConfig,
+                                    operator_rule_instance: OperatorRule) -> None:
+        """按参数卡通用字段 value_expr 计算标量取值（幂等，无声明则零影响）。
+
+        与 apply_storage_shapes 同为「Z3 解出 shape/标量后」的通用后处理：环境里
+        提供各张量的命名轴（axis_values）与 shape、以及已解标量值，按 value_expr
+        白名单求值写入该标量 range_values（如 scaleValue = 1/sqrt(query.D)）。
+        求值失败仅记日志、保留原值，不影响其它参数。
+        """
+        env = {}
+        entries = []
+        for item in case.inputs:
+            subs = item if isinstance(item, (list, tuple)) else [item]
+            for sub in subs:
+                if sub is None or getattr(sub, "name", None) is None:
+                    continue
+                if sub.type in ParamModelConfig.TENSOR_ATK_TYPE:
+                    env[sub.name] = {
+                        "axis": dict(getattr(sub, "axis_values", None) or {}),
+                        "shape": list(sub.shape) if sub.shape else [],
+                    }
+                else:
+                    rv = sub.range_values
+                    if isinstance(rv, list):
+                        rv = rv[0] if rv else None
+                    env[sub.name] = rv
+                entries.append(sub)
+        for sub in entries:
+            if sub.type in ParamModelConfig.TENSOR_ATK_TYPE:
+                continue
+            attr = operator_rule_instance.inputs.get(sub.name)
+            if attr is None:
+                continue
+            raw = getattr(attr, "value_expr", None)
+            expr = raw.value if hasattr(raw, "value") else raw
+            if not isinstance(expr, str) or not expr.strip() or expr.strip().upper() == "N/A":
+                continue
+            try:
+                value = eval_value_expr(expr, env)
+            except Exception as exc:
+                logger.error(f"Param '{sub.name}': value_expr {expr!r} eval failed: {exc}")
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                sub.range_values = value
+
     def handle_single_operator(self, operator_constraint_data: OperatorRule,
                                param_combination_list: List[OperatorParameterCombination],
                                param_domain_data: Dict[str, Any],
@@ -317,6 +362,7 @@ class OperatorCaseGenerator:
                 # Z3 全程按逻辑视图 L 求解；storage_layout 先按 L 求值 storage_shape，
                 # 再一次性还原物理 shape 并填转置字段
                 self.apply_storage_shapes(correct_case, operator_constraint_data)
+                self.apply_derived_scalar_values(correct_case, operator_constraint_data)
                 self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
                 correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
                 correct_case.id = case_index

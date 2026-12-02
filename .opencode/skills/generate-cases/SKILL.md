@@ -121,9 +121,13 @@ python <csv_plugin> --input_case_csv <iter>/cases_ttk.pre_plugin.csv \
 
 基础 CSV 保留为 `cases_ttk.pre_plugin.csv`，最终 `cases_ttk.csv` 继续供 EXECUTE 使用；
 调用日志与结果写入 `csv_plugin.log`/`csv_plugin_report.json`。启用 `--csv-plugin` 时
-生成器跳过文档驱动的 `inputs/aux_params.json`、groupListData materialize 和 aux
-`golden.py`；`ttk_plugin` 值契约仍保留。脚本非 0 退出、输出缺失、表头/行数变化或
-ACLNN CSV 校验由通过变为失败时，GENERATE 直接失败，不得回退使用基础 CSV。
+生成器跳过**全部内置序列化 tensor 流程**：插件值契约分析（`plugin_requirements` /
+`value_constraints`）、`*_values` 生成与注入、`apply_plugin_case_contract`、
+`inputs/aux_params.json`、groupListData materialize、aux `golden.py` 以及算子专属
+materialize 都不跑；只产出结构 CSV（shapes/dtypes/formats/attributes 骨架），
+序列化 tensor 由 `csv-plugin` 脚本写入最终 CSV。`ttk_plugin` 仍只用于 EXECUTE 的
+前置 metadata。脚本非 0 退出、输出缺失、表头/行数变化或 ACLNN CSV 校验由通过变为失败时，
+GENERATE 直接失败，不得回退使用基础 CSV。
 
 所有产品的 `cases_<platform>.json` 仍分别生成并保留；执行平台选择与 ATK 同一逻辑
 （`_select_execution_platform`：`--platform` 显式指定 → 场景阶段单选设备 → 按

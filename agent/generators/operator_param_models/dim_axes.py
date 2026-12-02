@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import operator
 import os
 import random
 from dataclasses import dataclass, field
@@ -41,6 +42,27 @@ _ALLOWED_EXPR_NODES = (
     ast.USub,
     ast.UAdd,
     ast.Load,
+)
+
+# 场景级 asserts 额外允许比较/布尔节点（如 "qN <= 128"、"qN % kvN == 0"）。
+_ASSERT_COMPARE_OPS = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+_ASSERT_EXTRA_NODES = (
+    ast.Compare,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.Eq,
+    ast.NotEq,
+    ast.And,
+    ast.Or,
 )
 
 
@@ -136,7 +158,17 @@ class SceneSpec:
     axes: Dict[str, AxisSpec]
     layouts: Dict[str, Dict[str, List[Any]]]
     layout_pick: str = "round_robin"
+    layout_params: Optional[List[str]] = None
+    # 场景级断言：(原文, 语法树, 依赖轴)。每个用例解析完轴后逐条校验，
+    # 不满足直接报错，避免越界/非法组合被静默生成。
+    asserts: List[Tuple[str, ast.AST, List[str]]] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+
+    @property
+    def effective_layout_params(self) -> List[str]:
+        if self.layout_params:
+            return list(self.layout_params)
+        return [self.layout_param] if self.layout_param else []
 
     @property
     def layout_names(self) -> List[str]:
@@ -222,7 +254,41 @@ class SceneSpec:
                 values[name] = int(_eval_expr(axis.expr_ast, values, name))
             else:
                 values[name] = axis.value_at(case_index, seed, self.axis_pick)
+        self.evaluate_asserts(values)
         return values
+
+    def assert_axis_names(self) -> set[str]:
+        """场景级 asserts 引用的全部轴名。"""
+        names: set[str] = set()
+        for _text, _tree, deps in self.asserts:
+            names.update(deps)
+        return names
+
+    def evaluate_asserts(self, values: Dict[str, int]) -> None:
+        """逐条校验场景级 asserts；不满足/缺少依赖轴一律抛 DimAxesError。
+
+        这些断言是"用户设定的轴值必须满足的硬条件"（例如 qN<=128、
+        G==qN//kvN），生成器不会为了满足断言去改动轴值，只会报错提示用户
+        检查 dim_axes.json。
+        """
+        for text, tree, deps in self.asserts:
+            missing = [dep for dep in deps if dep not in values]
+            if missing:
+                raise DimAxesError(
+                    f"场景 {self.name} 断言 {text!r} 引用的轴 {missing} 未被解析；"
+                    f"请确保断言涉及的轴出现在所有布局中"
+                )
+            try:
+                ok = _eval_assert_node(tree.body, values)
+            except ZeroDivisionError as exc:
+                raise DimAxesError(
+                    f"场景 {self.name} 断言 {text!r} 求值除零: {exc}"
+                ) from exc
+            if not ok:
+                raise DimAxesError(
+                    f"场景 {self.name} 断言不满足: {text!r}，当前轴值: {values}；"
+                    f"生成器不会自动改动轴值，请检查 dim_axes.json 该场景的轴取值"
+                )
 
     def resolve_layout(self, case_index: int, row_layout: Optional[str]) -> str:
         # 关键：当组合/约束已经给出 layout_param 的取值时，必须优先采用它，
@@ -237,9 +303,9 @@ class SceneSpec:
             return row_layout
         if self.layout_pick == "round_robin":
             return self.layout_names[case_index % len(self.layout_names)]
-        if self.layout_param:
+        if self.effective_layout_params:
             raise DimAxesError(
-                f"场景 {self.name} 需要 layout_param={self.layout_param} 的取值，但组合结果中没有"
+                f"场景 {self.name} 需要 layout_param={self.effective_layout_params} 的取值，但组合结果中没有"
             )
         return self.layout_names[case_index % len(self.layout_names)]
 
@@ -319,14 +385,6 @@ class SceneSpec:
                 values[name] = spec.value_at(case_index, seed, self.axis_pick)
         return values
 
-    def _axis_candidates(self, name: str) -> List[int]:
-        spec = self.axes[name]
-        values = set(spec.typical)
-        for segment in spec.segments:
-            values.add(segment.lo)
-            values.add(segment.hi)
-        return sorted(values, reverse=True)
-
     def _base_axes(self, name: str, sink: set[str]) -> None:
         spec = self.axes[name]
         if not spec.is_expr:
@@ -335,72 +393,30 @@ class SceneSpec:
         for dep in spec.depends_on:
             self._base_axes(dep, sink)
 
-    def _refresh_derived(self, values: Dict[str, int]) -> None:
-        for name in self._topological_axes():
-            spec = self.axes[name]
-            if spec.is_expr:
-                values[name] = int(_eval_expr(spec.expr_ast, values, name))
-
     def enforce_element_limit(self, layout: str, values: Dict[str, int],
                               limit: int = ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT
                               ) -> Dict[str, int]:
-        """按需降低轴值，保证每个张量元素总数 < limit。
+        """校验每个张量元素总数 < limit，超限直接报错。
 
-        只调整基础轴（派生轴由依赖重算），并在日志中记录降级，保持确定性。
+        dim_axes 的取值是用户显式设定的"生成事实"，这里**绝不自动改动轴值**
+        （旧实现会按优先级静默降级轴值）。一旦某个张量元素数达到上限，就抛出
+        DimAxesError，提示用户缩小 dim_axes.json 中该场景相关轴的 typical/ranges。
         """
-        for _ in range(64):
-            worst_tensor = None
-            worst_product = 0
-            for param_name, tokens in self.layouts[layout].items():
-                product = 1
-                for token in tokens:
-                    product *= int(token) if _is_int(token) else int(values[token])
-                if product > worst_product:
-                    worst_product = product
-                    worst_tensor = param_name
-            if worst_product < limit:
-                return values
-
-            base_axes: set[str] = set()
-            for token in self.layouts[layout][worst_tensor]:
-                if isinstance(token, str):
-                    self._base_axes(token, base_axes)
-            def reduce_priority(name: str):
-                # 覆盖排班越长的轴越贵，最后压；同组先压非典型值，再压大值。
-                spec = self.axes[name]
-                schedule_len = 0 if spec.is_expr else len(spec.coverage_schedule())
-                in_typical = values[name] in set(spec.typical)
-                return (schedule_len, 1 if in_typical else 0, -values[name])
-
-            smaller_by_axis = {
-                name: [value for value in self._axis_candidates(name) if value < values[name]]
-                for name in base_axes
-                if values.get(name, 1) > 1
-            }
-            reducible = sorted(
-                (name for name, smaller in smaller_by_axis.items() if smaller),
-                key=reduce_priority,
-            )
-            if not reducible:
-                break
-            axis_name = reducible[0]
-            current = values[axis_name]
-            values[axis_name] = smaller_by_axis[axis_name][0]
-            self._refresh_derived(values)
-            logger.warning(
-                "dim_axes element limit: tensor=%s product=%s >= %s, reduce axis %s %s -> %s",
-                worst_tensor, worst_product, limit, axis_name, current, values[axis_name],
-            )
+        worst_tensor = None
         worst_product = 0
-        for tokens in self.layouts[layout].values():
+        for param_name, tokens in self.layouts[layout].items():
             product = 1
             for token in tokens:
                 product *= int(token) if _is_int(token) else int(values[token])
-            worst_product = max(worst_product, product)
+            if product > worst_product:
+                worst_product = product
+                worst_tensor = param_name
         if worst_product >= limit:
             raise DimAxesError(
-                f"场景 {self.name} 布局 {layout} 无法在元素上限 {limit} 内生成 shape"
-                f"（当前最大 {worst_product}）"
+                f"场景 {self.name} 布局 {layout} 的张量 {worst_tensor} 元素数 "
+                f"{worst_product} >= 上限 {limit}；生成器不会自动改动 dim_axes.json "
+                f"中设定的轴值，请缩小该场景相关轴的 typical/ranges 后重试。"
+                f"当前轴值: {values}"
             )
         return values
 
@@ -548,6 +564,57 @@ def _eval_node(node: ast.AST, values: Dict[str, int]) -> int:
     raise DimAxesError(f"不支持的表达式节点: {type(node).__name__}")
 
 
+def _validate_assert_expr(expr: str, axis_names: set[str], where: str,
+                          errors: List[str]) -> Tuple[Optional[ast.AST], List[str]]:
+    """校验场景级断言表达式：整数算术 + 比较 + and/or，只引用已定义轴。"""
+    if not isinstance(expr, str) or not expr.strip():
+        errors.append(f"{where}: assert 必须是非空字符串")
+        return None, []
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError as exc:
+        errors.append(f"{where}: assert 语法错误: {exc}")
+        return None, []
+    allowed = set(_ALLOWED_EXPR_NODES) | set(_ASSERT_EXTRA_NODES)
+    deps: List[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, tuple(allowed)):
+            errors.append(f"{where}: assert 含不允许的语法节点 {type(node).__name__}")
+            return None, []
+        if isinstance(node, ast.Name):
+            if node.id not in axis_names:
+                errors.append(f"{where}: assert 引用未定义轴 {node.id!r}")
+                return None, []
+            deps.append(node.id)
+        if isinstance(node, ast.Constant) and not _is_int(node.value):
+            errors.append(f"{where}: assert 只允许整数常量，当前 {node.value!r}")
+            return None, []
+    return tree, list(dict.fromkeys(deps))
+
+
+def _eval_assert_node(node: ast.AST, values: Dict[str, int]) -> bool:
+    """求值场景级断言（返回布尔）。数值子表达式复用 `_eval_node`。"""
+    if isinstance(node, ast.BoolOp):
+        results = [_eval_assert_node(value, values) for value in node.values]
+        if isinstance(node.op, ast.And):
+            return all(results)
+        if isinstance(node.op, ast.Or):
+            return any(results)
+        raise DimAxesError(f"不支持的布尔运算: {type(node.op).__name__}")
+    if isinstance(node, ast.Compare):
+        left = _eval_node(node.left, values)
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _eval_node(comparator, values)
+            fn = _ASSERT_COMPARE_OPS.get(type(op))
+            if fn is None:
+                raise DimAxesError(f"不支持的比较运算: {type(op).__name__}")
+            if not fn(left, right):
+                return False
+            left = right
+        return True
+    return bool(_eval_node(node, values))
+
+
 def _validate_axis_model(name: str, raw: Any, axis_names: set[str], where: str,
                          errors: List[str]) -> Optional[AxisSpec]:
     if not isinstance(raw, dict):
@@ -606,7 +673,7 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
     if not isinstance(scene_raw, dict):
         errors.append(f"{where}: scene 必须是对象")
         return None
-    allowed = {"layout_param", "layout_pick", "axis_pick", "axes", "layouts"}
+    allowed = {"layout_param", "layout_params", "layout_pick", "axis_pick", "axes", "layouts", "asserts"}
     unknown = set(scene_raw) - allowed
     if unknown:
         errors.append(f"{where}: scene 含未知字段 {sorted(unknown)}")
@@ -616,6 +683,23 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
     if layout_param is not None and (not isinstance(layout_param, str) or not layout_param.strip()):
         errors.append(f"{where}.layout_param 必须是字符串或 null")
         layout_param = None
+
+    layout_params_raw = scene_raw.get("layout_params")
+    layout_params: Optional[List[str]] = None
+    if layout_params_raw is not None:
+        if not isinstance(layout_params_raw, list):
+            errors.append(f"{where}.layout_params 必须是字符串列表")
+        elif not layout_params_raw:
+            errors.append(f"{where}.layout_params 不能为空列表")
+        else:
+            layout_params = []
+            for idx, item in enumerate(layout_params_raw):
+                if not isinstance(item, str) or not item.strip():
+                    errors.append(f"{where}.layout_params[{idx}] 必须是非空字符串")
+                else:
+                    layout_params.append(item.strip())
+            if not layout_params:
+                layout_params = None
 
     layout_pick = scene_raw.get("layout_pick", "round_robin")
     if layout_pick not in ("round_robin", "row"):
@@ -642,6 +726,21 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
         )
         if axis is not None:
             axes[axis_name] = axis
+
+    asserts_raw = scene_raw.get("asserts", [])
+    if asserts_raw is None:
+        asserts_raw = []
+    asserts: List[Tuple[str, ast.AST, List[str]]] = []
+    if not isinstance(asserts_raw, list):
+        errors.append(f"{where}.asserts 必须是字符串列表")
+    else:
+        defined_axes = set(axes.keys())
+        for idx, assert_raw in enumerate(asserts_raw):
+            tree, deps = _validate_assert_expr(
+                assert_raw, defined_axes, f"{where}.asserts[{idx}]", errors
+            )
+            if tree is not None:
+                asserts.append((assert_raw.strip(), tree, deps))
 
     layouts_raw = scene_raw.get("layouts")
     if not isinstance(layouts_raw, dict) or not layouts_raw:
@@ -691,6 +790,8 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
         axis_pick=axis_pick,
         axes=axes,
         layouts=layouts,
+        layout_params=layout_params,
+        asserts=asserts,
     )
 
 

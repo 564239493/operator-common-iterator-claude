@@ -201,6 +201,17 @@ class PairwiseParamCombinationGenerator:
                         param_name, shape_axes_attr, "shape_axes")
                     if isinstance(shape_axes_value, list) and shape_axes_value:
                         shape_axes = shape_axes_value
+                # array_length_expr 是静态 array_length 表达不出来时的补充通道：
+                # array_length 已有值时优先静态长度，不再采用条件候选。
+                length_expr = None
+                array_length_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                    param_name, input_attribute.array_length, "array_length")
+                length_expr_attr = getattr(input_attribute, "array_length_expr", None)
+                if not array_length_value and length_expr_attr is not None:
+                    length_expr_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                        param_name, length_expr_attr, "array_length_expr")
+                    if isinstance(length_expr_value, list) and length_expr_value:
+                        length_expr = length_expr_value
                 # 语义修复：range_value 为真 None（token 反解产物）表示该行该参数取
                 # “空”枚举值（如 alltoAllAxesOptional 支持配置空），按缺席处理。
                 # 守卫条件说明：只要 range_value 为真 None 且 PICT 该行判定参数缺席
@@ -218,6 +229,7 @@ class PairwiseParamCombinationGenerator:
                                                                 range_value_profile=case_attribute.get(
                                                                     ParameterAttribute.RANGE_VALUE),
                                                                 length=case_attribute.get(ParameterAttribute.LENGTH),
+                                                                length_expr=length_expr,
                                                                 is_present=is_present_value,
                                                                 is_operator_param=is_operator_param,
                                                                 shape_axes=shape_axes)

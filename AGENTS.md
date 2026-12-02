@@ -236,7 +236,7 @@ opencode  # 启动 opencode
 - `batch_state.py` — 批次状态迁移；场景未确认时 claim 返回 `needs_scene`
 - `batch_scene.py` — 批次设备清单（并集 + 逐文档支持矩阵）与场景确认；`resolve` 写入 `batch_state.scene`，可 `--skip-unsupported` 跳过不支持该设备的文档
 - `flow_control.py` — **阶段迁移唯一通道**：迭代流程的阶段推进（EXTRACT→GENERATE→EXECUTE→GATE→…）必须用 `python scripts/flow_control.py advance`，由其按状态机条件表裁决去向与迭代轮次递增；`run_state.py set-state` 仅限人工调试场景，流程中禁止用它做阶段迁移（iterate-operator 技能同款硬守卫）
-- `generate_cases.py` — 调 facade 生成用例；TTK 时自动扫描算子知识目录的 `aux_params.json`，向 cases.json 注入辅助参数（如 `groupListData`），并在 CSV 转换后调用 `materialize_group_list_data.py`；传入 `--csv-plugin` 时跳过上述文档驱动流程，改为用外部脚本对基础 CSV 做后处理（基础文件保留为 `cases_ttk.pre_plugin.csv`，插件输出写最终 `cases_ttk.csv`）
+- `generate_cases.py` — 调 facade 生成用例；TTK 时自动扫描算子知识目录的 `aux_params.json`，向 cases.json 注入辅助参数（如 `groupListData`），并在 CSV 转换后调用 `materialize_group_list_data.py`；传入 `--csv-plugin` 时跳过**全部内置序列化 tensor 流程**（插件值契约分析、`*_values` 生成与注入、`apply_plugin_case_contract`、groupListData materialize、算子专属 materialize），只产出结构 CSV（shapes/dtypes/formats/attributes 骨架），再用外部脚本对基础 CSV 做后处理（基础文件保留为 `cases_ttk.pre_plugin.csv`，插件输出写最终 `cases_ttk.csv`）；`ttk_plugin` 仍只用于 EXECUTE 的前置 metadata
 - `execute_cases.py` — 调 executer 执行用例；TTK ACLNN 检测到 `group_list_data_report.json` 时自动加载算子 `__input__` 插件（`golden_resolution=input_plugin`）
 - `operator_aux_params.py` — 从算子文档/知识目录识别值语义辅助参数，写 **run-local** `<run>/inputs/aux_params.json`（不写项目知识目录），供 generate_cases 注入 cases.json；`detect` 子命令可单独重跑识别
 - `materialize_group_list_data.py` — 从 CSV 指定辅助属性（`--attr-name`，默认 groupListData）取显式序列（支持 JSON 字符串），按 `--validator`（group_list_data / non_negative_monotonic）校验并写回 list，可选清空目标 tensor 的 `input_data_ranges`；供 generation 自动调用
