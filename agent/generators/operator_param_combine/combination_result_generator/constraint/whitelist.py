@@ -14,6 +14,22 @@ from __future__ import annotations
 import math
 from typing import Callable
 
+
+def _ceil_div(a, b):
+    """向上取整除法（整数运算，不经过浮点）。"""
+    return -((-a) // b)
+
+
+def _ceil_align(a, b):
+    """向上对齐到 b 的倍数。"""
+    return -((-a) // b) * b
+
+
+def _floor_div(a, b):
+    """向下取整除法（整数运算，不经过浮点）。"""
+    return a // b
+
+
 ALLOWED_CALLABLES: dict[str, Callable] = {
     "len": len,
     "abs": abs,
@@ -27,6 +43,14 @@ ALLOWED_CALLABLES: dict[str, Callable] = {
     "bool": bool,
     "sum": sum,
     "prod": math.prod,
+    # 向上取整除法 / 向上对齐（与 Z3 求解链 / 执行期求值器同名同步）
+    "ceil": math.ceil, "Ceil": math.ceil,
+    "ceildiv": _ceil_div, "ceilDiv": _ceil_div, "CeilDiv": _ceil_div,
+    "ceil_align": _ceil_align, "CeilAlign": _ceil_align, "AlignUp": _ceil_align,
+    "RoundUp": _ceil_align,
+    # 向下取整除法（与 ceil 对称）
+    "floor": math.floor, "Floor": math.floor,
+    "floordiv": _floor_div, "floorDiv": _floor_div, "FloorDiv": _floor_div,
 }
 
 ALLOWED_CONSTANT_NAMES: frozenset[str] = frozenset({"True", "False", "None"})

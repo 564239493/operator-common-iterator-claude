@@ -41,6 +41,11 @@ def _ceil_div(a, b):
     return -((-a) // b)
 
 
+def _floor_div(a, b):
+    """向下取整除法（整数运算，不经过浮点）。"""
+    return a // b
+
+
 def _ceil_align(a, b):
     """向上对齐到 b 的倍数。"""
     return -((-a) // b) * b
@@ -57,6 +62,19 @@ def _ceil_div_any(a, b):
             and not isinstance(a, bool) and not isinstance(b, bool)):
         return -((-a) // b)
     return math.ceil(a / b)
+
+
+def _floor_div_any(a, b):
+    """`floor(a / b)` 的求值实现：整数操作数走精确整数运算，其余退回真除法。
+
+    `floor(A / B)` 里的 `/` 在 Python 是浮点真除法，操作数超过 2^53 时相邻整数
+    无法区分（`(2**53 + 1) / 1` 会变回 `2**53`），`math.floor` 之后结果就错了。
+    求值前把这种写法整体改写成本函数，与求解期用不等式组确定商的编码保持同一整数语义。
+    """
+    if (isinstance(a, int) and isinstance(b, int)
+            and not isinstance(a, bool) and not isinstance(b, bool)):
+        return a // b
+    return math.floor(a / b)
 
 
 class _CeilDivRewriter(ast.NodeTransformer):
@@ -82,6 +100,29 @@ class _CeilDivRewriter(ast.NodeTransformer):
         return node
 
 
+class _FloorDivRewriter(ast.NodeTransformer):
+    """把 `floor(A / B)` / `Floor(A / B)` 改写成 `_floor_div_any(A, B)`。
+
+    只改单参数且参数是 `/` 的形式；`floor(A // B)` 的 `//` 本身是整数运算，
+    不会丢精度，保持原样。嵌套调用先由 `generic_visit` 自底向上处理。
+    """
+
+    _NAMES = ("floor", "Floor")
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        inner = node.args[0] if len(node.args) == 1 and not node.keywords else None
+        if (isinstance(node.func, ast.Name) and node.func.id in self._NAMES
+                and isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.Div)):
+            new = ast.Call(
+                func=ast.Name(id="_floor_div_any", ctx=ast.Load()),
+                args=[inner.left, inner.right],
+                keywords=[],
+            )
+            return ast.copy_location(new, node)
+        return node
+
+
 SAFE_BUILTINS = {
     "len": len, "min": min, "max": max, "abs": abs, "sum": sum,
     "any": any, "all": all, "True": True, "False": False, "None": None,
@@ -90,8 +131,13 @@ SAFE_BUILTINS = {
     "CeilDiv": _ceil_div,
     "ceil_align": _ceil_align, "CeilAlign": _ceil_align, "AlignUp": _ceil_align,
     "RoundUp": _ceil_align,
+    "floor": math.floor, "Floor": math.floor,
+    "floor_div": _floor_div, "floordiv": _floor_div, "floorDiv": _floor_div,
+    "FloorDiv": _floor_div,
     # `_CeilDivRewriter` 的改写目标（ceil(A / B) 精确求值）
     "_ceil_div_any": _ceil_div_any,
+    # `_FloorDivRewriter` 的改写目标（floor(A / B) 精确求值）
+    "_floor_div_any": _floor_div_any,
 }
 
 
@@ -177,6 +223,7 @@ def eval_constraint(expr: str, namespace: Dict[str, Param]) -> Tuple[Optional[bo
         keyword_param_names = ExpressionPreprocessor.keyword_param_names(namespace.keys())
         tree = _CeilDivRewriter().visit(
             ExpressionPreprocessor.parse_expression(normed, keyword_param_names))
+        tree = _FloorDivRewriter().visit(tree)
         ast.fix_missing_locations(tree)
         code = compile(tree, "<constraint>", "eval")
     except SyntaxError as e:

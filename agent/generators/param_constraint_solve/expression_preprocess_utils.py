@@ -6,6 +6,7 @@
 功能：基于AST转换器，对输入的表达式进行处理，转换为Z3可接受的数据格式
 """
 import ast
+import math
 import operator
 
 import z3
@@ -127,6 +128,10 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         # 向上对齐到 b 的倍数：ceil(a/b)*b
         'CeilAlign': '_handle_ceil_align', 'AlignUp': '_handle_ceil_align',
         'RoundUp': '_handle_ceil_align',
+        # 向下取整除法（floor(a/b) 及文档同义记号）
+        'floor': '_handle_floor', 'Floor': '_handle_floor',
+        'floordiv': '_handle_floor', 'floorDiv': '_handle_floor',
+        'FloorDiv': '_handle_floor',
     }
     def __init__(self, builder):
         self.builder = builder
@@ -535,15 +540,16 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         raise NotImplementedError("Only small integer constant exponents supported")
 
     def _handle_floor_div(self, left, right):
-        if not z3.is_expr(left):
-            left = z3.IntVal(left)
-        if not z3.is_expr(right):
-            right = z3.IntVal(right)
-        if z3.is_int(left) and z3.is_int(right):
-            return z3.ToInt(z3.ToReal(left) / z3.ToReal(right))
+        """向下取整除法（Python `//`，ast.FloorDiv）。
+
+        A2：整数域改用“整数带”编码（同 ceil），不再走
+        `ToInt(ToReal(left)/ToReal(right))` 的实数非线性算术，规避符号除数时
+        组合爆炸（Im2colBackward 139s、StridedSlice 30s unknown）。
+        实数域保持历史行为（ToInt 实数除法）。
+        """
         if z3.is_real(left) or z3.is_real(right):
             return z3.ToInt(left / right)
-        raise TypeError(f"Floor division not supported for types: {type(left)}, {type(right)}")
+        return self._floor_div_int(left, right)
 
     # --- 向上取整除法 / 向上对齐（ceil(a/b) 及文档同义记号） ---
     def _ceil_div_int(self, left, right):
@@ -653,6 +659,117 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         if isinstance(align, TensorElementProxy):
             align = align._scalar()
         return self._ceil_div_expr(value, align, func_name) * align
+
+    # --- 向下取整除法（floor(a/b) 及文档同义记号） ---
+    def _floor_div_int(self, left, right):
+        """向下取整除法 floor(left / right)，返回整数表达式 q。
+
+        做法：新建一个整数变量 q 代表结果，用一对不等式把它卡在唯一取值上——
+        right > 0 时 `q*right <= left < (q+1)*right`（也就是
+        `q <= left/right < q+1`），right < 0 时不等号方向翻过来：
+        `(q+1)*right < left <= q*right`。整个过程只用整数运算，不碰实数除法；
+        除数是常量时每项都是常数乘 q，属于线性约束。
+
+        除数正负未知时，把“正/负/零”的判断写成 If 放进约束内部；不单独写一条
+        `right > 0` 断言，因为断言不受外层 If/Implies 条件约束，会让本该被
+        条件挡掉的“除数为 0”组合直接判成无解（unsat）。
+
+        除数为 0：常量在转换期抛 ValueError；符号除数时这条约束不限制 q。
+        两边都是 Python 整数常量时按整除语义直接算出结果，不建约束。
+
+        builder.ceil_div_inline 打开时不建变量、不加断言，直接返回除法表达式
+        （量词兜底路径用：断言会落在量词外面，只能靠纯表达式表达）。
+        """
+        if isinstance(left, TensorElementProxy):
+            left = left._scalar()
+        if isinstance(right, TensorElementProxy):
+            right = right._scalar()
+        if (isinstance(left, int) and isinstance(right, int)
+                and not isinstance(left, bool) and not isinstance(right, bool)):
+            if right == 0:
+                raise ValueError("Integer division by zero")
+            return left // right
+
+        left = left if z3.is_expr(left) else z3.IntVal(left)
+        right = right if z3.is_expr(right) else z3.IntVal(right)
+        if not (z3.is_int(left) and z3.is_int(right)):
+            raise TypeError(
+                f"Floor division requires Int operands, got {left.sort()}/{right.sort()}")
+
+        # 纯表达式模式：直接返回除法表达式（不建变量、不加断言）。除数为正时
+        # Z3 的 Div 恰好就是向下取整；除数为负时取负转向上取整再取负；除数为 0 退化成 0。
+        if getattr(self.builder, "ceil_div_inline", False):
+            return z3.If(right > 0, left / right,
+                         z3.If(right < 0, -((-left) / right), z3.IntVal(0)))
+
+        # 缓存挂在 builder 上：每条约束都会 new 一个转换器，挂在转换器上等于不去重。
+        cache = getattr(self.builder, "_div_cache", None)
+        if cache is None:
+            cache = {}
+            self.builder._div_cache = cache
+        key = (str(left), str(right), "floor")
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        div_id = self.builder.get_next_slice_id()
+        q = z3.Int(f"__div_{div_id}")
+        pos_band = z3.And(q * right <= left, left < (q + 1) * right)
+        neg_band = z3.And((q + 1) * right < left, left <= q * right)
+        if z3.is_int_value(right):                     # 常量除数：正负已知，只加对应方向的不等式
+            rv = right.as_long()
+            if rv == 0:
+                raise ValueError("Integer division by zero (constant divisor)")
+            band = pos_band if rv > 0 else neg_band
+        else:
+            band = z3.If(right > 0, pos_band, z3.If(right < 0, neg_band, z3.BoolVal(True)))
+
+        self.builder.solver.assert_and_track(band, f"__div_{div_id}:band")
+        cache[key] = q
+        return q
+
+    def _floor_div_expr(self, left, right, func_name):
+        if isinstance(left, TensorElementProxy):
+            left = left._scalar()
+        if isinstance(right, TensorElementProxy):
+            right = right._scalar()
+        if isinstance(left, bool) or isinstance(right, bool):
+            raise TypeError(f"{func_name}() does not accept bool operands")
+        return self._floor_div_int(left, right)
+
+    def _handle_floor(self, node, func_name):
+        """floor(a/b)、Floor(a/b)、floordiv(a,b)、FloorDiv(a,b)、floorDiv(a,b) → 向下取整除法。
+
+        单参形态额外支持 floor(整数)（恒等）与 floor(实数)（向下取整到整数，Z3 real2int），
+        覆盖 Upsample 族的 `floor(H × scale)`（Int × Float → Real）形态。
+        """
+        args = node.args
+        if len(args) == 2:
+            return self._floor_div_expr(self.visit(args[0]), self.visit(args[1]), func_name)
+        if len(args) != 1:
+            raise ValueError(f"{func_name}() expects 1 or 2 arguments, got {len(args)}")
+
+        inner = args[0]
+        if isinstance(inner, ast.BinOp) and isinstance(inner.op, (ast.Div, ast.FloorDiv)):
+            # 必须分别取分子分母：若先 visit(inner)，会先做一次除法（Z3_mk_div 在
+            # 负除数时是欧几里得除法，与 floor 语义不同），floor(欧几里得商) 非整除时差 1。
+            return self._floor_div_expr(
+                self.visit(inner.left), self.visit(inner.right), func_name)
+
+        value = self.visit(inner)
+        if isinstance(value, TensorElementProxy):
+            value = value._scalar()
+        if isinstance(value, bool):
+            raise TypeError(f"{func_name}() on bool operand")
+        if isinstance(value, int):
+            return value                                  # floor(整数常量) = 本身
+        if isinstance(value, float):
+            return math.floor(value)                      # floor(浮点常量) 折叠
+        if z3.is_int(value):
+            return value                                  # floor(整数) = 本身
+        if z3.is_real(value):
+            return z3.ToInt(value)                        # floor(实数) = 向下取整（real2int）
+        raise TypeError(f"{func_name}() on unsupported operand: {type(value).__name__}")
 
     # --- 下标与切片 ---
     def visit_Subscript(self, node):
