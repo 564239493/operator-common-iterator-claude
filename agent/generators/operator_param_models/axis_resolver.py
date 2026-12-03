@@ -63,6 +63,19 @@ class AxisShapeResolver:
                 "dim_axes axis value, case=%s layout=%s axis=%s index=%s value=%s",
                 self._case_index, self._layout, name, index, values[name],
             )
+        # TopK widths cannot exceed the per-batch KV capacity. Clamp the sampled
+        # TopK axes to ``kvS // b`` so the sparse-index last dim never asks for
+        # more keys than a batch actually holds (keeps the documented
+        # ``K <= kvS`` relation without changing the axis sampling schedule).
+        for _k_name, _kv_name in (("oriKvK", "oriKvS"), ("cmpKvK", "cmpKvS")):
+            if (
+                _k_name in values
+                and _kv_name in values
+                and "b" in values
+            ):
+                _cap = max(1, int(values[_kv_name]) // max(1, int(values["b"])))
+                if values[_k_name] > _cap:
+                    values[_k_name] = _cap
         values = self.scene.enforce_element_limit(self._layout, values)
         # 场景级断言：缺的依赖轴（未出现在当前布局）按本例确定性补算后再校验，
         # 不满足直接报错，绝不静默改动轴值。

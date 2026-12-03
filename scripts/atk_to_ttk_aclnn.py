@@ -704,6 +704,27 @@ def convert_case(
         if name:
             by_name[name] = item
 
+    def _block_index_upper(kv_name: str) -> int | None:
+        """Valid upper bound for block-table indices = the KV block count."""
+        kv = by_name.get(kv_name)
+        if isinstance(kv, dict):
+            axis_values = kv.get("axis_values") or {}
+            if isinstance(axis_values, dict):
+                bound = axis_values.get("oriKvBlockNums") or axis_values.get(
+                    "cmpKvBlockNums"
+                )
+                if isinstance(bound, int) and bound > 0:
+                    return bound
+        return None
+
+    # Block tables hold block indices, so their data range must be positive and
+    # bounded by the KV block count (the generator otherwise emits a raw dtype
+    # range such as int32 min..max / negatives).
+    block_index_upper = {
+        "oriblocktableoptional": _block_index_upper("oriKvOptional"),
+        "cmpblocktableoptional": _block_index_upper("cmpKvOptional"),
+    }
+
     shapes_parts: list[str] = []
     dtypes_parts: list[str] = []
     formats_parts: list[str] = []
@@ -759,7 +780,12 @@ def convert_case(
                 storage_parts.append("None")
             else:
                 storage_parts.append(_format_tensor_list_shapes(sub_storages))
-            data_ranges.append(_merge_sub_ranges(item))
+            # Outputs must not carry an input_data_range: TTK compares outputs
+            # against the reference result, so a stray range only gets flagged
+            # as an inconsistent write. Keep it None for output slots.
+            data_ranges.append(
+                (None, None) if is_output else _merge_sub_ranges(item)
+            )
             if is_output:
                 output_indexes.append(idx)
             continue
@@ -854,7 +880,17 @@ def convert_case(
             dtypes_parts.append(f"'{dtype_ttk}'")
             formats_parts.append(f"'{format_ttk}'")
             storage_parts.append(storage_spec)
-            data_ranges.append(_tensor_data_range(item))
+            if is_output:
+                # Outputs carry no input_data_range (see TensorList branch).
+                data_ranges.append((None, None))
+            else:
+                key = str(name).casefold()
+                if key in block_index_upper and block_index_upper[key]:
+                    # Block-table entries are block indices: keep them positive
+                    # and bounded by the KV block count.
+                    data_ranges.append((1, int(block_index_upper[key])))
+                else:
+                    data_ranges.append(_tensor_data_range(item))
 
         if is_output:
             output_indexes.append(idx)
