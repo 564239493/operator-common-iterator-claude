@@ -1314,6 +1314,36 @@ def _translate_operand(node: ast.AST, columns: set, warnings: List[str]) -> Opti
     return None
 
 
+# PICT 判断一列是不是数值列
+_NUMERIC_PICT_TOKEN = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _pict_column_kind(values: List[Any]) -> str:
+    """判断一列在 PICT 里是数值列（取值全是数字）还是文本列；取值为空或含 None 时返回 ""。"""
+    if not values or any(v is None for v in values):
+        return ""
+    tokens = [_format_pict_value(v) for v in values]
+    if any(token is None for token in tokens):
+        return "text"
+    return "num" if all(_NUMERIC_PICT_TOKEN.fullmatch(token) for token in tokens) else "text"
+
+
+def _native_cross_comparison(left_col: str, op: ast.cmpop, right_col: str, columns: set,
+                             parameters: Optional[Dict[str, List[Any]]]) -> Optional[str]:
+    """两列比较写成 PICT 自带的 ``[left] op [right]``；不能这样写时返回 None。"""
+    op_sym = _PICT_CMP.get(type(op))
+    if op_sym is None:
+        return None
+    if left_col == right_col or left_col not in columns or right_col not in columns:
+        return None
+    parameters = parameters or {}
+    left_kind = _pict_column_kind(parameters.get(left_col, []))
+    right_kind = _pict_column_kind(parameters.get(right_col, []))
+    if not left_kind or left_kind != right_kind:
+        return None
+    return "[{}] {} [{}]".format(left_col, op_sym, right_col)
+
+
 def _translate_compare(node: ast.Compare, columns: set, warnings: List[str],
                        parameters: Optional[Dict[str, List[Any]]] = None) -> Optional[str]:
     """翻译单个（或链式）比较为 PICT。
@@ -1321,8 +1351,8 @@ def _translate_compare(node: ast.Compare, columns: set, warnings: List[str],
     PICT 要求列引用在比较符左侧（`0 <= [a]` 会被当作参数声明解析失败），
     因此常量为左的操作数会被交换并反转比较符（`0 <= [a]` -> `[a] >= 0`）。
     链式比较 `a <= x <= b` 展开为 `([x] >= a) AND ([x] <= b)`。
-    两个操作数都是列引用（跨参数比较，如 `x.dtype == weight.dtype`）无法用
-    PICT 表达（PICT 只支持 `[param] op value`），直接判为不可翻译。
+    两个操作数都是列引用（跨参数比较，如 `x.dimension <= y.dimension`）时，
+    写成 PICT 自带的两列比较 `[x_dimension] <= [y_dimension]`；不能这样写时判为不可翻译。
     """
     parameters = parameters or {}
     if len(node.ops) > 1:
@@ -1353,8 +1383,11 @@ def _translate_compare(node: ast.Compare, columns: set, warnings: List[str],
     right_node = node.comparators[0]
     left_col = _operand_column(left_node)
     right_col = _operand_column(right_node)
-    # 跨参数比较：两边都是列引用，PICT 不支持，剔除
+    # 跨参数比较：两边都是列引用，能写就写成 PICT 自带的两列比较
     if left_col is not None and right_col is not None:
+        native = _native_cross_comparison(left_col, op, right_col, columns, parameters)
+        if native is not None:
+            return native
         warnings.append(
             "cross-parameter comparison '[{}] {} [{}]' not expressible in PICT".format(left_col, op_sym, right_col))
         return None
@@ -1391,7 +1424,7 @@ def _expand_cross_equality(left_col: str, right_col: str,
                            warnings: List[str]) -> Optional[List[str]]:
     """把跨参数相等 `[left_col] == [right_col]` 展开为值枚举的 IF-THEN 约束。
 
-    PICT 只支持 `[param] op value`，无法表达 `[a] = [b]`，因此对两列取值交集中的
+    不能直接写成 PICT 自带的 `[a] = [b]` 时使用：对两列取值交集中的
     每个公共值 v 生成 `IF [a]=v THEN [b]=v;`（单向）。当值域一致时单向枚举即可
     完全表达相等（a 取任意值都被强制等于 b）；值域不对称或链式比较的传递性缺口，
     由后续约束二次过滤兜底。
@@ -1502,9 +1535,8 @@ def _collect_ternary(node: ast.AST, guard_terms: List[str], columns: set,
         if right is None:
             return None
         return left + right
-    # 叶子为跨参数相等（如 input.dtype == output.dtype）时，
-    # _translate_relation -> _translate_compare 会因两边都是列而返回 None。
-    # 改为按两列公共值枚举展开：`IF [guard] AND [left]=v THEN [right]=v;`
+    # 叶子为跨参数相等（如 input.dtype == output.dtype）：有守卫时写成 `IF guard THEN ([left] = [right]);`，
+    # 不能直接写两列比较时退回按公共值展开
     if isinstance(node, ast.Constant) and node.value is True:
         return []
     if isinstance(node, ast.Constant) and node.value is False:
@@ -1514,11 +1546,15 @@ def _collect_ternary(node: ast.AST, guard_terms: List[str], columns: set,
         left_col = _operand_column(node.left)
         right_col = _operand_column(node.comparators[0])
         if left_col is not None and right_col is not None:
+            if not guard_terms:
+                # 没有守卫时就是一条普通比较
+                return _translate_compare_expr(node, columns, warnings, parameters)
+            native = _native_cross_comparison(left_col, node.ops[0], right_col, columns, parameters)
+            if native is not None:
+                return ["IF {} THEN ({});".format(" AND ".join(guard_terms), native)]
             eq_lines = _expand_cross_equality(left_col, right_col, parameters or {}, warnings)
             if eq_lines is None:
                 return None
-            if not guard_terms:
-                return eq_lines
             guard_str = " AND ".join(guard_terms)
             out: List[str] = []
             for ln in eq_lines:
@@ -1576,8 +1612,9 @@ def _translate_or_base(node: ast.BoolOp, columns: set, warnings: List[str],
     """把顶层 `... or ...` 翻译为 PICT。
 
     - 不含跨参数相等：`(a) OR (b)`，或含单个 `not A` 时转蕴含 `IF (A) THEN (rest);`；
-    - 含跨参数相等：转蕴含并把跨参相等按公共值枚举展开进 THEN，
-      例如 `(A == False) or (x.length == weight.length)` ->
+    - 含跨参数相等：转蕴含，相等写成 PICT 自带的两列比较，例如 `(A == False) or (x.length == weight.length)` ->
+      `IF (NOT ([A] = "false")) THEN [x_length] = [weight_length];`；
+      不能这样写时改按公共值枚举展开进 THEN ->
       `IF NOT ([A] = "false") AND [x_length] = v THEN [weight_length] = v;`（双向）。
     """
     parameters = parameters or {}
@@ -1681,22 +1718,30 @@ def _translate_or_base(node: ast.BoolOp, columns: set, warnings: List[str],
         warnings.append(
             "cross-parameter equality OR with 'in' guard is too expensive for PICT; dropped")
         return None
+    guard_str = " AND ".join(guards)
+
+    lines: List[str] = []
+    # 不能直接写两列比较、要按公共值展开的列对
+    pairs_to_expand: List[Tuple[str, str]] = []
+    for left_col, right_col in cross_eqs:
+        native = _native_cross_comparison(left_col, ast.Eq(), right_col, columns, parameters)
+        if native is not None:
+            lines.append("IF {} THEN {};".format(guard_str, native))
+        else:
+            pairs_to_expand.append((left_col, right_col))
     # 共享左列的多个跨参相等（如 bias.dtype==input.dtype and
     # bias.dtype==weight.dtype）按展开规模设上限：
     # 预计生成行数 = sum(各 pair 公共值数)，超限才拒绝（仍交二次过滤兜底）。
-    left_cols = [lc for lc, _ in cross_eqs]
+    left_cols = [lc for lc, _ in pairs_to_expand]
     if len(left_cols) != len(set(left_cols)):
         est_lines = 0
-        for left_col, right_col in cross_eqs:
+        for left_col, right_col in pairs_to_expand:
             est_lines += len(_common_values(left_col, right_col, parameters))
         if est_lines > _CROSS_EQ_SHARED_LEFT_MAX_LINES:
             warnings.append(
                 "cross-parameter equality OR with shared left column is too expensive for PICT; dropped")
             return None
-    guard_str = " AND ".join(guards)
-
-    lines: List[str] = []
-    for left_col, right_col in cross_eqs:
+    for left_col, right_col in pairs_to_expand:
         common = _common_values(left_col, right_col, parameters)
         if not common:
             warnings.append(
@@ -2184,8 +2229,11 @@ def _translate_compare_expr(node: ast.Compare, columns: set, warnings: List[str]
     op = node.ops[0]
     left_col = _operand_column(node.left)
     right_col = _operand_column(node.comparators[0])
-    # 跨参数比较：两边都是列引用
+    # 跨参数比较：两边都是列引用，能写就写成 PICT 自带的两列比较
     if left_col is not None and right_col is not None:
+        native = _native_cross_comparison(left_col, op, right_col, columns, parameters)
+        if native is not None:
+            return ["({});".format(native)]
         if isinstance(op, ast.Eq):
             return _expand_cross_equality(left_col, right_col, parameters, warnings)
         warnings.append(

@@ -13,8 +13,11 @@ from agent.generators.operator_param_combine.combination_result_generator.covera
 from agent.generators.operator_param_combine.combination_result_generator.coverage.universe import PairUniverse
 from agent.generators.operator_param_combine.combination_result_generator.coverage.value import FactorValue
 
+from agent.generators.operator_param_combine.combination_result_generator.generator import pict_generator as pg_module
 from agent.generators.operator_param_combine.combination_result_generator.generator.pict_generator import PICTGenerator, \
-    _guarded_cross_eq_lines, _translate_or
+    _guarded_cross_eq_lines, _native_cross_comparison, _pict_column_kind, \
+    _parse_tsv, _run_pict, _translate_constraint, _translate_or, \
+    convert_domain_json_to_pict_model, resolve_pict_command_with_fallback
 from agent.generators.operator_param_combine.combination_result_generator.generator.candidate_generator import CandidateGenerator
 from agent.generators.operator_param_combine.combination_result_generator.generator.generator_options import GeneratorOptions
 from agent.generators.operator_param_combine.combination_result_generator.generator.model import GenerationResult
@@ -424,3 +427,254 @@ class TestTranslateOrGuardedCrossEq:
         assert any(line.startswith("(") and " OR " in line for line in result)
 
 
+class TestNativeCrossComparison:
+    """两个参数之间的比较，直接写成 PICT 自带的两列比较 ``[a] op [b]``。"""
+
+    # 模型里的列（参数名_属性名）及其取值
+    COLUMNS = {
+        "gamma_dimension", "x1_dimension", "x_dtype", "y_dtype", "z_dtype",
+        "s_range_value", "x_length", "y_length", "a_is_present", "b_is_present",
+    }
+    DOMAINS = {
+        "gamma_dimension": [1, 2, 3, 4], "x1_dimension": [1, 2, 3, 4],
+        "x_dtype": ["FLOAT16", "FLOAT32", "INT8"], "y_dtype": ["FLOAT16", "FLOAT32", "INT8"],
+        "z_dtype": ["FLOAT16", "INT8"],
+        "s_range_value": [0, 1, 2], "x_length": [1, 2, 128], "y_length": [1, 128, 512],
+        "a_is_present": [True, False], "b_is_present": [True, False],
+    }
+
+    def _translate(self, expr: str, domains=None):
+        """翻译一条约束，返回 (PICT 文本, warnings)。"""
+        return _translate_constraint(expr, self.COLUMNS, self.DOMAINS if domains is None else domains, [])
+
+    def test_top_level_ordering_between_columns_is_one_line(self) -> None:
+        """顶层的大小比较：一行（以前被丢弃）。"""
+        text, warnings = self._translate("gamma.dimension <= x1.dimension")
+        assert text == "([gamma_dimension] <= [x1_dimension]);"
+        assert warnings == []
+
+    @pytest.mark.parametrize(
+        "expr, expected",
+        [
+            ("gamma.dimension == x1.dimension", "([gamma_dimension] = [x1_dimension]);"),
+            ("gamma.dimension != x1.dimension", "([gamma_dimension] <> [x1_dimension]);"),
+            ("x.dtype == y.dtype", "([x_dtype] = [y_dtype]);"),
+            ("gamma.dimension < x1.dimension", "([gamma_dimension] < [x1_dimension]);"),
+            ("gamma.dimension > x1.dimension", "([gamma_dimension] > [x1_dimension]);"),
+            ("gamma.dimension >= x1.dimension", "([gamma_dimension] >= [x1_dimension]);"),
+        ],
+    )
+    def test_top_level_six_operators(self, expr: str, expected: str) -> None:
+        """六种比较符。"""
+        text, warnings = self._translate(expr)
+        assert text == expected
+        assert warnings == []
+
+    def test_equality_with_different_domains_is_still_one_line(self) -> None:
+        """两列取值不同时也是一行。"""
+        text, warnings = self._translate("x.dtype == z.dtype")
+        assert text == "([x_dtype] = [z_dtype]);"
+        assert warnings == []
+
+    def test_ordering_as_ternary_condition(self) -> None:
+        """比较在三元表达式的条件里。"""
+        text, warnings = self._translate("(x.length == y.length) if (gamma.dimension <= x1.dimension) else True")
+        assert text == "IF ([gamma_dimension] <= [x1_dimension]) THEN ([x_length] = [y_length]);"
+        assert warnings == []
+
+    def test_equality_in_ternary_conclusion_is_not_expanded(self) -> None:
+        """等号在三元表达式的结果位置，带条件。"""
+        text, warnings = self._translate('(x.dtype == y.dtype) if (x.dtype in ["FLOAT16", "FLOAT32"]) else True')
+        assert text == 'IF ([x_dtype] in {"FLOAT16", "FLOAT32"}) THEN ([x_dtype] = [y_dtype]);'
+        assert warnings == []
+
+    def test_and_terms_keep_one_line_each(self) -> None:
+        """and 连接的两条比较各一行。"""
+        text, warnings = self._translate("x.dtype == y.dtype and gamma.dimension >= x1.dimension")
+        assert text == "([x_dtype] = [y_dtype]);\n([gamma_dimension] >= [x1_dimension]);"
+        assert warnings == []
+
+    def test_chained_comparison_between_constant_and_column(self) -> None:
+        """链式比较拆成两行。"""
+        text, warnings = self._translate("0 <= s.range_value < gamma.dimension")
+        assert text == "([s_range_value] >= 0);\n([s_range_value] < [gamma_dimension]);"
+        assert warnings == []
+
+    def test_or_disjunct_keeps_column_ordering(self) -> None:
+        """or 的一支是两列比较。"""
+        text, warnings = self._translate("s.range_value == 2 or (gamma.dimension < x1.dimension)")
+        assert text == "(([s_range_value] = 2) OR ([gamma_dimension] < [x1_dimension]));"
+        assert warnings == []
+
+    @pytest.mark.parametrize(
+        "expr, expected",
+        [
+            # ``A or (x == y)`` 等价于 ``A 不成立 -> x == y``
+            ("s.range_value == 2 or x.length == y.length",
+             "IF (NOT ([s_range_value] = 2)) THEN [x_length] = [y_length];"),
+            ("not(s.range_value == 2) or (x.length == y.length)",
+             "IF ([s_range_value] = 2) THEN [x_length] = [y_length];"),
+        ],
+    )
+    def test_equality_in_or_is_written_as_one_guarded_line(self, expr: str, expected: str) -> None:
+        """or 带条件的等号：一行 IF-THEN（以前按公共值展开成多行）。"""
+        text, warnings = self._translate(expr)
+        assert text == expected
+        assert warnings == []
+
+    def test_any_of_column_equalities(self) -> None:
+        """any([...]) 里的两列相等。"""
+        text, warnings = self._translate("any([x.dtype == y.dtype, gamma.dimension == x1.dimension])")
+        assert text == "(([x_dtype] = [y_dtype]) OR ([gamma_dimension] = [x1_dimension]));"
+        assert warnings == []
+
+    def test_same_column_is_not_compared_to_itself(self) -> None:
+        """同一列和自己比：PICT 不允许，退回按公共值展开。"""
+        text, warnings = self._translate("x.dtype == x.dtype")
+        assert text is not None
+        assert "[x_dtype] = [x_dtype]" not in text
+        assert all(line.startswith('IF [x_dtype] = "') for line in text.splitlines())
+
+    def test_columns_of_different_types_are_not_compared_directly(self) -> None:
+        """数值列和文本列比较：PICT 报类型不同，保持原来的处理。"""
+        text, warnings = self._translate("s.range_value == x.dtype")
+        assert text is None
+        assert any("has no common value" in w for w in warnings)
+
+        text, warnings = self._translate("s.range_value > x.dtype")
+        assert text is None
+        assert any("not expressible" in w for w in warnings)
+
+    def test_column_types_unknown_falls_back_to_expansion(self) -> None:
+        """判断不了列类型：退回按公共值展开。"""
+        text, warnings = self._translate("x.dtype == y.dtype", domains={})
+        assert text is None
+        assert any("has no common value" in w for w in warnings)
+
+    def test_missing_column_falls_back_to_previous_handling(self) -> None:
+        """列不在模型里：保持原来的处理。"""
+        text, warnings = _translate_constraint("x.dtype == missing.dtype", {"x_dtype"}, {"x_dtype": ["FLOAT16"]}, [])
+        assert text is None
+        assert any("has no common value" in w for w in warnings)
+
+    def test_column_type_follows_what_is_written_in_the_model(self) -> None:
+        """PICT 只看取值写出来像不像数字。"""
+        assert _pict_column_kind([1, 2, 2.5]) == "num"
+        assert _pict_column_kind(["1", "2"]) == "num"
+        assert _pict_column_kind(["FLOAT16", "INT8"]) == "text"
+        assert _pict_column_kind([True, False]) == "text"
+        assert _pict_column_kind([0, 1, "static"]) == "text"
+        assert _pict_column_kind([None, [-2, -1]]) == ""
+        assert _pict_column_kind([]) == ""
+
+    def test_native_helper_returns_none_when_not_applicable(self) -> None:
+        """不能写成两列比较的几种情况都返回 None。"""
+        assert _native_cross_comparison(
+            "x_dtype", ast.Eq(), "y_dtype", self.COLUMNS, self.DOMAINS) == "[x_dtype] = [y_dtype]"
+        assert _native_cross_comparison(
+            "x_dtype", ast.Eq(), "x_dtype", self.COLUMNS, self.DOMAINS) is None
+        assert _native_cross_comparison(
+            "x_dtype", ast.Eq(), "nope_dtype", self.COLUMNS, self.DOMAINS) is None
+        assert _native_cross_comparison(
+            "x_dtype", ast.Eq(), "y_dtype", self.COLUMNS, None) is None
+        assert _native_cross_comparison(
+            "s_range_value", ast.Lt(), "x_dtype", self.COLUMNS, self.DOMAINS) is None
+        assert _native_cross_comparison(
+            "s_range_value", ast.In(), "x_dtype", self.COLUMNS, self.DOMAINS) is None
+
+    def test_convert_domain_json_writes_column_comparisons_directly(self) -> None:
+        """走正式入口：三条比较都进模型。"""
+        domain_data = {
+            "parameters": {
+                "gamma": {"dimension": [1, 2, 3, 4]},
+                "x1": {"dimension": [1, 2, 3, 4]},
+                "x": {"dtype": ["FLOAT16", "FLOAT32", "INT8"], "length": [1, 2, 128]},
+                "y": {"dtype": ["FLOAT16", "FLOAT32", "INT8"], "length": [1, 128, 512]},
+                "s": {"range_value": [0, 1, 2]},
+            },
+            "constraints": [
+                "gamma.dimension <= x1.dimension",
+                "x.dtype == y.dtype",
+                "(x.length == y.length) if (s.range_value == 2) else True",
+            ],
+        }
+        model = convert_domain_json_to_pict_model("TestNativeCross", domain_data)
+        assert model.dropped_constraints == []
+        assert model.pict_constraints == [
+            "([gamma_dimension] <= [x1_dimension]);",
+            "([x_dtype] = [y_dtype]);",
+            "IF ([s_range_value] = 2) THEN ([x_length] = [y_length]);",
+        ]
+
+    def test_real_pict_accepts_column_comparisons_and_rows_satisfy_them(self, tmp_path) -> None:
+        """用项目自带的 PICT 实跑，每一行都满足这三条比较。"""
+        command = resolve_pict_command_with_fallback()
+        if command is None:
+            pytest.skip("PICT 可执行文件不可用")
+        model_path = tmp_path / "column_comparison_model.txt"
+        if " " in str(model_path):
+            pytest.skip("PICT 打不开带空格的路径")
+
+        domain_data = {
+            "parameters": {
+                "gamma": {"dimension": [1, 2, 3, 4]},
+                "x1": {"dimension": [1, 2, 3, 4]},
+                "x": {"dtype": ["FLOAT16", "FLOAT32", "INT8"], "length": [1, 2, 128]},
+                "y": {"dtype": ["FLOAT16", "FLOAT32", "INT8"], "length": [1, 128, 512]},
+                "s": {"range_value": [0, 1, 2]},
+            },
+            "constraints": [
+                "gamma.dimension <= x1.dimension",
+                "x.dtype == y.dtype",
+                "(x.length == y.length) if (s.range_value == 2) else True",
+            ],
+        }
+        model = convert_domain_json_to_pict_model("TestNativeCross", domain_data)
+        model_path.write_text(model.model_text, encoding="utf-8")
+
+        result, _ = _run_pict(command, str(model_path), 2, None, 60)
+
+        assert result is not None and result.returncode == 0, result.stderr if result else None
+        cases, _ = _parse_tsv(result.stdout)
+        assert cases
+        for row in cases:
+            assert row["gamma_dimension"] <= row["x1_dimension"]
+            assert row["x_dtype"] == row["y_dtype"]
+            if row["s_range_value"] == 2:
+                assert row["x_length"] == row["y_length"]
+
+    def test_generate_with_real_pict_keeps_rows_that_satisfy_the_comparison(self, tmp_path) -> None:
+        """走完整的 generate()，留下的每一行都满足这条比较。"""
+        command = resolve_pict_command_with_fallback()
+        if command is None:
+            pytest.skip("PICT 可执行文件不可用")
+        domain_data = {
+            "parameters": {
+                "gamma": {"dimension": [1, 2, 3, 4], "range_value": ["Typical"], "is_present": [True]},
+                "x1": {"dimension": [1, 2, 3, 4], "range_value": ["Typical"], "is_present": [True]},
+            },
+            "constraints": ["gamma.dimension <= x1.dimension"],
+        }
+        domain_path = tmp_path / "domain_data.json"
+        domain_path.write_text(json.dumps(domain_data), encoding="utf-8")
+        config = load_config(str(domain_path))
+        constraint = build_constraint(config.constraints, list(config.parameters.keys()))
+        universe, tracker, builder = build_universe_and_tracker(config, constraint)
+        options = GeneratorOptions()
+        candidate_gen = CandidateGenerator(
+            config=config, constraint=constraint, random_seed=options.random_seed,
+            universe=universe, coverage_tracker=tracker,
+        )
+        gen = PICTGenerator(
+            universe=universe, coverage_tracker=tracker, constraint=constraint, config=options,
+            candidate_generator=candidate_gen, pair_builder=builder, operator_name="TestNativeCross",
+            domain_data=domain_data, model_output_dir=str(tmp_path), pict_exe=command.executable,
+        )
+
+        result = gen.generate()
+
+        assert gen.pict_used
+        rows = [(case.values["gamma"]["dimension"], case.values["x1"]["dimension"]) for case in result.suite.cases]
+        assert rows and all(gamma <= x1 for gamma, x1 in rows)
+        saved = (tmp_path / "TestNativeCross_pict_model.txt").read_text(encoding="utf-8")
+        assert "([gamma_dimension] <= [x1_dimension]);" in saved
