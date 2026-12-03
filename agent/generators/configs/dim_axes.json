@@ -796,7 +796,8 @@
           "axes": {
             "b": {"ranges": [[1, 4], [5, 8], [9, 16]]},
             "qS": {"ranges": [[128, 319], [320, 511], [512, 703], [704, 895], [896, 1087], [1088, 1279], [1280, 1471], [1472, 1663], [1664, 1855], [1856, 2047]]},
-            "oriKvS": {"ranges": [[1025, 8192], [8193, 16384], [16385, 65536], [65537, 131072], [131073, 250000]]},
+            "kvExtra": {"typical": [1024, 4096, 16384, 65536], "ranges": [[1024, 8192], [8193, 65536], [65537, 250000]]},
+            "oriKvS": {"expr": "qS + kvExtra"},
             "cmpKvS": {"expr": "oriKvS // cmpRatio"},
             "qT": {"expr": "b * qS"},
             "oriKvT": {"expr": "b * oriKvS"},
@@ -811,8 +812,11 @@
             "oriKvBlockSize": {"typical": [128, 256, 512]},
             "cmpKvBlockNums": {"expr": "((cmpKvS + cmpKvBlockSize - 1) // cmpKvBlockSize) * b"},
             "cmpKvBlockSize": {"typical": [128, 256, 512]},
+            "oriKvBlocks": {"expr": "(oriKvS + oriKvBlockSize - 1) // oriKvBlockSize"},
+            "cmpKvBlocks": {"expr": "(cmpKvS + cmpKvBlockSize - 1) // cmpKvBlockSize"},
             "cmpRatio": {"typical": [1, 4, 128]}
           },
+          "asserts": ["qS <= oriKvS"],
           "layouts": {
             "BSND_PA_BBND": {
               "q": ["b", "qS", "qN", "kvD"],
@@ -820,6 +824,12 @@
               "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
               "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
+              "sequsedQOptional": ["b"],
+              "sequsedOriKvOptional": ["b"],
+              "sequsedCmpKvOptional": ["b"],
+              "cmpResidualKvOptional": ["b"],
+              "oriBlockTableOptional": ["b", "oriKvBlocks"],
+              "cmpBlockTableOptional": ["b", "cmpKvBlocks"],
               "sinksOptional": ["qN"],
               "attnOutOut": ["b", "qS", "qN", "kvD"],
               "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
@@ -830,6 +840,12 @@
               "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
               "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
+              "sequsedQOptional": ["b"],
+              "sequsedOriKvOptional": ["b"],
+              "sequsedCmpKvOptional": ["b"],
+              "cmpResidualKvOptional": ["b"],
+              "oriBlockTableOptional": ["b", "oriKvBlocks"],
+              "cmpBlockTableOptional": ["b", "cmpKvBlocks"],
               "sinksOptional": ["qN"],
               "attnOutOut": ["qT", "qN", "kvD"],
               "softmaxLseOutOptional": ["kvN", "qT", "G"]
