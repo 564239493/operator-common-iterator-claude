@@ -607,6 +607,8 @@ class PictModel:
     # 默认空 dict：无 token 时行为与历史版本完全一致（回滚安全）。
     token_map: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     constraint_map: Dict[str, List[str]] = field(default_factory=dict)
+    # 不改写算术时的约束行；PICT 第一次超时会换成它们重试
+    lines_without_arithmetic: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -2346,7 +2348,7 @@ def _translate_expr(node: ast.AST, columns: set, warnings: List[str],
     return None
 
 
-# ---- max()/min() 的比较 ------------------------------------------------------ #
+# ---- max()/min() 的比较、带算术的比较 ----------------------------------------- #
 
 # 直接参与比较的「参数.属性」最多 3 个（4 个 PICT 会崩溃），其余参数按取值算成常数；
 _MAX_MIN_COL_ARGS = 3
@@ -2360,6 +2362,29 @@ def _max_min_func(node: ast.AST) -> Optional[str]:
             and node.func.id in ("max", "min"):
         return node.func.id
     return None
+
+
+def _has_arith(node: ast.AST) -> bool:
+    """式中是否有加减乘除、取模，或对式子取负号（负数常数不算）。"""
+    return any(isinstance(s, ast.BinOp) or (isinstance(s, ast.UnaryOp) and isinstance(s.op, (ast.USub, ast.UAdd))
+                                             and not isinstance(s.operand, ast.Constant))
+               for s in ast.walk(node))
+
+
+def _wrap_arith(node: ast.AST) -> ast.AST:
+    """把比较里带算术、又不是 max()/min() 的一边包成 max(n)，让它按 max()/min() 的比较改写。"""
+
+    class Wrap(ast.NodeTransformer):
+        def visit_Compare(self, compare: ast.Compare) -> ast.AST:
+            if not any(type(op) in _PICT_CMP for op in compare.ops):
+                return compare
+            # 只包这一层比较的两边，不进入两边的内部
+            operands = [n if _max_min_func(n) is not None or not _has_arith(n)
+                        else ast.Call(func=ast.Name(id="max"), args=[n], keywords=[])
+                        for n in [compare.left] + list(compare.comparators)]
+            return ast.Compare(left=operands[0], ops=compare.ops, comparators=operands[1:])
+
+    return ast.fix_missing_locations(Wrap().visit(node))
 
 
 def _is_max_min_compare(node: ast.AST) -> bool:
@@ -2444,21 +2469,15 @@ def _expand_max_min(node: ast.Compare, parameters: Optional[Dict[str, List[Any]]
         """常数和没被取值的「参数.属性」原样保留，其余用当前取值算成常数。"""
         if is_plain(n) and _operand_column(n) not in enum_cols:
             return n
+        if _max_min_func(n) and len(n.args) == 1:          # 只有一个参数的 max()/min() 就是这个参数本身
+            n = n.args[0]
         value = evaluator.visit(n)
         if not isinstance(value, (bool, int, float, str)):
             raise ValueError("not a constant: {!r}".format(value))
         return ast.Constant(value=value)
 
-    terms: List[ast.AST] = []
-    for values in _product(*domains):
-        evaluator.context = {}                 # 取值上下文：{参数: {属性: 取值}}
-        for col, value in zip(enum_cols, values):
-            evaluator.context.setdefault(node_of[col].value.id, {})[node_of[col].attr] = value
-        try:
-            x = resolved(left)
-            items = [resolved(arg) for arg in call.args]
-        except Exception:
-            return None
+    def decide(x: ast.AST, items: List[ast.AST]) -> List[ast.AST]:
+        """取值代进去以后，这个比较写成若干项。"""
         # 常数只留一个（max 留最大的，min 留最小的）；同一个「参数.属性」写了两遍也只留一个
         constants = [item.value for item in items if isinstance(item, ast.Constant)]
         items = list({_operand_column(item): item for item in items if isinstance(item, ast.Attribute)}.values())
@@ -2473,22 +2492,35 @@ def _expand_max_min(node: ast.Compare, parameters: Optional[Dict[str, List[Any]]
                     return [head]
                 cond = _bool_node([compare(ast.GtE if func == "max" else ast.LtE, items[i], other) for other in rest])
                 return _require_if(cond, [head]) + _require_if(ast.UnaryOp(op=ast.Not(), operand=cond), pick(i + 1))
-            new = pick(0)
-        elif (func == "max") == (op in (ast.Gt, ast.GtE)):
-            new = [compare(op, x, item) for item in items]             # X >= max(A, B) 即 X >= A 且 X >= B
-        else:
-            new = [_bool_node([compare(op, x, item) for item in items], is_and=False)]   # X < max(A, B) 即 X < A 或 X < B
+            return pick(0)
+        if (func == "max") == (op in (ast.Gt, ast.GtE)):
+            return [compare(op, x, item) for item in items]             # X >= max(A, B) 即 X >= A 且 X >= B
+        return [_bool_node([compare(op, x, item) for item in items], is_and=False)]   # X < max(A, B) 即 X < A 或 X < B
+
+    terms: List[ast.AST] = []
+    undecided = 0
+    for values in _product(*domains):
+        evaluator.context = {}                 # 取值上下文：{参数: {属性: 取值}}
+        for col, value in zip(enum_cols, values):
+            evaluator.context.setdefault(node_of[col].value.id, {})[node_of[col].attr] = value
+        try:
+            x = resolved(left)
+            new = decide(x, [resolved(arg) for arg in call.args])
+        except Exception:
+            undecided += 1       # 这个组合算不出来（例如除数为 0、取值是 None）：不写行，留给出表后的逐行检查
+            continue
         here = conds + [ast.Compare(left=node_of[col], ops=[ast.Eq()], comparators=[ast.Constant(value=v)])
                         for col, v in zip(enum_cols, values)]
         if not here and any(_is_bool(item, False) for item in new):
             return None           # 整条恒假：没法写进 PICT
         terms += _require_if(_bool_node(here), new)    # 某个组合下恒假时，这里变成「这些条件不能同时成立」
-    return terms
+    # 每个组合都算不出来：没法改写
+    return None if undecided == math.prod(len(values) for values in domains) else terms
 
 
 def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
                    conds: List[ast.AST]) -> Optional[List[ast.AST]]:
-    """把表达式改写成若干项（全部成立）；没有可改写的 max()/min() 比较时返回 None。
+    """把表达式改写成若干项（全部成立）；没有可改写的 max()/min() 或算术比较时返回 None。
 
     conds 是外层条件（所在三元的条件成立、所在 or 的其余分支不成立）：改写出来的项只在
     这些条件都成立时才要求。
@@ -2513,9 +2545,8 @@ def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
                 terms += _require_if(_bool_node(conds), [value])
                 continue
             part = _max_min_terms(value, parameters, conds + [_bool_node(plain)] if plain and conds else conds)
-            if part is None:
-                return None
-            terms += part
+            # 改写不了的项照常翻译，翻译不了就丢掉，不影响其他项
+            terms += part if part else _require_if(_bool_node(conds), [value])
         return terms
     # or：其余分支都不成立时，这一支才必须成立；三元：条件成立时要求一个分支，不成立时要求另一个分支
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
@@ -2526,12 +2557,14 @@ def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
         return None
     terms = []
     for branch, others in branches:
-        if not _has_max_min_compare(branch):
-            continue
+        if not _has_max_min_compare(branch) and not isinstance(node, ast.IfExp):
+            continue                      # or 的这一支不要求成立
         rest = _negate(others[0] if len(others) == 1 else ast.BoolOp(op=ast.Or(), values=others))
         if rest is None or any(_has_max_min_compare(o) for o in others):    # 其余分支里也有 max()/min() 的比较，没法取反
             return None
-        part = _max_min_terms(branch, parameters, conds + [rest])
+        # 三元里不含 max()/min() 比较的分支，在其余条件下也必须成立
+        part = _max_min_terms(branch, parameters, conds + [rest]) if _has_max_min_compare(branch) \
+            else _require_if(_bool_node(conds + [rest]), [branch])
         if part is None:
             return None
         terms += part
@@ -2539,9 +2572,10 @@ def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
 
 def _translate_constraint(expr: str, columns: set,
                           parameters: Optional[Dict[str, List[Any]]] = None,
-                          param_names=None) -> Tuple[Optional[str], List[str]]:
+                          param_names=None, rewrite_arithmetic: bool = True) -> Tuple[Optional[str], List[str]]:
     """翻译单条约束；返回 (pict_text 或 None, warnings)。None 表示应剔除。
 
+    ``rewrite_arithmetic`` 为假时，带算术的比较不做改写。
     ``param_names`` 为真实参数名清单：若参数名是 Python 关键字（如 ``from``），
     先在文本层转义为 ``from_`` 通过 ast.parse，再还原 AST 名称，下游列名仍按
     真实参数名（``from_range_value``）生成。
@@ -2553,7 +2587,10 @@ def _translate_constraint(expr: str, columns: set,
         tree = ExpressionPreprocessor.parse_expression(expr, param_names)
     except SyntaxError as exc:
         return None, ["python syntax error: {}".format(exc)]
-    node = tree.body
+    original, node = tree.body, tree.body
+    if rewrite_arithmetic and _has_arith(node):
+        # 比较的一方带算术：包成只有一个参数的 max()，和 max()/min() 的比较用同一个办法改写
+        node = _wrap_arith(node)
     lines = None
     if _has_max_min_compare(node):
         # 有 max()/min() 的比较：先改写成只用两列比较的若干项，逐项翻译（翻译不了的项按 and 的原规则丢掉）
@@ -2564,9 +2601,10 @@ def _translate_constraint(expr: str, columns: set,
                 lines = [line for part in parts if part for line in part]
         if lines is None:
             # 超出 PICT 承受能力，或这个位置没法改写：按原表达式处理
-            warnings.append("max()/min() comparison not rewritten: too large for PICT or not expressible")
+            warnings.append("comparison with max()/min() or arithmetic not rewritten: "
+                            "too large for PICT or not expressible")
     if lines is None:
-        lines = _translate_expr(node, columns, warnings, parameters)
+        lines = _translate_expr(original, columns, warnings, parameters)
     if lines is None:
         return None, warnings
     if not lines:
@@ -2640,10 +2678,11 @@ def convert_domain_json_to_pict_model(operator_name: str,
     pict_constraints: List[str] = []
     dropped_constraints: List[str] = []
     constraint_map: Dict[str, List[str]] = {}
+    lines_without_arithmetic: List[str] = []
     col_set = set(columns)
+    param_names = list(raw_parameters.keys())
     for c in constraints:
-        translated, ws = _translate_constraint(
-            c, col_set, typed_domains, list(raw_parameters.keys()))
+        translated, ws = _translate_constraint(c, col_set, typed_domains, param_names)
         if translated is None:
             dropped_constraints.append(c)
             warnings.extend(ws or ["untranslatable constraint dropped: {}".format(c[:80])])
@@ -2657,6 +2696,8 @@ def convert_domain_json_to_pict_model(operator_name: str,
             pict_lines = [line for line in translated.splitlines() if line.strip()]
             constraint_map[c] = pict_lines
             pict_constraints.extend(pict_lines)
+            without_arith, _ = _translate_constraint(c, col_set, typed_domains, param_names, False)
+            lines_without_arithmetic += (without_arith or "").splitlines()
             logger.info("[pict-translate] MAPPED  : %s || -> %d pict line(s)", c, len(pict_lines))
             for line in pict_lines:
                 logger.info("[pict-translate]    ->   : %s", line)
@@ -2688,7 +2729,8 @@ def convert_domain_json_to_pict_model(operator_name: str,
         warnings=warnings,
         operator_name=operator_name,
         token_map=token_map,
-        constraint_map=constraint_map
+        constraint_map=constraint_map,
+        lines_without_arithmetic=lines_without_arithmetic,
     )
 
 
@@ -2847,6 +2889,9 @@ def execute_pict(
 
         param_lines, cons_lines = _split_model(model_text)
         remaining = list(cons_lines)
+        # 不改写算术时的约束行；模型里有按算术改写的行时，第一次超时就换成它们重试
+        plain = list(getattr(model, "lines_without_arithmetic", None) or [])
+        plain = [] if plain == remaining else plain
         rounds: List[PictRoundResult] = []
         removed: List[str] = []
         final_category = PictFailureCategory.MODEL_SYNTAX_ERROR
@@ -2866,6 +2911,16 @@ def execute_pict(
                     failure_category=PictFailureCategory.TIMEOUT, returncode=None,
                     stderr="timeout after {}s".format(timeout), stdout="")
                 rounds.append(round_result)
+                if plain:
+                    # 按算术改写的行有时会让 PICT 超时：第一次超时先换成不改写算术时的约束行再重试。
+                    # 这些约束仍由出表后的逐行检查生效，所以不记入 removed
+                    kept = [line for line in plain if line not in removed]
+                    logger.warning("pict round %d timed out; dropped the lines rewritten from arithmetic "
+                                   "(%d -> %d constraint lines) and will retry", round_idx, len(remaining), len(kept))
+                    remaining[:] = kept
+                    plain = []
+                    final_category = PictFailureCategory.TIMEOUT
+                    continue
                 # M1-2：超时批量松弛。依据（2026-11-17 实测）：PICT 对这类模型呈
                 # 双峰分布——可解时 1s 出结果，不可解时 600s 也无进展；且瓶颈是
                 # 模型级耦合总量而非单行复杂度（移除组与保留组的单行复杂度区间
@@ -2900,6 +2955,14 @@ def execute_pict(
                 failure_category=category, returncode=res.returncode,
                 stderr=cleaned_err, stdout=cleaned_out)
             rounds.append(round_result)
+            if category == PictFailureCategory.TIMEOUT and plain:     # 同上：换成不改写算术时的约束行
+                kept = [line for line in plain if line not in removed]
+                logger.warning("pict round %d timed out (exit); dropped the lines rewritten from arithmetic "
+                               "(%d -> %d constraint lines) and will retry", round_idx, len(remaining), len(kept))
+                remaining[:] = kept
+                plain = []
+                final_category = PictFailureCategory.TIMEOUT
+                continue
 
             if write_artifacts:
                 _write_json("{}_round_{:02d}_stderr.txt".format(base, round_idx),

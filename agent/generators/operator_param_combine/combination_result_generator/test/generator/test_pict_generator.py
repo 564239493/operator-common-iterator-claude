@@ -4,6 +4,7 @@ import json
 import os
 import logging
 import re
+import subprocess
 from typing import List
 
 import pytest
@@ -833,11 +834,20 @@ class TestMaxMinComparison:
                         "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] <> [b_dimension]);")
 
     def test_untranslatable_sibling_term_is_dropped(self) -> None:
-        """and 里另有翻译不了的项（带减法的 or）：只丢那一项，改写出来的行照常保留。"""
+        """and 里另有翻译不了的项（张量 shape 的比较）：只丢那一项，改写出来的行照常保留。"""
         text, _ = self._translate(
-            "out.dimension == max(a.dimension, b.dimension) and (a.dimension - b.dimension == 1 or a.dimension == 4)")
+            "out.dimension == max(a.dimension, b.dimension) and (a.shape[0] == b.shape[0] or a.dimension == 4)")
         assert text == ("IF ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
                         "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] = [b_dimension]);")
+
+    def test_other_branch_of_ternary(self) -> None:
+        """三元里不含 max()/min() 的那一支，在条件不成立时也要成立。"""
+        text, _ = self._translate(
+            "(out.dimension == max(a.dimension, b.dimension)) if (s.range_value == 0) else (out.dimension == c.dimension)")
+        assert text == ("IF ([s_range_value] = 0) AND ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+                        "IF ([s_range_value] = 0) AND (NOT ([a_dimension] >= [b_dimension])) "
+                        "THEN ([out_dimension] = [b_dimension]);\n"
+                        "IF ([s_range_value] <> 0) THEN ([out_dimension] = [c_dimension]);")
 
     def test_chained_comparison(self) -> None:
         """链式比较：先拆成两两比较，再各自改写。"""
@@ -852,7 +862,7 @@ class TestMaxMinComparison:
                      "out.dimension == max(a.dimension, b.dimension, c.dimension + 1, d.dimension + 1)"):
             text, warnings = self._translate(expr)
             assert text is None
-            assert any("max()/min() comparison not rewritten" in w for w in warnings)
+            assert any("not rewritten" in w for w in warnings)
 
     def test_always_true_or_false(self) -> None:
         """两边都是常数：恒真不进模型，恒假和原来一样被剔除。"""
@@ -928,3 +938,201 @@ class TestMaxMinComparison:
         rows = [(case.values["out"]["dimension"], case.values["a"]["dimension"], case.values["b"]["dimension"])
                 for case in result.suite.cases]
         assert len(rows) >= 10 and all(out == max(a, b) for out, a, b in rows)
+
+
+class TestArithmeticComparison:
+    """和算术式（加减乘除、取模、负号）的比较：算术式里的列按候选值逐个取值算成常数（以前被丢弃）。"""
+
+    COLUMNS = {"out_dimension", "x_dimension", "a_dimension", "b_dimension", "t_dimension", "dim_range_value",
+               "keepDim_range_value", "numHeads_range_value", "numKeyValueHeads_range_value", "s_range_value",
+               "p_range_value", "q_range_value", "u_range_value"}
+    DOMAINS = {
+        "out_dimension": [0, 1, 2, 3, 4], "x_dimension": [1, 2, 3, 4], "a_dimension": [1, 2, 3, 4],
+        "b_dimension": [1, 2, 3, 4], "t_dimension": [1, 2, 3, 4], "dim_range_value": [-2, -1, 0, 1, 2],
+        "keepDim_range_value": [True, False], "numHeads_range_value": [1, 2, 4, 8],
+        "numKeyValueHeads_range_value": [0, 1, 2, 4], "s_range_value": [0, 1, 2],
+        "p_range_value": [1, 2, 3, 4, 5, 6, 7, 8], "q_range_value": [1, 2, 3, 4, 5, 6, 7, 8],
+        "u_range_value": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    }
+    REAL_CONSTRAINTS = [
+        "out.dimension == t.dimension + 1",
+        "-x.dimension <= dim.range_value <= x.dimension - 1",
+        "(numHeads.range_value % numKeyValueHeads.range_value == 0) if (numKeyValueHeads.range_value != 0) else True",
+        "(out.dimension != a.dimension + 1) if (s.range_value == 0) else (out.dimension != a.dimension + 2)",
+        "s.range_value != 1 or out.dimension == b.dimension * 2",
+    ]
+
+    def _translate(self, expr: str):
+        """翻译一条约束，返回 (PICT 文本, warnings)。"""
+        return _translate_constraint(expr, self.COLUMNS, self.DOMAINS, [])
+
+    @staticmethod
+    def _holds(expr: str, row: dict) -> bool:
+        """用 PICT 输出行里的取值求原表达式的值。"""
+        code = re.sub(r"(\w+)\.(\w+)", r'row["\1_\2"]', expr)
+        values = {k: {"true": True, "false": False}.get(v, v) if isinstance(v, str) else v for k, v in row.items()}
+        return eval(code, {"__builtins__": {}}, {"row": values})
+
+    def test_arithmetic_on_either_side(self) -> None:
+        """加减乘除、负号：算术式里的列每取一个值写一行。"""
+        text, warnings = self._translate("out.dimension == t.dimension + 1")
+        assert text == ("IF ([t_dimension] = 1) THEN ([out_dimension] = 2);\n"
+                        "IF ([t_dimension] = 2) THEN ([out_dimension] = 3);\n"
+                        "IF ([t_dimension] = 3) THEN ([out_dimension] = 4);\n"
+                        "IF ([t_dimension] = 4) THEN ([out_dimension] = 5);")
+        assert warnings == []
+        text, _ = self._translate("out.dimension - 1 == t.dimension")
+        assert text == ("IF ([out_dimension] = 0) THEN ([t_dimension] = -1);\n"
+                        "IF ([out_dimension] = 1) THEN ([t_dimension] = 0);\n"
+                        "IF ([out_dimension] = 2) THEN ([t_dimension] = 1);\n"
+                        "IF ([out_dimension] = 3) THEN ([t_dimension] = 2);\n"
+                        "IF ([out_dimension] = 4) THEN ([t_dimension] = 3);")
+        text, _ = self._translate("-x.dimension <= dim.range_value <= x.dimension - 1")
+        assert text == ("IF ([x_dimension] = 1) THEN ([dim_range_value] >= -1);\n"
+                        "IF ([x_dimension] = 2) THEN ([dim_range_value] >= -2);\n"
+                        "IF ([x_dimension] = 3) THEN ([dim_range_value] >= -3);\n"
+                        "IF ([x_dimension] = 4) THEN ([dim_range_value] >= -4);\n"
+                        "IF ([x_dimension] = 1) THEN ([dim_range_value] <= 0);\n"
+                        "IF ([x_dimension] = 2) THEN ([dim_range_value] <= 1);\n"
+                        "IF ([x_dimension] = 3) THEN ([dim_range_value] <= 2);\n"
+                        "IF ([x_dimension] = 4) THEN ([dim_range_value] <= 3);")
+
+    def test_modulo(self) -> None:
+        """取模：不整除的取值组合写成「不能同时成立」。"""
+        text, warnings = self._translate("numHeads.range_value % numKeyValueHeads.range_value == 0")
+        assert text == ("(([numHeads_range_value] <> 1) OR ([numKeyValueHeads_range_value] <> 2));\n"
+                        "(([numHeads_range_value] <> 1) OR ([numKeyValueHeads_range_value] <> 4));\n"
+                        "(([numHeads_range_value] <> 2) OR ([numKeyValueHeads_range_value] <> 4));")
+        assert warnings == []
+
+    def test_inside_ternary_and_or_not(self) -> None:
+        """比较在三元、or、not 里面：外层的条件并进每行的 IF 条件；三元里不含算术的那一支也写进去。"""
+        text, _ = self._translate(
+            "(out.dimension == x.dimension) if (keepDim.range_value == True) else (out.dimension == x.dimension - 1)")
+        assert text == ('IF ([keepDim_range_value] = "true") THEN ([out_dimension] = [x_dimension]);\n'
+                        'IF (([keepDim_range_value] <> "true") AND ([x_dimension] = 1)) THEN ([out_dimension] = 0);\n'
+                        'IF (([keepDim_range_value] <> "true") AND ([x_dimension] = 2)) THEN ([out_dimension] = 1);\n'
+                        'IF (([keepDim_range_value] <> "true") AND ([x_dimension] = 3)) THEN ([out_dimension] = 2);\n'
+                        'IF (([keepDim_range_value] <> "true") AND ([x_dimension] = 4)) THEN ([out_dimension] = 3);')
+        text, _ = self._translate("out.dimension == a.dimension + 1 or s.range_value == 0")
+        assert text == ("IF (([s_range_value] <> 0) AND ([a_dimension] = 1)) THEN ([out_dimension] = 2);\n"
+                        "IF (([s_range_value] <> 0) AND ([a_dimension] = 2)) THEN ([out_dimension] = 3);\n"
+                        "IF (([s_range_value] <> 0) AND ([a_dimension] = 3)) THEN ([out_dimension] = 4);\n"
+                        "IF (([s_range_value] <> 0) AND ([a_dimension] = 4)) THEN ([out_dimension] = 5);")
+        text, _ = self._translate("not (out.dimension == a.dimension + 1)")
+        assert text == ("IF ([a_dimension] = 1) THEN ([out_dimension] <> 2);\n"
+                        "IF ([a_dimension] = 2) THEN ([out_dimension] <> 3);\n"
+                        "IF ([a_dimension] = 3) THEN ([out_dimension] <> 4);\n"
+                        "IF ([a_dimension] = 4) THEN ([out_dimension] <> 5);")
+
+    def test_with_max_comparison_in_one_constraint(self) -> None:
+        """同一条约束里既有 max() 的比较又有算术的比较：两部分的行都保留。"""
+        text, warnings = self._translate(
+            "out.dimension == max(a.dimension, b.dimension) and (a.dimension - b.dimension == 1 or a.dimension == 4)")
+        assert text.startswith("IF ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+                               "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] = [b_dimension]);\n")
+        assert len(text.splitlines()) == 15
+        assert warnings == []
+
+    def test_values_that_cannot_be_evaluated(self) -> None:
+        """除数为 0 的取值组合算不出来：这个组合不写行。"""
+        text, warnings = self._translate(
+            "(numHeads.range_value % numKeyValueHeads.range_value == 0) if (numKeyValueHeads.range_value != 0) else True")
+        assert len(text.splitlines()) == 3, text
+        assert warnings == []
+
+    def test_always_true_and_over_limit(self) -> None:
+        """恒成立不写行；取值组合超过 512 种时保持原来的处理，并说明原因。"""
+        assert self._translate("a.dimension + b.dimension + 4 >= 3") == ("", [])
+        text, warnings = self._translate("out.dimension == p.range_value + q.range_value + u.range_value")
+        assert text is None
+        assert any("arithmetic" in w and "not rewritten" in w for w in warnings)
+
+    def test_negative_constant_alone_is_not_arithmetic(self) -> None:
+        """只是负数常数：和原来一样直接翻译。"""
+        assert self._translate("dim.range_value >= -1") == ("([dim_range_value] >= -1);", [])
+
+    def test_model_remembers_the_lines_without_arithmetic(self) -> None:
+        """模型记下不改写算术时的约束行；PICT 第一次超时会换成它们重试。"""
+        domain_data = {"parameters": {"out": {"dimension": [0, 1, 2, 3, 4]}, "t": {"dimension": [1, 2, 3, 4]}},
+                       "constraints": ["1 <= out.dimension", "out.dimension == t.dimension + 1"]}
+        model = convert_domain_json_to_pict_model("TestArithmetic", domain_data)
+        assert model.lines_without_arithmetic == ["([out_dimension] >= 1);"]
+        assert len(model.pict_constraints) == 5
+
+    def test_first_timeout_drops_the_arithmetic_lines(self, tmp_path, monkeypatch) -> None:
+        """PICT 第一次超时：先去掉按算术改写的行再重试，这些约束仍由出表后的逐行检查生效。"""
+        command = resolve_pict_command_with_fallback()
+        if command is None:
+            pytest.skip("PICT 可执行文件不可用")
+        common = {"range_value": ["Typical"], "is_present": [True]}
+        domain_data = {
+            "parameters": {"out": dict(common, dimension=[0, 1, 2, 3, 4]), "t": dict(common, dimension=[1, 2, 3, 4])},
+            "constraints": ["1 <= out.dimension", "out.dimension == t.dimension + 1"],
+        }
+        domain_path = tmp_path / "domain_data.json"
+        domain_path.write_text(json.dumps(domain_data), encoding="utf-8")
+        config = load_config(str(domain_path))
+        constraint = build_constraint(config.constraints, list(config.parameters.keys()))
+        universe, tracker, builder = build_universe_and_tracker(config, constraint)
+        options = GeneratorOptions()
+        candidate_gen = CandidateGenerator(
+            config=config, constraint=constraint, random_seed=options.random_seed,
+            universe=universe, coverage_tracker=tracker,
+        )
+        gen = PICTGenerator(
+            universe=universe, coverage_tracker=tracker, constraint=constraint, config=options,
+            candidate_generator=candidate_gen, pair_builder=builder, operator_name="TestArithmeticTimeout",
+            domain_data=domain_data, model_output_dir=str(tmp_path), pict_exe=command.executable,
+        )
+        models = []
+
+        def fake_run_pict(cmd, model_path, strength, seed, timeout):
+            """第一次调用模拟超时；之后返回 5 行，其中前两行不满足 out.dimension == t.dimension + 1。"""
+            models.append(open(model_path, encoding="utf-8").read())
+            if len(models) == 1:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            columns = gen._pict_model.columns
+            first = {c: gen._pict_model.parameters[c][0] for c in columns}
+            lines = ["\t".join(columns)]
+            for out, t in [(0, 1), (1, 1), (2, 1), (3, 2), (4, 3)]:
+                lines.append("\t".join({("out_dimension"): str(out), "t_dimension": str(t)}.get(c, first[c]) for c in columns))
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr=""), 0.0
+
+        monkeypatch.setattr(pg_module, "_run_pict", fake_run_pict)
+
+        result = gen.generate()
+
+        assert gen.pict_used
+        assert "THEN" in models[0] and "THEN" not in models[1]
+        assert "([out_dimension] >= 1);" in models[1]
+        rows = {(case.values["out"]["dimension"], case.values["t"]["dimension"]) for case in result.suite.cases}
+        assert rows == {(2, 1), (3, 2), (4, 3)}
+        assert gen.pict_report.removed_constraints == []
+
+    def test_real_pict_rows_satisfy_the_original_expressions(self, tmp_path) -> None:
+        """用项目自带的 PICT 实跑，每一行都满足原来带算术的表达式。"""
+        command = resolve_pict_command_with_fallback()
+        if command is None:
+            pytest.skip("PICT 可执行文件不可用")
+        model_path = tmp_path / "arith_model.txt"
+        if " " in str(model_path):
+            pytest.skip("PICT 打不开带空格的路径")
+        domain_data = {"parameters": {
+            "out": {"dimension": [0, 1, 2, 3, 4]}, "x": {"dimension": [1, 2, 3, 4]}, "a": {"dimension": [1, 2, 3, 4]},
+            "b": {"dimension": [1, 2, 3, 4]}, "t": {"dimension": [1, 2, 3, 4]},
+            "dim": {"range_value": [-2, -1, 0, 1, 2]}, "keepDim": {"range_value": [True, False]},
+            "numHeads": {"range_value": [1, 2, 4, 8]}, "numKeyValueHeads": {"range_value": [0, 1, 2, 4]},
+            "s": {"range_value": [0, 1, 2]}}, "constraints": self.REAL_CONSTRAINTS}
+        model = convert_domain_json_to_pict_model("TestArithmetic", domain_data)
+        assert model.dropped_constraints == []
+        model_path.write_text(model.model_text, encoding="utf-8")
+
+        result, _ = _run_pict(command, str(model_path), 2, None, 60)
+
+        assert result is not None and result.returncode == 0, result.stderr if result else None
+        cases, _ = _parse_tsv(result.stdout)
+        assert len(cases) >= 5
+        for row in cases:
+            for expr in self.REAL_CONSTRAINTS:
+                assert self._holds(expr, row), (expr, row)
