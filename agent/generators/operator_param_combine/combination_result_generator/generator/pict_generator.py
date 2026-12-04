@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import platform
 import re
@@ -46,6 +47,7 @@ from agent.generators.operator_param_combine.combination_result_generator.constr
     CAUSE_LABELS
 from agent.generators.operator_param_combine.combination_result_generator.constraint.interfaces import \
     ConstraintProtocol
+from agent.generators.operator_param_combine.combination_result_generator.constraint import ConstraintEvaluator
 from agent.generators.operator_param_combine.combination_result_generator.coverage import PairUniverse, CoverageTracker
 from agent.generators.operator_param_combine.combination_result_generator.coverage.pair_builder import PairBuilder
 from agent.generators.operator_param_combine.combination_result_generator.coverage.parameter import Factor
@@ -2344,6 +2346,197 @@ def _translate_expr(node: ast.AST, columns: set, warnings: List[str],
     return None
 
 
+# ---- max()/min() 的比较 ------------------------------------------------------ #
+
+# 直接参与比较的「参数.属性」最多 3 个（4 个 PICT 会崩溃），其余参数按取值算成常数；
+_MAX_MIN_COL_ARGS = 3
+# 按取值展开的组合数上限如下，键是直接参与比较的「参数.属性」个数
+_MAX_MIN_COMBOS = {3: 1, 2: 8, 1: 64, 0: 512}
+
+
+def _max_min_func(node: ast.AST) -> Optional[str]:
+    """node 是 max(...)/min(...) 调用时返回函数名。"""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args and not node.keywords \
+            and node.func.id in ("max", "min"):
+        return node.func.id
+    return None
+
+
+def _is_max_min_compare(node: ast.AST) -> bool:
+    """是否为含 max()/min() 的比较（比较符限 = != < <= > >=）。"""
+    if not isinstance(node, ast.Compare):
+        return False
+    operands = [node.left] + list(node.comparators)
+    return any(type(op) in _PICT_CMP and (_max_min_func(a) or _max_min_func(b))
+               for a, op, b in zip(operands, node.ops, operands[1:]))
+
+
+def _has_max_min_compare(node: ast.AST) -> bool:
+    """表达式里是否有 max()/min() 的比较。"""
+    return any(_is_max_min_compare(sub) for sub in ast.walk(node))
+
+
+def _is_bool(node: ast.AST, value: bool) -> bool:
+    return isinstance(node, ast.Constant) and node.value is value
+
+
+def _bool_node(items: List[ast.AST], is_and: bool = True) -> ast.AST:
+    """合成「全部成立」或「至少一个成立」(is_and=False)；不影响结果的常数项去掉，只剩一项时直接返回它。"""
+    items = [item for item in items if not _is_bool(item, is_and)]
+    if len(items) == 1:
+        return items[0]
+    if not items or any(isinstance(item, ast.Constant) for item in items):
+        return ast.Constant(value=not is_and if items else is_and)
+    return ast.BoolOp(op=ast.And() if is_and else ast.Or(), values=items)
+
+
+def _require_if(cond: ast.AST, items: List[ast.AST]) -> List[ast.AST]:
+    """「cond 成立时这些式子都要成立」拆成若干项；其中有恒假项时只留一条：cond 不能成立。"""
+    items = [item for item in items if not _is_bool(item, True)]
+    false = any(_is_bool(item, False) for item in items)
+    if isinstance(cond, ast.Constant):          # 没有条件：直接要求；条件恒假：什么都不用要求
+        return [] if false or not cond.value else items
+    if false:
+        return [cond.operand if isinstance(cond, ast.UnaryOp) else ast.UnaryOp(op=ast.Not(), operand=cond)]
+    return [ast.IfExp(test=cond, body=item, orelse=ast.Constant(value=True)) for item in items]
+
+
+def _expand_max_min(node: ast.Compare, parameters: Optional[Dict[str, List[Any]]],
+                    conds: List[ast.AST]) -> Optional[List[ast.AST]]:
+    """把「某项与 max()/min() 相比」改写成等价的若干项（全部成立）；超出 PICT 承受能力时返回 None。
+
+    常数和「参数.属性」直接参与比较；其余的式子（算术、三元、嵌套的 max()/min()）按它引用的列的候选值
+    逐个组合算成常数，每个组合带条件 ``[列] = 值``。conds 是外层条件，和它一起放进 IF。
+    """
+    parameters = parameters or {}
+    op, left, call = type(node.ops[0]), node.left, node.comparators[0]
+    if _max_min_func(left) and not _max_min_func(call):
+        left, call, op = call, left, _PICT_CMP_INVERT[op]        # max()/min() 在左边：两边对调，比较符反向
+    func = _max_min_func(call)
+
+    def is_plain(n: ast.AST) -> bool:
+        return isinstance(n, ast.Constant) or _operand_column(n) is not None
+
+    # 算术、三元等式子里的列要按候选值逐个取值才能算成常数
+    enum_cols = list(dict.fromkeys(
+        _operand_column(sub) for n in [left] + list(call.args) if not is_plain(n)
+        for sub in ast.walk(n) if _operand_column(sub)))
+    # 直接参与比较的「参数.属性」只留前 3 个，多出来的也按候选值取值
+    kept = [col for col in dict.fromkeys(_operand_column(n) for n in call.args if isinstance(n, ast.Attribute))
+            if col not in enum_cols]
+    enum_cols += kept[_MAX_MIN_COL_ARGS:]
+    domains = [parameters.get(col) or [] for col in enum_cols]
+    if any(not values for values in domains) or math.prod(len(values) for values in domains) > \
+            _MAX_MIN_COMBOS[min(len(kept), _MAX_MIN_COL_ARGS)]:
+        return None
+    node_of = {_operand_column(sub): sub for sub in ast.walk(node) if _operand_column(sub)}
+    evaluator = ConstraintEvaluator()      # 项目的约束求值器，和出表后的逐行检查是同一个
+
+    def compare(op: type, a: ast.AST, b: ast.AST) -> ast.AST:
+        """两项比较；两边都是常数或同一列时，结果与取值无关，直接算出来。"""
+        if isinstance(a, ast.Attribute) and _operand_column(a) == _operand_column(b):
+            a = b = ast.Constant(value=1)
+        if isinstance(a, ast.Constant) and isinstance(b, ast.Constant):
+            return ast.Constant(value=evaluator.compare(op(), a.value, b.value))
+        return ast.Compare(left=a, ops=[op()], comparators=[b])
+
+    def resolved(n: ast.AST) -> ast.AST:
+        """常数和没被取值的「参数.属性」原样保留，其余用当前取值算成常数。"""
+        if is_plain(n) and _operand_column(n) not in enum_cols:
+            return n
+        value = evaluator.visit(n)
+        if not isinstance(value, (bool, int, float, str)):
+            raise ValueError("not a constant: {!r}".format(value))
+        return ast.Constant(value=value)
+
+    terms: List[ast.AST] = []
+    for values in _product(*domains):
+        evaluator.context = {}                 # 取值上下文：{参数: {属性: 取值}}
+        for col, value in zip(enum_cols, values):
+            evaluator.context.setdefault(node_of[col].value.id, {})[node_of[col].attr] = value
+        try:
+            x = resolved(left)
+            items = [resolved(arg) for arg in call.args]
+        except Exception:
+            return None
+        # 常数只留一个（max 留最大的，min 留最小的）；同一个「参数.属性」写了两遍也只留一个
+        constants = [item.value for item in items if isinstance(item, ast.Constant)]
+        items = list({_operand_column(item): item for item in items if isinstance(item, ast.Attribute)}.values())
+        if constants:
+            items.append(ast.Constant(value=(max if func == "max" else min)(constants)))
+
+        if op in (ast.Eq, ast.NotEq):
+            def pick(i: int) -> List[ast.AST]:
+                """X == max(A, B, ...)：A 不小于其余时就是 X == A，否则在其余参数里接着挑最大的。"""
+                head, rest = compare(op, x, items[i]), items[i + 1:]
+                if not rest:
+                    return [head]
+                cond = _bool_node([compare(ast.GtE if func == "max" else ast.LtE, items[i], other) for other in rest])
+                return _require_if(cond, [head]) + _require_if(ast.UnaryOp(op=ast.Not(), operand=cond), pick(i + 1))
+            new = pick(0)
+        elif (func == "max") == (op in (ast.Gt, ast.GtE)):
+            new = [compare(op, x, item) for item in items]             # X >= max(A, B) 即 X >= A 且 X >= B
+        else:
+            new = [_bool_node([compare(op, x, item) for item in items], is_and=False)]   # X < max(A, B) 即 X < A 或 X < B
+        here = conds + [ast.Compare(left=node_of[col], ops=[ast.Eq()], comparators=[ast.Constant(value=v)])
+                        for col, v in zip(enum_cols, values)]
+        if not here and any(_is_bool(item, False) for item in new):
+            return None           # 整条恒假：没法写进 PICT
+        terms += _require_if(_bool_node(here), new)    # 某个组合下恒假时，这里变成「这些条件不能同时成立」
+    return terms
+
+
+def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
+                   conds: List[ast.AST]) -> Optional[List[ast.AST]]:
+    """把表达式改写成若干项（全部成立）；没有可改写的 max()/min() 比较时返回 None。
+
+    conds 是外层条件（所在三元的条件成立、所在 or 的其余分支不成立）：改写出来的项只在
+    这些条件都成立时才要求。
+    """
+    if isinstance(node, ast.Compare):
+        if len(node.ops) == 1:
+            return _expand_max_min(node, parameters, conds) if _is_max_min_compare(node) else None
+        operands = [node.left] + list(node.comparators)          # 链式比较：拆成两两比较，按「全部成立」处理
+        node = ast.BoolOp(op=ast.And(), values=[ast.Compare(left=a, ops=[op], comparators=[b])
+                                                for a, op, b in zip(operands, node.ops, operands[1:])])
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        negated = _negate(node.operand)        # 先取反再改写，例如 not (X == max(a, b)) -> X != max(a, b)
+        return None if negated is None else _max_min_terms(negated, parameters, conds)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        # and：带比较的项各自改写；其余项在顶层照常翻译，在三元、or 里面则作为条件带上
+        plain = [value for value in node.values if not _has_max_min_compare(value)]
+        if len(plain) == len(node.values):
+            return None
+        terms = []
+        for value in node.values:
+            if value in plain:
+                terms += _require_if(_bool_node(conds), [value])
+                continue
+            part = _max_min_terms(value, parameters, conds + [_bool_node(plain)] if plain and conds else conds)
+            if part is None:
+                return None
+            terms += part
+        return terms
+    # or：其余分支都不成立时，这一支才必须成立；三元：条件成立时要求一个分支，不成立时要求另一个分支
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        branches = [(value, [v for j, v in enumerate(node.values) if j != i]) for i, value in enumerate(node.values)]
+    elif isinstance(node, ast.IfExp):
+        branches = [(node.body, [ast.UnaryOp(op=ast.Not(), operand=node.test)]), (node.orelse, [node.test])]
+    else:
+        return None
+    terms = []
+    for branch, others in branches:
+        if not _has_max_min_compare(branch):
+            continue
+        rest = _negate(others[0] if len(others) == 1 else ast.BoolOp(op=ast.Or(), values=others))
+        if rest is None or any(_has_max_min_compare(o) for o in others):    # 其余分支里也有 max()/min() 的比较，没法取反
+            return None
+        part = _max_min_terms(branch, parameters, conds + [rest])
+        if part is None:
+            return None
+        terms += part
+    return terms or None
+
 def _translate_constraint(expr: str, columns: set,
                           parameters: Optional[Dict[str, List[Any]]] = None,
                           param_names=None) -> Tuple[Optional[str], List[str]]:
@@ -2360,7 +2553,20 @@ def _translate_constraint(expr: str, columns: set,
         tree = ExpressionPreprocessor.parse_expression(expr, param_names)
     except SyntaxError as exc:
         return None, ["python syntax error: {}".format(exc)]
-    lines = _translate_expr(tree.body, columns, warnings, parameters)
+    node = tree.body
+    lines = None
+    if _has_max_min_compare(node):
+        # 有 max()/min() 的比较：先改写成只用两列比较的若干项，逐项翻译（翻译不了的项按 and 的原规则丢掉）
+        terms = _max_min_terms(node, parameters, [])
+        if terms is not None:
+            parts = [_translate_expr(term, columns, warnings, parameters) for term in terms]
+            if not terms or any(part is not None for part in parts):
+                lines = [line for part in parts if part for line in part]
+        if lines is None:
+            # 超出 PICT 承受能力，或这个位置没法改写：按原表达式处理
+            warnings.append("max()/min() comparison not rewritten: too large for PICT or not expressible")
+    if lines is None:
+        lines = _translate_expr(node, columns, warnings, parameters)
     if lines is None:
         return None, warnings
     if not lines:

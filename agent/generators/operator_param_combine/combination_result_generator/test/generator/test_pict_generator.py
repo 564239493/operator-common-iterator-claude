@@ -3,6 +3,7 @@ import glob
 import json
 import os
 import logging
+import re
 from typing import List
 
 import pytest
@@ -678,3 +679,252 @@ class TestNativeCrossComparison:
         assert rows and all(gamma <= x1 for gamma, x1 in rows)
         saved = (tmp_path / "TestNativeCross_pict_model.txt").read_text(encoding="utf-8")
         assert "([gamma_dimension] <= [x1_dimension]);" in saved
+
+
+class TestMaxMinComparison:
+    """和 max()/min() 的比较，改写成两列比较、常数比较和 IF-THEN（以前被丢弃）。"""
+
+    COLUMNS = {"out_dimension", "a_dimension", "b_dimension", "c_dimension", "d_dimension",
+               "opt_dimension", "opt_is_present", "s_range_value"}
+    DOMAINS = {
+        "out_dimension": [0, 1, 2, 3, 4], "a_dimension": [1, 2, 3, 4], "b_dimension": [1, 2, 3, 4],
+        "c_dimension": [1, 2, 3, 4], "d_dimension": [1, 2, 3, 4],
+        "opt_dimension": [1, 2, 3, 4], "opt_is_present": [True, False], "s_range_value": [0, 1, 2],
+    }
+    # 实跑 PICT 用的两组约束（同一组里的约束要能同时成立）
+    REAL_CONSTRAINTS = [
+        [
+            "out.dimension == max(a.dimension, b.dimension)",
+            "out.dimension >= max(b.dimension, 2)",
+            "out.dimension < max(a.dimension, b.dimension + 1)",
+            "max(c.dimension, d.dimension) > out.dimension",
+            "out.dimension != min(c.dimension, d.dimension)",
+            "(c.dimension == max(c.dimension, d.dimension)) if (s.range_value == 0) else True",
+            "s.range_value == 1 or (d.dimension == max(a.dimension, 3))",
+            "not (b.dimension == max(c.dimension, d.dimension)) or s.range_value == 2",
+        ],
+        [
+            "out.dimension != max(a.dimension, b.dimension)",
+            "(a.dimension >= max(a.dimension, c.dimension)) or (s.range_value == 2)",
+            "(s.range_value == 0 and d.dimension == max(d.dimension, a.dimension)) or (s.range_value != 0)",
+            "(a.dimension != max(a.dimension, c.dimension + 1)) if (s.range_value != 2) else True",
+        ],
+    ]
+
+    def _translate(self, expr: str):
+        """翻译一条约束，返回 (PICT 文本, warnings)。"""
+        return _translate_constraint(expr, self.COLUMNS, self.DOMAINS, [])
+
+    @staticmethod
+    def _holds(expr: str, row: dict) -> bool:
+        """用 PICT 输出行里的取值求原表达式的值。"""
+        code = re.sub(r"(\w+)\.(\w+)", r'row["\1_\2"]', expr)
+        values = {k: {"true": True, "false": False}.get(v, v) if isinstance(v, str) else v
+                  for k, v in row.items()}
+        return eval(code, {"__builtins__": {}, "max": max, "min": min}, {"row": values})
+
+    @pytest.mark.parametrize(
+        "expr, expected",
+        [
+            ("out.dimension == max(a.dimension, b.dimension)",
+             "IF ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+             "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] = [b_dimension]);"),
+            ("out.dimension != max(a.dimension, b.dimension)",
+             "IF ([a_dimension] >= [b_dimension]) THEN ([out_dimension] <> [a_dimension]);\n"
+             "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] <> [b_dimension]);"),
+            ("out.dimension > max(a.dimension, b.dimension)",
+             "([out_dimension] > [a_dimension]);\n([out_dimension] > [b_dimension]);"),
+            ("out.dimension >= max(a.dimension, b.dimension)",
+             "([out_dimension] >= [a_dimension]);\n([out_dimension] >= [b_dimension]);"),
+            ("out.dimension < max(a.dimension, b.dimension)",
+             "(([out_dimension] < [a_dimension]) OR ([out_dimension] < [b_dimension]));"),
+            ("out.dimension <= max(a.dimension, b.dimension)",
+             "(([out_dimension] <= [a_dimension]) OR ([out_dimension] <= [b_dimension]));"),
+            ("out.dimension == min(a.dimension, b.dimension)",
+             "IF ([a_dimension] <= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+             "IF (NOT ([a_dimension] <= [b_dimension])) THEN ([out_dimension] = [b_dimension]);"),
+            ("out.dimension > min(a.dimension, b.dimension)",
+             "(([out_dimension] > [a_dimension]) OR ([out_dimension] > [b_dimension]));"),
+            ("max(a.dimension, b.dimension) <= out.dimension",
+             "([out_dimension] >= [a_dimension]);\n([out_dimension] >= [b_dimension]);"),
+            ("out.dimension == max(1, 3)", "([out_dimension] = 3);"),
+            ("out.dimension == max(a.dimension)", "([out_dimension] = [a_dimension]);"),
+        ],
+    )
+    def test_six_operators_and_both_sides(self, expr: str, expected: str) -> None:
+        """六种比较符、max/min 在任意一边、参数全是常数或只有一个。"""
+        text, warnings = self._translate(expr)
+        assert text == expected
+        assert warnings == []
+
+    def test_constant_argument(self) -> None:
+        """参数里有常数。"""
+        text, warnings = self._translate("out.dimension == max(a.dimension, 1)")
+        assert text == ("IF ([a_dimension] >= 1) THEN ([out_dimension] = [a_dimension]);\n"
+                        "IF (NOT ([a_dimension] >= 1)) THEN ([out_dimension] = 1);")
+        assert warnings == []
+
+    def test_argument_with_arithmetic_is_evaluated_per_value(self) -> None:
+        """带算术的参数：按它引用的列的候选值逐个算成常数。"""
+        text, warnings = self._translate("out.dimension == max(a.dimension, b.dimension + 1)")
+        lines = text.splitlines()
+        assert len(lines) == 8
+        assert "IF ([b_dimension] = 1) AND ([a_dimension] >= 2) THEN ([out_dimension] = [a_dimension]);" in lines
+        assert "IF ([b_dimension] = 4) AND (NOT ([a_dimension] >= 5)) THEN ([out_dimension] = 5);" in lines
+        assert warnings == []
+
+    def test_conditional_argument(self) -> None:
+        """参数是三元表达式：引用的两列都按候选值取值。"""
+        text, warnings = self._translate(
+            "out.dimension == max(a.dimension, (1 if opt.is_present == False else opt.dimension))")
+        lines = text.splitlines()
+        assert len(lines) == 16
+        assert ('IF (([opt_dimension] = 1) AND ([opt_is_present] = "true")) AND ([a_dimension] >= 1) '
+                'THEN ([out_dimension] = [a_dimension]);') in lines
+        assert ('IF (([opt_dimension] = 1) AND ([opt_is_present] = "false")) AND (NOT ([a_dimension] >= 1)) '
+                'THEN ([out_dimension] = 1);') in lines
+        assert warnings == []
+
+    def test_three_arguments_and_left_is_one_of_them(self) -> None:
+        """三个参数；左边也是参数之一。"""
+        text, warnings = self._translate("a.dimension == max(a.dimension, b.dimension, c.dimension)")
+        assert text == (
+            "IF (NOT (([a_dimension] >= [b_dimension]) AND ([a_dimension] >= [c_dimension]))) "
+            "AND ([b_dimension] >= [c_dimension]) THEN ([a_dimension] = [b_dimension]);\n"
+            "IF (NOT (([a_dimension] >= [b_dimension]) AND ([a_dimension] >= [c_dimension]))) "
+            "AND (NOT ([b_dimension] >= [c_dimension])) THEN ([a_dimension] = [c_dimension]);")
+        text, _ = self._translate("a.dimension < max(a.dimension, b.dimension, c.dimension)")
+        assert text == "(([a_dimension] < [b_dimension]) OR ([a_dimension] < [c_dimension]));"
+        assert warnings == []
+
+    def test_constant_on_the_left(self) -> None:
+        """左边是常数：有的取值组合下恒假，写成「这个组合的条件不能成立」。"""
+        text, warnings = self._translate("2 > max(a.dimension, b.dimension + 1)")
+        assert text == ("([b_dimension] <> 1);\n([b_dimension] <> 2);\n"
+                        "([b_dimension] <> 3);\n([b_dimension] <> 4);")
+        assert warnings == []
+
+    def test_inside_ternary_and_or_not(self) -> None:
+        """比较在三元、and、or、not 里面：外层的条件并进每项的 IF 条件。"""
+        text, _ = self._translate(
+            "(out.dimension == max(a.dimension, b.dimension)) if (s.range_value == 0) else True")
+        assert text == (
+            "IF ([s_range_value] = 0) AND ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+            "IF ([s_range_value] = 0) AND (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] = [b_dimension]);")
+        text, _ = self._translate("out.dimension >= max(a.dimension, b.dimension) and out.dimension != c.dimension")
+        assert text == ("([out_dimension] >= [a_dimension]);\n([out_dimension] >= [b_dimension]);\n"
+                        "([out_dimension] <> [c_dimension]);")
+        text, _ = self._translate("s.range_value == 0 or (out.dimension == max(a.dimension, b.dimension))")
+        assert text == (
+            "IF ([s_range_value] <> 0) AND ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+            "IF ([s_range_value] <> 0) AND (NOT ([a_dimension] >= [b_dimension])) "
+            "THEN ([out_dimension] = [b_dimension]);")
+        text, _ = self._translate(
+            "(s.range_value == 0 and out.dimension == max(a.dimension, b.dimension)) or out.dimension == 4")
+        assert text == (
+            "IF ([out_dimension] <> 4) THEN ([s_range_value] = 0);\n"
+            "IF (([out_dimension] <> 4) AND ([s_range_value] = 0)) AND ([a_dimension] >= [b_dimension]) "
+            "THEN ([out_dimension] = [a_dimension]);\n"
+            "IF (([out_dimension] <> 4) AND ([s_range_value] = 0)) AND (NOT ([a_dimension] >= [b_dimension])) "
+            "THEN ([out_dimension] = [b_dimension]);")
+        text, _ = self._translate("not (s.range_value == 0 or out.dimension == max(a.dimension, b.dimension))")
+        assert text == ("([s_range_value] <> 0);\n"
+                        "IF ([a_dimension] >= [b_dimension]) THEN ([out_dimension] <> [a_dimension]);\n"
+                        "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] <> [b_dimension]);")
+
+    def test_untranslatable_sibling_term_is_dropped(self) -> None:
+        """and 里另有翻译不了的项（带减法的 or）：只丢那一项，改写出来的行照常保留。"""
+        text, _ = self._translate(
+            "out.dimension == max(a.dimension, b.dimension) and (a.dimension - b.dimension == 1 or a.dimension == 4)")
+        assert text == ("IF ([a_dimension] >= [b_dimension]) THEN ([out_dimension] = [a_dimension]);\n"
+                        "IF (NOT ([a_dimension] >= [b_dimension])) THEN ([out_dimension] = [b_dimension]);")
+
+    def test_chained_comparison(self) -> None:
+        """链式比较：先拆成两两比较，再各自改写。"""
+        text, warnings = self._translate("min(a.dimension, b.dimension) <= out.dimension <= max(a.dimension, b.dimension)")
+        assert text == ("(([out_dimension] >= [a_dimension]) OR ([out_dimension] >= [b_dimension]));\n"
+                        "(([out_dimension] <= [a_dimension]) OR ([out_dimension] <= [b_dimension]));")
+        assert warnings == []
+
+    def test_over_limit_keeps_previous_handling(self) -> None:
+        """超出 PICT 承受能力：保持原来的处理，并说明原因。"""
+        for expr in ("out.dimension == max(a.dimension, b.dimension, c.dimension, d.dimension)",
+                     "out.dimension == max(a.dimension, b.dimension, c.dimension + 1, d.dimension + 1)"):
+            text, warnings = self._translate(expr)
+            assert text is None
+            assert any("max()/min() comparison not rewritten" in w for w in warnings)
+
+    def test_always_true_or_false(self) -> None:
+        """两边都是常数：恒真不进模型，恒假和原来一样被剔除。"""
+        assert self._translate("4 >= max(1, 3)") == ("", [])
+        text, _ = self._translate("5 == max(1, 3)")
+        assert text is None
+
+    @pytest.mark.parametrize("constraints", REAL_CONSTRAINTS)
+    def test_real_pict_rows_satisfy_the_original_expressions(self, tmp_path, constraints) -> None:
+        """用项目自带的 PICT 实跑，每一行都满足原来带 max()/min() 的表达式。"""
+        command = resolve_pict_command_with_fallback()
+        if command is None:
+            pytest.skip("PICT 可执行文件不可用")
+        model_path = tmp_path / "max_min_model.txt"
+        if " " in str(model_path):
+            pytest.skip("PICT 打不开带空格的路径")
+        dims = [1, 2, 3, 4]
+        domain_data = {
+            "parameters": {
+                "out": {"dimension": [0] + dims}, "a": {"dimension": list(dims)}, "b": {"dimension": list(dims)},
+                "c": {"dimension": list(dims)}, "d": {"dimension": list(dims)},
+                "opt": {"dimension": list(dims), "is_present": [True, False]},
+                "s": {"range_value": [0, 1, 2]},
+            },
+            "constraints": constraints,
+        }
+        model = convert_domain_json_to_pict_model("TestMaxMin", domain_data)
+        assert model.dropped_constraints == []
+        model_path.write_text(model.model_text, encoding="utf-8")
+
+        result, _ = _run_pict(command, str(model_path), 2, None, 60)
+
+        assert result is not None and result.returncode == 0, result.stderr if result else None
+        cases, _ = _parse_tsv(result.stdout)
+        assert len(cases) >= 5
+        for row in cases:
+            for expr in constraints:
+                assert self._holds(expr, row), (expr, row)
+
+    def test_generate_with_real_pict_keeps_rows_that_satisfy_max(self, tmp_path) -> None:
+        """走完整的 generate()，留下的每一行都满足这条带 max() 的约束。"""
+        command = resolve_pict_command_with_fallback()
+        if command is None:
+            pytest.skip("PICT 可执行文件不可用")
+        common = {"range_value": ["Typical"], "is_present": [True]}
+        domain_data = {
+            "parameters": {
+                "out": dict(common, dimension=[0, 1, 2, 3, 4]),
+                "a": dict(common, dimension=[1, 2, 3, 4]),
+                "b": dict(common, dimension=[1, 2, 3, 4]),
+            },
+            "constraints": ["out.dimension == max(a.dimension, b.dimension)"],
+        }
+        domain_path = tmp_path / "domain_data.json"
+        domain_path.write_text(json.dumps(domain_data), encoding="utf-8")
+        config = load_config(str(domain_path))
+        constraint = build_constraint(config.constraints, list(config.parameters.keys()))
+        universe, tracker, builder = build_universe_and_tracker(config, constraint)
+        options = GeneratorOptions()
+        candidate_gen = CandidateGenerator(
+            config=config, constraint=constraint, random_seed=options.random_seed,
+            universe=universe, coverage_tracker=tracker,
+        )
+        gen = PICTGenerator(
+            universe=universe, coverage_tracker=tracker, constraint=constraint, config=options,
+            candidate_generator=candidate_gen, pair_builder=builder, operator_name="TestMaxMin",
+            domain_data=domain_data, model_output_dir=str(tmp_path), pict_exe=command.executable,
+        )
+
+        result = gen.generate()
+
+        assert gen.pict_used
+        rows = [(case.values["out"]["dimension"], case.values["a"]["dimension"], case.values["b"]["dimension"])
+                for case in result.suite.cases]
+        assert len(rows) >= 10 and all(out == max(a, b) for out, a, b in rows)
