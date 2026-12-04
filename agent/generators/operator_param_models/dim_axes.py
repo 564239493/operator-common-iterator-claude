@@ -26,7 +26,7 @@ logger = LazyLogger()
 
 DEFAULT_DIM_AXES_PATH = Path(__file__).resolve().parents[1] / "configs" / "dim_axes.json"
 
-_AXIS_MODEL_KEYS = {"typical", "ranges", "expr"}
+_AXIS_MODEL_KEYS = {"typical", "ranges", "range", "sampler", "expr"}
 _SEGMENT_KEYS = {"gt", "ge", "lt", "le"}
 _ALLOWED_EXPR_NODES = (
     ast.Expression,
@@ -120,17 +120,73 @@ class AxisSpec:
     expr: Optional[str] = None
     expr_ast: Optional[ast.AST] = None
     depends_on: List[str] = field(default_factory=list)
+    # Sampling mode. "ranges" = legacy per-segment sampling (typical + each
+    # segment lo, then random within a rotated/chosen segment). "sobol" =
+    # low-discrepancy sampling over one overall span, giving a balanced
+    # distribution without hand-writing many small segments.
+    sampler: str = "ranges"
+    plain_range: Optional[Segment] = None
+    _sobol_cache: List[int] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def is_expr(self) -> bool:
         return self.expr is not None
 
+    def span(self) -> Optional[Tuple[int, int]]:
+        """Overall ``[lo, hi]`` range used by the Sobol sampler."""
+        if self.plain_range is not None:
+            return self.plain_range.lo, self.plain_range.hi
+        if self.segments:
+            return self.segments[0].lo, self.segments[-1].hi
+        if self.typical:
+            return min(self.typical), max(self.typical)
+        return None
+
     def coverage_schedule(self) -> List[int]:
-        """先取完典型值，再为每个区间保留一个代表值（lo）。"""
+        """Coverage representative values.
+
+        - ``ranges``: typical first, then each segment's low bound.
+        - ``sobol``: typical first, then the span endpoints (so boundary
+          values are still exercised); the rest come from the Sobol sequence.
+        """
         values: List[int] = list(self.typical)
-        for segment in self.segments:
-            values.append(segment.lo)
+        if self.sampler == "sobol":
+            span = self.span()
+            if span is not None:
+                values.extend([span[0], span[1]])
+        else:
+            for segment in self.segments:
+                values.append(segment.lo)
         return list(dict.fromkeys(values))
+
+    def _sobol_at(self, position: int, seed: int) -> int:
+        span = self.span()
+        if span is None:
+            raise DimAxesError(
+                f"轴 {self.name} 使用 sobol 采样但无法确定取值区间"
+            )
+        lo, hi = span
+        if lo >= hi:
+            return int(lo)
+        need = position + 1
+        if len(self._sobol_cache) < need:
+            # Sobol balance is best at powers of two, and the sequence is
+            # prefix-stable, so regenerate up to the next power of two.
+            n = 1
+            while n < need:
+                n <<= 1
+            from scipy.stats import qmc
+
+            sampler = qmc.Sobol(
+                d=1,
+                scramble=True,
+                seed=_stable_int(seed, "sobol", self.name) % (2**31),
+            )
+            points = sampler.integers(
+                l_bounds=[lo], u_bounds=[hi], n=n, endpoint=True
+            )
+            self._sobol_cache = [int(value) for value in points.reshape(-1)]
+        return int(self._sobol_cache[position])
 
     def value_at(self, index: int, seed: int, axis_pick: str) -> int:
         if self.is_expr:
@@ -138,6 +194,8 @@ class AxisSpec:
         schedule = self.coverage_schedule()
         if index < len(schedule):
             return schedule[index]
+        if self.sampler == "sobol":
+            return self._sobol_at(index - len(schedule), seed)
         if self.segments:
             rng = _rng(seed, axis_pick, self.name, index)
             if axis_pick == "scheduled":
@@ -626,8 +684,8 @@ def _validate_axis_model(name: str, raw: Any, axis_names: set[str], where: str,
         return None
 
     if "expr" in raw:
-        if "typical" in raw or "ranges" in raw:
-            errors.append(f"{where}: expr 与 typical/ranges 互斥")
+        if any(key in raw for key in ("typical", "ranges", "range", "sampler")):
+            errors.append(f"{where}: expr 与 typical/ranges/range/sampler 互斥")
             return None
         tree, deps = _validate_expr(raw["expr"], axis_names - {name}, where, errors)
         return AxisSpec(name=name, expr=raw["expr"], expr_ast=tree, depends_on=deps)
@@ -644,6 +702,25 @@ def _validate_axis_model(name: str, raw: Any, axis_names: set[str], where: str,
             errors.append(f"{where}.typical[{index}] 必须是 >=1 的整数")
             continue
         typical.append(value)
+
+    sampler = raw.get("sampler")
+    if sampler is None:
+        # A single ``range`` implies balanced (Sobol) sampling by default;
+        # ``ranges`` keeps the legacy per-segment behavior for compatibility.
+        sampler = "sobol" if "range" in raw else "ranges"
+    if sampler not in ("ranges", "sobol"):
+        errors.append(
+            f"{where}.sampler 只能是 'ranges' 或 'sobol'，当前 {sampler!r}"
+        )
+        return None
+    if "range" in raw and "ranges" in raw:
+        errors.append(f"{where}: range 与 ranges 互斥")
+        return None
+    plain_range: Optional[Segment] = None
+    if "range" in raw:
+        plain_range = _normalize_segment(raw["range"], f"{where}.range", errors)
+        if plain_range is None:
+            return None
 
     ranges_raw = raw.get("ranges", [])
     if ranges_raw is None:
@@ -663,10 +740,16 @@ def _validate_axis_model(name: str, raw: Any, axis_names: set[str], where: str,
                 f"{where}.ranges 段重叠: {previous.as_text()} 与 {current.as_text()}"
             )
 
-    if not typical and not segments:
-        errors.append(f"{where}: 必须至少提供 typical 或 ranges")
+    if not typical and not segments and plain_range is None:
+        errors.append(f"{where}: 必须至少提供 typical、ranges 或 range")
         return None
-    return AxisSpec(name=name, typical=list(dict.fromkeys(typical)), segments=segments)
+    return AxisSpec(
+        name=name,
+        typical=list(dict.fromkeys(typical)),
+        segments=segments,
+        sampler=sampler,
+        plain_range=plain_range,
+    )
 
 
 def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[SceneSpec]:

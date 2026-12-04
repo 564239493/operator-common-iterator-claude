@@ -58,7 +58,14 @@ class AxisShapeResolver:
                 for earlier_index, earlier_layout in self._layout_by_case.items()
                 if earlier_index < self._case_index and name in self.scene.used_axes(earlier_layout)
             )
-            values[name] = axis.value_at(index, self.seed, self.scene.axis_pick)
+            value = axis.value_at(index, self.seed, self.scene.axis_pick)
+            # KV sequence length must be >= query length. When the sampled
+            # oriKvS <= qS, raise it just above qS (deterministic bump) so the
+            # documented ``qS <= oriKvS`` relation always holds. Dependent expr
+            # axes (cmpKvS / block counts) are computed after this axis is set.
+            if name == "oriKvS" and "qS" in values and int(value) <= int(values["qS"]):
+                value = int(values["qS"]) + 1
+            values[name] = value
             logger.debug(
                 "dim_axes axis value, case=%s layout=%s axis=%s index=%s value=%s",
                 self._case_index, self._layout, name, index, values[name],

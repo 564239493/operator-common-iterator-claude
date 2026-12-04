@@ -794,10 +794,10 @@
           "layout_pick": "round_robin",
           "axis_pick": "scheduled",
           "axes": {
-            "b": {"ranges": [[1, 4], [5, 8], [9, 16]]},
-            "qS": {"ranges": [[128, 319], [320, 511], [512, 703], [704, 895], [896, 1087], [1088, 1279], [1280, 1471], [1472, 1663], [1664, 1855], [1856, 2047]]},
-            "kvExtra": {"typical": [1024, 4096, 16384, 65536], "ranges": [[1024, 8192], [8193, 65536], [65537, 250000]]},
-            "oriKvS": {"expr": "qS + kvExtra"},
+            "b": {"range": [1, 16]},
+            "b1": {"expr": "b + 1"},
+            "qS": {"range": [128, 703]},
+            "oriKvS": {"range": [1025, 250000]},
             "cmpKvS": {"expr": "oriKvS // cmpRatio"},
             "qT": {"expr": "b * qS"},
             "oriKvT": {"expr": "b * oriKvS"},
@@ -831,6 +831,9 @@
               "oriBlockTableOptional": ["b", "oriKvBlocks"],
               "cmpBlockTableOptional": ["b", "cmpKvBlocks"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["b", "qS", "qN", "kvD"],
               "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
             },
@@ -847,6 +850,9 @@
               "oriBlockTableOptional": ["b", "oriKvBlocks"],
               "cmpBlockTableOptional": ["b", "cmpKvBlocks"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["qT", "qN", "kvD"],
               "softmaxLseOutOptional": ["kvN", "qT", "G"]
             }
@@ -857,45 +863,30 @@
           "layout_pick": "round_robin",
           "axis_pick": "scheduled",
           "axes": {
-            "b": {"typical": [1, 4, 8, 16, 32, 64, 128, 256, 512], "ranges": [[1, 4], [5, 8], [9, 16], [17, 32], [33, 64], [65, 128], [129, 256], [257, 512]]},
-            "qS": {"typical": [1, 4, 8, 16], "ranges": [[1, 4], [5, 16]]},
-            "oriKvS": {"typical": [1024, 4096, 16384, 65536, 131072], "ranges": [[1025, 8192], [8193, 16384], [16385, 65536], [65537, 131072], [131073, 1048576]]},
-            "cmpKvS": {"typical": [64, 256, 1024, 4096, 16384], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536]]},
+            "b": {"range": [1, 512]},
+            "b1": {"expr": "b + 1"},
+            "qS": {"range": [1, 16]},
+            "oriKvS": {"range": [1025, 250000]},
+            "cmpKvS": {"expr": "oriKvS // cmpRatio"},
             "qT": {"expr": "b * qS"},
             "oriKvT": {"expr": "b * oriKvS"},
             "cmpKvT": {"expr": "b * cmpKvS"},
-            "qN": {"typical": [64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "qN": {"typical": [64, 128]},
             "kvN": {"typical": [1]},
             "G": {"typical": [64, 128]},
             "kvD": {"typical": [512], "ranges": [[257, 512]]},
-            "oriKvK": {"typical": [512, 1024, 2048], "ranges": [[512, 2048]]},
-            "cmpKvK": {"typical": [512, 1024, 2048], "ranges": [[512, 2048]]},
-            "oriKvBlockNums": {"typical": [1, 4, 8, 16, 32, 64, 128, 256, 512], "ranges": [[1, 4], [5, 8], [9, 16], [17, 32], [33, 64], [65, 128], [129, 256], [257, 512]]},
-            "oriKvBlockSize": {"typical": [128, 256, 512], "ranges": [[64, 128], [129, 256], [257, 512], [513, 1024]]},
-            "cmpKvBlockNums": {"typical": [1, 4, 8, 16, 32, 64, 128, 256, 512], "ranges": [[1, 4], [5, 8], [9, 16], [17, 32], [33, 64], [65, 128], [129, 256], [257, 512]]},
-            "cmpKvBlockSize": {"typical": [128, 256, 512], "ranges": [[64, 128], [129, 256], [257, 512], [513, 1024]]}
+            "oriKvK": {"typical": [512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]},
+            "cmpKvK": {"typical": [512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]},
+            "oriKvBlockNums": {"expr": "((oriKvS + oriKvBlockSize - 1) // oriKvBlockSize) * b"},
+            "oriKvBlockSize": {"typical": [128, 256, 512]},
+            "cmpKvBlockNums": {"expr": "((cmpKvS + cmpKvBlockSize - 1) // cmpKvBlockSize) * b"},
+            "cmpKvBlockSize": {"typical": [128, 256, 512]},
+            "oriKvBlocks": {"expr": "(oriKvS + oriKvBlockSize - 1) // oriKvBlockSize"},
+            "cmpKvBlocks": {"expr": "(cmpKvS + cmpKvBlockSize - 1) // cmpKvBlockSize"},
+            "cmpRatio": {"typical": [1, 4, 128]}
           },
+          "asserts": ["qS <= oriKvS"],
           "layouts": {
-            "BSND_BSND": {
-              "q": ["b", "qS", "qN", "kvD"],
-              "oriKvOptional": ["b", "oriKvS", "kvN", "kvD"],
-              "cmpKvOptional": ["b", "cmpKvS", "kvN", "kvD"],
-              "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
-              "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
-              "sinksOptional": ["qN"],
-              "attnOutOut": ["b", "qS", "qN", "kvD"],
-              "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
-            },
-            "TND_TND": {
-              "q": ["qT", "qN", "kvD"],
-              "oriKvOptional": ["oriKvT", "kvN", "kvD"],
-              "cmpKvOptional": ["cmpKvT", "kvN", "kvD"],
-              "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
-              "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
-              "sinksOptional": ["qN"],
-              "attnOutOut": ["qT", "qN", "kvD"],
-              "softmaxLseOutOptional": ["kvN", "qT", "G"]
-            },
             "BSND_PA_BBND": {
               "q": ["b", "qS", "qN", "kvD"],
               "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
@@ -903,6 +894,9 @@
               "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["b", "qS", "qN", "kvD"],
               "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
             },
@@ -913,6 +907,9 @@
               "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["qT", "qN", "kvD"],
               "softmaxLseOutOptional": ["kvN", "qT", "G"]
             }
@@ -924,6 +921,7 @@
           "axis_pick": "scheduled",
           "axes": {
             "b": {"typical": [1, 4, 8, 16], "ranges": [[1, 4], [5, 8], [9, 16]]},
+            "b1": {"expr": "b + 1"},
             "qS": {"typical": [1024, 4096, 16384, 65536, 131072], "ranges": [[1025, 8192], [8193, 16384], [16385, 65536], [65537, 131072], [131073, 1048576]]},
             "oriKvS": {"typical": [1024, 4096, 16384, 65536, 131072, 262144, 524288, 1048576], "ranges": [[1025, 8192], [8193, 16384], [16385, 65536], [65537, 131072], [131073, 524288], [524289, 1048576]]},
             "cmpKvS": {"typical": [64, 256, 1024, 4096, 16384], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536]]},
@@ -949,6 +947,9 @@
               "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["b", "qS", "qN", "kvD"],
               "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
             },
@@ -959,6 +960,9 @@
               "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["qT", "qN", "kvD"],
               "softmaxLseOutOptional": ["kvN", "qT", "G"]
             },
@@ -969,6 +973,9 @@
               "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["b", "qS", "qN", "kvD"],
               "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
             },
@@ -979,6 +986,9 @@
               "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
               "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
               "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
               "attnOutOut": ["qT", "qN", "kvD"],
               "softmaxLseOutOptional": ["kvN", "qT", "G"]
             }
