@@ -119,19 +119,26 @@ depends_on: [implicit_parameters]
     1d 名称自动决定。必须直接使用 shape 切片等式，不得改写为
     `in [self.shape[:-1]]`，也不得用无关的 `gradInput.shape` 近似替代；其他切片
     边界只有在文档明确给出对应派生轴时才能使用。
-13. **整除 / 向上取整 / 向上对齐**：求解器与执行期求值器都内置下列函数，**直接写函数调用**，
+13. **整除 / 向上取整 / 向下取整 / 向上对齐**：求解器与执行期求值器都内置下列函数，**直接写函数调用**，
     不要用浮点除法或 `(a + b - 1) // b` 展开式近似：
     - 向上取整除法：`ceil(a / b)`、`Ceil(a / b)`、`ceildiv(a, b)`、`ceilDiv(a, b)`、
       `CeilDiv(a, b)`（单参 `ceil(x)` 在 x 已是整数时等于 x 本身）
     - 向上对齐到 b 的倍数（= `ceil(a/b)*b`）：`CeilAlign(a, b)`、`AlignUp(a, b)`、`RoundUp(a, b)`
-    - 向下取整除法继续用 Python 的 `//`：`x.shape[0] // 32`
+    - 向下取整除法：`floor(a / b)`、`Floor(a / b)`、`floordiv(a, b)`、`floorDiv(a, b)`、
+      `FloorDiv(a, b)`；与 Python 的 `//` 完全等价（`x.shape[0] // 32`）
+    - 单参 `floor(x)`：x 是整数时等于 x 本身；x 是实数时向下取整到整数（Z3 real2int），
+      覆盖 `floor(H × scale)` 这类「整数×实数」乘积形态，直接写、不必改写成乘法夹逼
     - ✅ `CeilDiv(H.range_value, 32) * 32 == W.range_value`
     - ✅ `out.shape[-1] == CeilAlign(in_shape[-1] // 2, 2)`
     - ✅ `ceil(x.shape[0] / 64) <= 1024`
+    - ✅ `out.shape[0] == floor(H.range_value * scalesH.range_value)`（单参 floor 对实数乘积向下取整）
     - ❌ `math.ceil(...)` / `np.ceil(...)` / `torch.ceil(...)`（**禁止**带模块限定的写法，属未定义函数）
     - ❌ `(a + b - 1) // b`（能算对但多一层非线性；仅当文档原句就是该形式时才照写）
     - **`CeilDiv(a, b)` 与 `ceil(a / b)` 完全等价**：求解期与执行期两边都走整数运算，
       超过 2^53 也不丢精度；文档原句写 `⌈a/b⌉` / `ceil` 时照写 `ceil(a / b)` 即可，不必改写。
+    - **`floor(a / b)` 与 `a // b`、`floordiv(a, b)` 完全等价**：求解期与执行期两边都走
+      整数运算，超过 2^53 也不丢精度；文档原句写 `⌊a/b⌋` / `floor` 时照写 `floor(a / b)`
+      即可，不必改写成乘法夹逼。
     - **除数尽量用场景常量**：`CeilDiv(H, 32)` 是一组线性带；`CeilDiv(H, b)` 的除数若为符号，
       求解器只能按 b 的符号加分支带约束，慢且容易在 b 的可取 0 上产生歧义。
     - **除数为 0**：常量除数 0 在转换期报错并记入 `dropped_constraints`（该场景 fail-closed、

@@ -54,6 +54,9 @@ class CoverageDrivenGenerator(BaseGenerator):
         self._candidate_pool_size = candidate_pool_size
         self._suite: Optional[TestSuite] = None
         self._universe = universe
+        # 本次运行内已判定"无法补全为合法用例"的 pair universe 索引，
+        # 下一轮取种子时跳过，避免队首不可达 pair 吃掉全部搜索预算。
+        self._unreachable_seeds: set[int] = set()
 
     def initialize(self) -> None:
         self._suite = TestSuite()
@@ -113,13 +116,17 @@ class CoverageDrivenGenerator(BaseGenerator):
 
     @track("CoverageDrivenGenerator._select_best_candidate")
     def _select_best_candidate(self) -> Optional[Tuple[TestCase, int]]:
-        seed = self._pair_seed_generator.next_seed()
+        seed, seed_idx = self._pair_seed_generator.next_seed_and_index(self._unreachable_seeds)
+        if seed is None:
+            return None
         is_greedy = self._candidate_generator.is_greedy
 
         if is_greedy:
             try:
                 candidate, gain = self._candidate_generator.generate_candidate(fixed_values=seed)
-            except Exception as e:
+            except Exception:
+                # 该种子补不出合法用例：登记不可达，下一轮自动跳过它
+                self._unreachable_seeds.add(seed_idx)
                 return None
             if self._cache.contains(candidate):
                 return None
@@ -147,6 +154,8 @@ class CoverageDrivenGenerator(BaseGenerator):
                 best_candidate = candidate
 
         if best_candidate is None:
+            # 整个候选池都补不出：登记不可达，避免下一轮重复消耗同一个种子
+            self._unreachable_seeds.add(seed_idx)
             return None
         return best_candidate, best_gain
 
