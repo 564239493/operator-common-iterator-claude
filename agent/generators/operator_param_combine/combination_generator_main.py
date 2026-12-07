@@ -163,6 +163,12 @@ class PairwiseParamCombinationGenerator:
             # M5：引擎标识落盘，回退（in_process_fallback）一眼可见
             "engine": getattr(result, "engine", "in_process_fallback"),
             "pict_failure_category": getattr(result, "pict_failure_category", ""),
+            # 组合期未保证的约束（交 Z3）+ 引擎选择依据，避免「静默豁免」与「黑箱回退」
+            "combination_unenforced": [
+                {"expr": expr, "reason": reason}
+                for expr, reason in (getattr(result, "combination_unenforced", ()) or ())
+            ],
+            "engine_decision": dict(getattr(result, "engine_decision", {}) or {}),
             "cases": cases,
         }
         with open(output_path, "w", encoding="utf-8") as f:
