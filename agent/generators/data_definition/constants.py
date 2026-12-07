@@ -45,7 +45,7 @@ class ParamModelConfig:
     # tensor shape中的每一维可以取到的最小值
     TENSOR_SHAPE_MIN_VALUE = 1
     # tensor中所有元素个数上限，即shape中所有元素的乘积
-    TENSOR_TENSOR_ELEMENT_LIMIT = 100_000_000
+    TENSOR_TENSOR_ELEMENT_LIMIT = 2_147_483_648
     # tensorList元素总数上限 = 单个tensor的shape乘积 × 张量个数
     TENSOR_LIST_TOTAL_ELEMENT_LIMIT = 2_500_000_000
     # 不被 TENSOR_SHAPE_MAX_VALUE 单维限制的 shape 候选池

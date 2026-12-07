@@ -1,0 +1,1020 @@
+{
+  "version": 7,
+  "profiles": [
+    {
+      "id": "fia_family",
+      "match": {
+        "operators": [
+          "aclnnFusedInferAttentionScore*"
+        ],
+        "exclude": []
+      },
+      "scenes": {
+        "GQA非量化 prefill": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [128, 1024, 4096, 32768, 131072], "ranges": [[1, 4], [5, 16], [17, 64], [65, 256], [257, 1024], [1025, 4096], [4097, 16384], [16385, 65536], [65537, 1048576]]},
+            "S_k": {"typical": [128, 1024, 4096, 32768, 131072, 262144], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [128, 256], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA非量化 decode": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8], "ranges": [[1, 4], [5, 16]]},
+            "S_k": {"typical": [128, 1024, 4096, 8192, 16384, 32768], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [128, 256], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA非量化 多模生成": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8, 16, 128, 1024], "ranges": [[1, 4], [5, 16], [17, 64], [65, 256], [257, 1024], [1025, 4096], [4097, 16384], [16385, 65536], [65537, 1048576]]},
+            "S_k": {"typical": [1, 4, 8, 16, 128, 1024, 4096], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [64, 128], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA非量化 推荐(prefill)": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [128, 1024, 4096], "ranges": [[1, 4], [5, 16], [17, 64], [65, 256], [257, 1024], [1025, 4096], [4097, 16384], [16385, 65536], [65537, 1048576]]},
+            "S_k": {"typical": [128, 1024, 4096, 8192], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [128, 256], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "MLA非量化 prefill": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [128, 1024, 4096], "ranges": [[1, 4], [5, 16], [17, 64], [65, 256], [257, 1024], [1025, 4096], [4097, 16384], [16385, 65536], [65537, 1048576]]},
+            "S_k": {"typical": [128, 1024, 4096, 8192], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [192], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"typical": [128]},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "MLA非量化 decode": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8], "ranges": [[1, 4], [5, 16]]},
+            "S_k": {"typical": [1024, 4096, 8192, 16384, 32768, 131072], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [512], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"typical": [512]},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA伪量化 decode": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8], "ranges": [[1, 4], [5, 16]]},
+            "S_k": {"typical": [128, 1024, 4096, 8192], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [128, 256], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA全量化 prefill": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {
+              "typical": [1, 4, 8],
+              "ranges": [[1, 256]]
+            },
+            "S": {
+              "typical": [1, 4, 8, 128, 1024, 4096],
+              "ranges": [[1, 1048576]]
+            },
+            "S_k": {
+              "typical": [1, 4, 8, 128, 1024, 4096],
+              "ranges": [[1, 1048576]]
+            },
+            "T": {
+              "expr": "B * S"
+            },
+            "T_k": {
+              "expr": "B * S_k"
+            },
+            "N": {
+              "typical": [8, 16, 32, 64, 96, 128]
+            },
+            "N_k": {
+              "expr": "N"
+            },
+            "D": {
+              "typical": [128]
+            },
+            "D_k": {
+              "expr": "D"
+            },
+            "D_v": {
+              "expr": "D"
+            },
+            "ROPE_D": {
+              "typical": [64]
+            },
+            "H": {
+              "expr": "N * D"
+            },
+            "H_k": {
+              "expr": "N_k * D_k"
+            },
+            "H_v": {
+              "expr": "N_k * D_v"
+            }
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA全量化 decode": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8], "ranges": [[1, 4], [5, 16]]},
+            "S_k": {"typical": [128, 1024, 4096, 8192], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [128], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "GQA全量化 多模(prefill)": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8, 16], "ranges": [[1, 4], [5, 16]]},
+            "S_k": {"typical": [1, 4, 8, 16, 1024, 4096], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [128], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        },
+        "MLA全量化 decode": {
+          "layout_param": "inputLayout",
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "B": {"typical": [1, 4, 8], "ranges": [[1, 8], [9, 20], [21, 48], [49, 128], [129, 256]]},
+            "S": {"typical": [1, 4, 8], "ranges": [[1, 4], [5, 16]]},
+            "S_k": {"typical": [1024, 4096, 8192, 16384, 32768, 131072], "ranges": [[1, 1024], [1025, 8192], [8193, 16384], [16385, 65536], [65537, 1048576]]},
+            "T": {"expr": "B * S"},
+            "T_k": {"expr": "B * S_k"},
+            "N": {"typical": [8, 16, 32, 64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "N_k": {"expr": "N"},
+            "D": {"typical": [64, 128], "ranges": [[1, 64], [65, 128], [129, 256], [257, 512]]},
+            "D_k": {"expr": "D"},
+            "D_v": {"expr": "D"},
+            "ROPE_D": {"typical": [64]},
+            "H": {"expr": "N * D"},
+            "H_k": {"expr": "N_k * D_k"},
+            "H_v": {"expr": "N_k * D_v"}
+          },
+          "layouts": {
+            "BSND": {
+              "query": ["B", "S", "N", "D"],
+              "key": ["B", "S_k", "N_k", "D_k"],
+              "value": ["B", "S_k", "N_k", "D_v"],
+              "attentionOut": ["B", "S", "N", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "N", "ROPE_D"],
+              "keyRope": ["B", "S_k", "N_k", "ROPE_D"]
+            },
+            "BNSD": {
+              "query": ["B", "N", "S", "D"],
+              "key": ["B", "N_k", "S_k", "D_k"],
+              "value": ["B", "N_k", "S_k", "D_v"],
+              "attentionOut": ["B", "N", "S", "D"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "N", "S", "ROPE_D"],
+              "keyRope": ["B", "N_k", "S_k", "ROPE_D"]
+            },
+            "BSH": {
+              "query": ["B", "S", "H"],
+              "key": ["B", "S_k", "H_k"],
+              "value": ["B", "S_k", "H_v"],
+              "attentionOut": ["B", "S", "H"],
+              "softmaxLse": ["B", "N", "S", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["B", "S", "ROPE_D"],
+              "keyRope": ["B", "S_k", "ROPE_D"]
+            },
+            "TND": {
+              "query": ["T", "N", "D"],
+              "key": ["T_k", "N_k", "D_k"],
+              "value": ["T_k", "N_k", "D_v"],
+              "attentionOut": ["T", "N", "D"],
+              "softmaxLse": ["T", "N", 1],
+              "blockTable": ["B", 4096],
+              "attenMask": ["S", "S_k"],
+              "queryRope": ["T", "N", "ROPE_D"],
+              "keyRope": ["T_k", "N_k", "ROPE_D"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "smla_family",
+      "match": {
+        "operators": [
+          "aclnnQuantSparseFlashMla*"
+        ],
+        "exclude": []
+      },
+      "scenes": {
+        "DSV4 prefill": {
+          "layout_params": ["layoutQOptional", "layoutKvOptional"],
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "b": {"range": [1, 16]},
+            "b1": {"expr": "b + 1"},
+            "qSmax": {"range": [128, 703]},
+            "qS_slack": {"typical": [1, 2, 4, 8, 16, 32, 64, 128]},
+            "qS": {"expr": "qSmax - qS_slack"},
+            "oriKvSmax": {"range": [1025, 250000]},
+            "oriKvS_slack": {"typical": [1, 2, 4, 8, 16, 32, 64, 128, 256]},
+            "oriKvS": {"expr": "oriKvSmax - oriKvS_slack"},
+            "cmpKvSmax": {"expr": "oriKvSmax // cmpRatio"},
+            "cmpKvS": {"expr": "oriKvS // cmpRatio"},
+            "qT": {"expr": "b * qS"},
+            "oriKvT": {"expr": "b * oriKvS"},
+            "cmpKvT": {"expr": "b * cmpKvS"},
+            "qN": {"typical": [64, 128]},
+            "kvN": {"typical": [1]},
+            "G": {"typical": [64, 128]},
+            "kvD": {"typical": [512]},
+            "oriKvK": {"typical": [512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]},
+            "cmpKvK": {"typical": [512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]},
+            "oriKvBlockNums": {"expr": "((oriKvSmax + oriKvBlockSize - 1) // oriKvBlockSize) * b"},
+            "oriKvBlockSize": {"typical": [128, 256, 512]},
+            "cmpKvBlockNums": {"expr": "((cmpKvSmax + cmpKvBlockSize - 1) // cmpKvBlockSize) * b"},
+            "cmpKvBlockSize": {"typical": [128, 256, 512]},
+            "oriKvBlocks": {"expr": "(oriKvSmax + oriKvBlockSize - 1) // oriKvBlockSize"},
+            "cmpKvBlocks": {"expr": "(cmpKvSmax + cmpKvBlockSize - 1) // cmpKvBlockSize"},
+            "cmpRatio": {"typical": [1, 4, 128]}
+          },
+          "asserts": ["qS <= oriKvS", "qS < qSmax", "oriKvS < oriKvSmax", "cmpKvS <= cmpKvSmax", "cmpKvS > 0"],
+          "csv_attr_axes": ["qSmax", "oriKvSmax", "cmpKvSmax"],
+          "layouts": {
+            "BSND_PA_BBND": {
+              "q": ["b", "qS", "qN", "kvD"],
+              "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
+              "sequsedQOptional": ["b"],
+              "sequsedOriKvOptional": ["b"],
+              "sequsedCmpKvOptional": ["b"],
+              "cmpResidualKvOptional": ["b"],
+              "oriBlockTableOptional": ["b", "oriKvBlocks"],
+              "cmpBlockTableOptional": ["b", "cmpKvBlocks"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["b", "qS", "qN", "kvD"],
+              "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
+            },
+            "TND_PA_BBND": {
+              "q": ["qT", "qN", "kvD"],
+              "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
+              "sequsedQOptional": ["b"],
+              "sequsedOriKvOptional": ["b"],
+              "sequsedCmpKvOptional": ["b"],
+              "cmpResidualKvOptional": ["b"],
+              "oriBlockTableOptional": ["b", "oriKvBlocks"],
+              "cmpBlockTableOptional": ["b", "cmpKvBlocks"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["qT", "qN", "kvD"],
+              "softmaxLseOutOptional": ["kvN", "qT", "G"]
+            }
+          }
+        },
+        "DSV4 decode": {
+          "layout_params": ["layoutQOptional", "layoutKvOptional"],
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "b": {"range": [1, 512]},
+            "b1": {"expr": "b + 1"},
+            "qSmax": {"range": [1, 16]},
+            "qS_slack": {"typical": [1, 2, 4, 8, 16, 32, 64, 128]},
+            "qS": {"expr": "qSmax - qS_slack"},
+            "oriKvSmax": {"range": [1025, 250000]},
+            "oriKvS_slack": {"typical": [1, 2, 4, 8, 16, 32, 64, 128, 256]},
+            "oriKvS": {"expr": "oriKvSmax - oriKvS_slack"},
+            "cmpKvSmax": {"expr": "oriKvSmax // cmpRatio"},
+            "cmpKvS": {"expr": "oriKvS // cmpRatio"},
+            "qT": {"expr": "b * qS"},
+            "oriKvT": {"expr": "b * oriKvS"},
+            "cmpKvT": {"expr": "b * cmpKvS"},
+            "qN": {"typical": [64, 128]},
+            "kvN": {"typical": [1]},
+            "G": {"typical": [64, 128]},
+            "kvD": {"typical": [512], "ranges": [[257, 512]]},
+            "oriKvK": {"typical": [512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]},
+            "cmpKvK": {"typical": [512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]},
+            "oriKvBlockNums": {"expr": "((oriKvSmax + oriKvBlockSize - 1) // oriKvBlockSize) * b"},
+            "oriKvBlockSize": {"typical": [128, 256, 512]},
+            "cmpKvBlockNums": {"expr": "((cmpKvSmax + cmpKvBlockSize - 1) // cmpKvBlockSize) * b"},
+            "cmpKvBlockSize": {"typical": [128, 256, 512]},
+            "oriKvBlocks": {"expr": "(oriKvSmax + oriKvBlockSize - 1) // oriKvBlockSize"},
+            "cmpKvBlocks": {"expr": "(cmpKvSmax + cmpKvBlockSize - 1) // cmpKvBlockSize"},
+            "cmpRatio": {"typical": [1, 4, 128]}
+          },
+          "asserts": ["qS <= oriKvS", "qS < qSmax", "oriKvS < oriKvSmax", "cmpKvS <= cmpKvSmax", "cmpKvS > 0"],
+          "csv_attr_axes": ["qSmax", "oriKvSmax", "cmpKvSmax"],
+          "layouts": {
+            "BSND_PA_BBND": {
+              "q": ["b", "qS", "qN", "kvD"],
+              "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["b", "qS", "qN", "kvD"],
+              "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
+            },
+            "TND_PA_BBND": {
+              "q": ["qT", "qN", "kvD"],
+              "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["qT", "qN", "kvD"],
+              "softmaxLseOutOptional": ["kvN", "qT", "G"]
+            }
+          }
+        },
+        "DSV4.1 prefill": {
+          "layout_params": ["layoutQOptional", "layoutKvOptional"],
+          "layout_pick": "round_robin",
+          "axis_pick": "scheduled",
+          "axes": {
+            "b": {"typical": [1, 4, 8, 16], "ranges": [[1, 4], [5, 8], [9, 16]]},
+            "b1": {"expr": "b + 1"},
+            "qSmax": {"typical": [1024, 4096, 16384, 65536, 131072], "ranges": [[1025, 8192], [8193, 16384], [16385, 65536], [65537, 131072], [131073, 1048576]]},
+            "qS_slack": {"typical": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]},
+            "qS": {"expr": "qSmax - qS_slack"},
+            "oriKvSmax": {"typical": [1024, 4096, 16384, 65536, 131072, 262144, 524288, 1048576], "ranges": [[1025, 8192], [8193, 16384], [16385, 65536], [65537, 131072], [131073, 524288], [524289, 1048576]]},
+            "oriKvS_slack": {"typical": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]},
+            "oriKvS": {"expr": "oriKvSmax - oriKvS_slack"},
+            "cmpRatio": {"typical": [1, 4, 128]},
+            "cmpKvSmax": {"expr": "oriKvSmax // cmpRatio"},
+            "cmpKvS": {"expr": "oriKvS // cmpRatio"},
+            "qT": {"expr": "b * qS"},
+            "oriKvT": {"expr": "b * oriKvS"},
+            "cmpKvT": {"expr": "b * cmpKvS"},
+            "qN": {"typical": [64, 96, 128], "ranges": [[1, 32], [33, 64], [65, 128]]},
+            "kvN": {"typical": [1]},
+            "G": {"typical": [64]},
+            "kvD": {"typical": [512], "ranges": [[257, 512]]},
+            "oriKvK": {"typical": [512, 1024, 2048], "ranges": [[512, 2048]]},
+            "cmpKvK": {"typical": [512, 1024, 2048], "ranges": [[512, 2048]]},
+            "oriKvBlockNums": {"typical": [1, 4, 8, 16], "ranges": [[1, 4], [5, 8], [9, 16]]},
+            "oriKvBlockSize": {"typical": [128, 256, 512], "ranges": [[64, 128], [129, 256], [257, 512], [513, 1024]]},
+            "cmpKvBlockNums": {"typical": [1, 4, 8, 16], "ranges": [[1, 4], [5, 8], [9, 16]]},
+            "cmpKvBlockSize": {"typical": [128, 256, 512], "ranges": [[64, 128], [129, 256], [257, 512], [513, 1024]]}
+          },
+          "asserts": ["qS <= oriKvS", "qS < qSmax", "oriKvS < oriKvSmax", "cmpKvS <= cmpKvSmax", "cmpKvS > 0"],
+          "csv_attr_axes": ["qSmax", "oriKvSmax", "cmpKvSmax"],
+          "layouts": {
+            "BSND_BSND": {
+              "q": ["b", "qS", "qN", "kvD"],
+              "oriKvOptional": ["b", "oriKvS", "kvN", "kvD"],
+              "cmpKvOptional": ["b", "cmpKvS", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["b", "qS", "qN", "kvD"],
+              "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
+            },
+            "TND_TND": {
+              "q": ["qT", "qN", "kvD"],
+              "oriKvOptional": ["oriKvT", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvT", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["qT", "qN", "kvD"],
+              "softmaxLseOutOptional": ["kvN", "qT", "G"]
+            },
+            "BSND_PA_BBND": {
+              "q": ["b", "qS", "qN", "kvD"],
+              "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["b", "qS", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["b", "qS", "kvN", "cmpKvK"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["b", "qS", "qN", "kvD"],
+              "softmaxLseOutOptional": ["b", "kvN", "qS", "G"]
+            },
+            "TND_PA_BBND": {
+              "q": ["qT", "qN", "kvD"],
+              "oriKvOptional": ["oriKvBlockNums", "oriKvBlockSize", "kvN", "kvD"],
+              "cmpKvOptional": ["cmpKvBlockNums", "cmpKvBlockSize", "kvN", "kvD"],
+              "oriSparseIndicesOptional": ["qT", "kvN", "oriKvK"],
+              "cmpSparseIndicesOptional": ["qT", "kvN", "cmpKvK"],
+              "sinksOptional": ["qN"],
+              "cuSeqlensQOptional": ["b1"],
+              "cuSeqlensOriKvOptional": ["b1"],
+              "cuSeqlensCmpKvOptional": ["b1"],
+              "attnOutOut": ["qT", "qN", "kvD"],
+              "softmaxLseOutOptional": ["kvN", "qT", "G"]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

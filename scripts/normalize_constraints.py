@@ -145,12 +145,38 @@ def _normalize_tensor_format(attributes: dict[str, Any]) -> bool:
     return False
 
 
+def _normalize_array_length_expr(attributes: dict[str, Any]) -> bool:
+    """Wrap a bare candidate list into ``ValueWithSrcText`` (best-effort)."""
+    field = attributes.get("array_length_expr")
+    if isinstance(field, list):
+        attributes["array_length_expr"] = {
+            "value": field,
+            "src_text": "",
+            "type": "enum",
+        }
+        return True
+    return False
+
+
+def _normalize_value_expr(attributes: dict[str, Any]) -> bool:
+    """Wrap a bare string ``value_expr`` into ``ValueWithSrcText`` (best-effort)."""
+    field = attributes.get("value_expr")
+    if isinstance(field, str) and field.strip() and field.strip().upper() != "N/A":
+        attributes["value_expr"] = {"value": field, "src_text": "", "type": None}
+        return True
+    return False
+
+
 def normalize_constraints(value: dict[str, Any]) -> int:
     """Normalize type-dependent format, dimensions, and dtype values."""
     normalized_count = 0
     for section_name in ("inputs", "outputs"):
         for attributes in _attribute_groups(value.get(section_name, {})):
             if _normalize_type(attributes):
+                normalized_count += 1
+            if _normalize_array_length_expr(attributes):
+                normalized_count += 1
+            if _normalize_value_expr(attributes):
                 normalized_count += 1
             type_name = _type_name(attributes)
             if type_name in TENSOR_TYPES:

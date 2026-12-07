@@ -179,11 +179,14 @@ class ParameterPropertyData(BaseModel):
     param_name: str
     param_type: str
     shape_property: Optional[ParameterShapeProperty] = None
+    shape_axes: Optional[list] = None
     dtype: str = ParamModelConfig.DEFAULT_PARAM_DTYPE
     format: str | None = None
     range_value_profile: Any
     memory_continuity: bool = False
     length: int | None = None
+    length_expr: Optional[List[Any]] = None
+    length_pref_expr: Optional[str] = None
     is_present: bool = True
     is_operator_param : bool = True
 
