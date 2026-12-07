@@ -503,6 +503,39 @@ def _dim_axes_layout_param(
     return next(iter(params)) if len(params) == 1 else None
 
 
+def _dim_axes_attr_axes(
+    operator_name: str, scene_names: list[str] | None, config_path: str | None,
+) -> list[str] | None:
+    """Union of ``csv_attr_axes`` declared by the selected dim_axes scenes.
+
+    These scene-derived axes (e.g. ``qSmax``/``oriKvSmax``/``cmpKvSmax``) are
+    promoted into the TTK CSV ``attributes`` so an external csv-plugin can build
+    non-uniform ``cu_seqlens`` / ``seqused`` bounded by the real per-batch max.
+    """
+    if not scene_names:
+        return None
+    try:
+        from agent.generators.operator_param_models.dim_axes import load_dim_axes
+
+        config = load_dim_axes(config_path, strict=True)
+    except Exception:
+        return None
+    if config is None:
+        return None
+    profile = config.resolve_profile(operator_name)
+    if profile is None:
+        return None
+    axes: list[str] = []
+    for name in scene_names:
+        scene = profile.scenes.get(name)
+        if scene is None:
+            continue
+        for axis in scene.csv_attr_axes:
+            if axis not in axes:
+                axes.append(axis)
+    return axes or None
+
+
 def _sync_layout_param(payload: list, layout_param: str) -> int:
     """Force each case's ``layout_param`` attr to its tensors' actual dim_axes layout.
 
@@ -1561,9 +1594,15 @@ def _main() -> int:
                 plugin_value_params |= plugin_value_target_params(
                     output_dir.parent
                 )
+            attr_axes = _dim_axes_attr_axes(
+                str(constraints.get("operator_name", "")),
+                dim_axes_scenes,
+                args.dim_axes_config,
+            )
             conversion = convert_file(
                 cases_json_path, ttk_temporary, constraints=constraints,
                 plugin_value_params=plugin_value_params,
+                attr_axes=attr_axes,
             )
             aux_materializations: list[dict[str, Any]] = []
             group_list_report = None

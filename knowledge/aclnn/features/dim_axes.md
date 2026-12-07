@@ -63,3 +63,26 @@ depends_on: [expression_language]
   典型值 + 每个区间段代表值（段下界）。
 - `--case-count` 是每平台总数；多场景时按场景数均分。低于 `required_cases` 时生成会
   fail-closed 报错（`ZERO_CASES_GENERATED`），不得静默少覆盖。
+
+## 6. 场景派生值提升为 CSV attributes（`csv_attr_axes`）
+
+当算子需要把**场景派生的边界值**（典型是 `qSmax`/`oriKvSmax`/`cmpKvSmax`）交给
+TTK `--csv-plugin` 使用时，不要靠模型在生成阶段"记得填"，也不要把它们复制成新的
+input 参数。走确定性声明 + 转换器注入：
+
+1. 在 dim_axes 场景对象上声明要提升的轴名（必须已在 `axes` 中定义）：
+   ```json
+   "csv_attr_axes": ["qSmax", "oriKvSmax", "cmpKvSmax"]
+   ```
+2. 生成阶段（`scripts/generate_cases.py`）从选中的场景并集收集这些轴名，透传给
+   `scripts/atk_to_ttk_aclnn.convert_file(..., attr_axes=...)`。
+3. 转换阶段从每个 case 的 tensor `axis_values` 取出同名轴值，**合并进 TTK CSV
+   `attributes`**（不覆盖签名已有属性）。`axis_values` 本就在 `cases.json` 里，
+   无需重复建模。
+4. csv-plugin 从 `kwargs`/attributes 读到这些 Smax 后即可生成非等分
+   `cu_seqlens`/`seqused`（每段 `<= Smax`、至少一段 `== Smax`、末值 `== 总长`）；
+   若担心 ttk 对未知属性敏感，插件消费后可自行 pop。
+
+校验：`scripts/validate_dim_axes.py` 会拒绝引用未定义轴的 `csv_attr_axes`；
+需要覆盖该约定时改 dim_axes 场景声明，不要在转换器里硬编码算子名。
+这是**确定性**通道，不依赖提示词/知识命中，避免"命中未应用"式遗漏。

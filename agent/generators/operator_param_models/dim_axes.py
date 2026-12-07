@@ -220,6 +220,9 @@ class SceneSpec:
     # 场景级断言：(原文, 语法树, 依赖轴)。每个用例解析完轴后逐条校验，
     # 不满足直接报错，避免越界/非法组合被静默生成。
     asserts: List[Tuple[str, ast.AST, List[str]]] = field(default_factory=list)
+    # 需要从 axis_values 提升为 TTK CSV ``attributes`` 的轴名清单（用于把
+    # 场景派生的 Smax 等边界值交给 csv-plugin 消费，如非等分 cu_seqlens）。
+    csv_attr_axes: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
     @property
@@ -756,7 +759,7 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
     if not isinstance(scene_raw, dict):
         errors.append(f"{where}: scene 必须是对象")
         return None
-    allowed = {"layout_param", "layout_params", "layout_pick", "axis_pick", "axes", "layouts", "asserts"}
+    allowed = {"layout_param", "layout_params", "layout_pick", "axis_pick", "axes", "layouts", "asserts", "csv_attr_axes"}
     unknown = set(scene_raw) - allowed
     if unknown:
         errors.append(f"{where}: scene 含未知字段 {sorted(unknown)}")
@@ -825,6 +828,22 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
             if tree is not None:
                 asserts.append((assert_raw.strip(), tree, deps))
 
+    csv_attr_axes_raw = scene_raw.get("csv_attr_axes", [])
+    csv_attr_axes: List[str] = []
+    if csv_attr_axes_raw:
+        if not isinstance(csv_attr_axes_raw, list):
+            errors.append(f"{where}.csv_attr_axes 必须是字符串列表")
+        else:
+            defined_axes = set(axes.keys())
+            for idx, item in enumerate(csv_attr_axes_raw):
+                if not isinstance(item, str) or not item.strip():
+                    errors.append(f"{where}.csv_attr_axes[{idx}] 必须是非空字符串")
+                elif item.strip() not in defined_axes:
+                    errors.append(
+                        f"{where}.csv_attr_axes[{idx}] 引用未定义轴 {item!r}")
+                else:
+                    csv_attr_axes.append(item.strip())
+
     layouts_raw = scene_raw.get("layouts")
     if not isinstance(layouts_raw, dict) or not layouts_raw:
         errors.append(f"{where}.layouts 必须是非空对象")
@@ -875,6 +894,7 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
         layouts=layouts,
         layout_params=layout_params,
         asserts=asserts,
+        csv_attr_axes=csv_attr_axes,
     )
 
 
