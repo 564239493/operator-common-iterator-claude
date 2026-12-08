@@ -738,6 +738,12 @@ class ASTtoZ3Converter(ast.NodeVisitor):
             right = right._scalar()
         if isinstance(left, bool) or isinstance(right, bool):
             raise TypeError(f"{func_name}() does not accept bool operands")
+        # 有一边是实数时（如 floor(x / 2.5)、floorDiv(x * s, 1)），相除后向下取整
+        if isinstance(left, float) or isinstance(right, float) or z3.is_real(left) or z3.is_real(right):
+            left, right = self._promote_numeric_types(left, right)
+            if z3.is_rational_value(right) and right.as_fraction() == 0:
+                raise ValueError("Floor division by zero (constant divisor)")
+            return z3.ToInt(left / right)
         return self._floor_div_int(left, right)
 
     def _handle_floor(self, node, func_name):
@@ -1111,7 +1117,7 @@ class ASTtoZ3Converter(ast.NodeVisitor):
                 return (min(then_bounds[0], else_bounds[0]),
                         max(then_bounds[1], else_bounds[1]))
             return None
-        # `//` 译成 ToInt(ToReal(a) / ToReal(b))
+        # 取整表达式 ToInt(...)：带实数的 // 或 floor(a / b)，以及 floor(实数)
         if kind == z3.Z3_OP_TO_INT and len(args) == 1:
             return self._trunc_bounds(args[0], depth)
         # 一元负号：区间取反（-min(...) 这类尾部窗口的起点）
