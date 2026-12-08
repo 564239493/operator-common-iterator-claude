@@ -43,6 +43,19 @@ logger = LazyLogger()
 MAX_STATIC_UNROLL = 128
 
 
+class _Solver(z3.Solver):
+    """Z3 求解器，pop() 之后通知构造器：撤回的断言在构造器里的记录也要作废。"""
+
+    def __init__(self):
+        super().__init__()
+        self.on_pop = None
+
+    def pop(self, num=1):
+        super().pop(num)
+        if self.on_pop is not None:
+            self.on_pop()
+
+
 class Z3ConstraintBuilder:
     _VAR_FACTORY = {
         'tensor': (TensorVar, lambda self, kwargs: (self.solver, kwargs.get("dtype"), kwargs.get('allowed_dtypes'),
@@ -58,7 +71,7 @@ class Z3ConstraintBuilder:
 
     # （实测可解实例 ~30s 内出解；解不动的 300s 也解不动，90s 留足余量）。
     def __init__(self, timeout_ms=90000):
-        self.solver = z3.Solver()
+        self.solver = _Solver()
         self._timeout_ms = timeout_ms
         if timeout_ms:
             self.solver.set('timeout', timeout_ms)
@@ -83,6 +96,18 @@ class Z3ConstraintBuilder:
         self.unroll_limit = MAX_STATIC_UNROLL
         # 展开审计：(param, kind, length) 供日志与测试核对。
         self.unrolled_quantifiers = []
+        self.solver.on_pop = self.reset_asserted_records
+
+    def reset_asserted_records(self):
+        """solver.pop() 之后调用：清空“已经断言过”的记录。
+
+        记录有两处：``//``、CeilDiv 的辅助变量（它靠求解器里的一条断言定值），以及已断言过的标量区间。
+        断言被 pop() 撤回后记录如果还在，后面的转换会沿用那个已经没有定义的变量，约束等于没写。
+        pop() 之前建的记录有的仍然有效，一并清掉只是多建几个变量，不改变结果。
+        """
+        self.__dict__.pop("_div_cache", None)
+        self.__dict__.pop("_div_terms", None)
+        self.asserted_param_domains.clear()
 
     def get_next_slice_id(self):
         self._slice_counter += 1

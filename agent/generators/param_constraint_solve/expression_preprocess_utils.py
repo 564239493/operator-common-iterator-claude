@@ -1030,10 +1030,9 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         """
         builder = self.builder
         solver = builder.solver
-        cache = getattr(builder, "_div_cache", None)
-        cached_keys = set(cache or ())
 
         # 探测：断言全部回滚，试转产生的中间变量不能残留在真实求解器里
+        # （pop() 同时让构造器忘掉试转时建的除法辅助变量，见 Z3ConstraintBuilder.reset_asserted_records）
         before = len(solver.assertions())
         solver.push()
         try:
@@ -1042,9 +1041,6 @@ class ASTtoZ3Converter(ast.NodeVisitor):
                       if self._expr_mentions_decl(a, decls)]
         finally:
             solver.pop()
-            if cache is not None:
-                for key in set(cache) - cached_keys:
-                    del cache[key]
         if not leaked:
             return build_body()
 

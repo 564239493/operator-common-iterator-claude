@@ -958,3 +958,62 @@ def test_unbounded_quantifier_with_slice_body_fails_closed():
             "all(a.range_value[i] == b.range_value[0:i][0] for i in range(1, len(a)))",
         )
 
+
+# ---------------------------------------------------------------------------
+# E. pop() 撤回断言后，构造器里“已经断言过”的记录一起作废
+# ---------------------------------------------------------------------------
+
+
+def test_list_quantifiers_with_division_do_not_reuse_a_rolled_back_helper():
+    """aclnnStemOamPrepPagedKv 的形态：同一个列表上的 all() 和 any() 都对元素做 CeilDiv。
+
+    第一条 all() 试转时建的除法辅助变量，随探测用的 pop() 一起被撤回；
+    第二条 any() 再用它的话，any() 里就只剩下“某个没有定义的变量等于 size”。
+    """
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("lens", type_hint="list", dtype="int64", length=None)
+    builder.declare_var("block", type_hint="scalar", dtype="int64")
+    builder.declare_var("size", type_hint="scalar", dtype="int64")
+    builder.solver.add(_convert(builder, "all(CeilDiv(v, block.range_value) <= size.range_value for v in lens)"))
+    builder.solver.add(_convert(builder, "any(CeilDiv(v, block.range_value) == size.range_value for v in lens)"))
+    values = builder.var_map["lens"].z3_var
+    builder.solver.add(z3.Length(values) == 2, builder.var_map["block"].z3_var == 128)
+    builder.solver.add(values[0] == 2, values[1] == 1)  # CeilDiv(2, 128) = CeilDiv(1, 128) = 1
+    builder.solver.push()
+    builder.solver.add(builder.var_map["size"].z3_var == 65)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+    builder.solver.push()
+    builder.solver.add(builder.var_map["size"].z3_var == 1)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+
+
+def test_division_helper_made_in_pushed_scope_is_not_reused_after_pop():
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("a", type_hint="scalar", dtype="int64")
+    builder.declare_var("b", type_hint="scalar", dtype="int64")
+    builder.solver.push()
+    _convert(builder, "a.range_value == b.range_value // 2")
+    builder.solver.pop()
+    builder.solver.add(_convert(builder, "a.range_value == b.range_value // 2"))
+    builder.solver.add(builder.var_map["b"].z3_var == 5)
+    builder.solver.push()
+    builder.solver.add(builder.var_map["a"].z3_var == 100)  # 5 // 2 = 2
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_param_domain_asserted_in_pushed_scope_is_asserted_again_after_pop():
+    # 展开依赖的标量区间被 pop() 撤回后，再次展开要重新断言，否则模型能取到展开窗口之外的值。
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("a", type_hint="list", dtype="int32", length=None)
+    builder.declare_var("axis", type_hint="scalar", dtype="int")
+    builder.set_static_param_ranges({"axis": (-7, 6)})
+    builder.solver.push()
+    builder.add_constraint("C-1", "all(a.range_value[i] >= 0 for i in range(0, axis.range_value))")
+    builder.solver.pop()
+    builder.add_constraint("C-2", "all(a.range_value[i] >= 0 for i in range(0, axis.range_value))")
+    builder.add_constraint("C-3", "axis.range_value == 9")
+    assert builder.solver.check() == z3.unsat
+
