@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 import z3
 
+from agent.generators.atk_common_utils.case_config import InputCaseConfig
 from agent.generators.common_utils.logger_util import init_logger
+from agent.generators.param_constraint_solve.case_expr_evaluator import build_namespace, eval_constraint
 from agent.generators.param_constraint_solve.expression_preprocess_utils import (
     ASTtoZ3Converter,
 )
@@ -1016,4 +1018,68 @@ def test_param_domain_asserted_in_pushed_scope_is_asserted_again_after_pop():
     builder.add_constraint("C-2", "all(a.range_value[i] >= 0 for i in range(0, axis.range_value))")
     builder.add_constraint("C-3", "axis.range_value == 9")
     assert builder.solver.check() == z3.unsat
+
+
+# ---------------------------------------------------------------------------
+# F. 求解后的复核：含 range() 的 all()/any() 约束能求值
+# ---------------------------------------------------------------------------
+
+
+def _namespace(*inputs):
+    return build_namespace({item.name: item for item in inputs})
+
+
+def _tensor(name, shape, data_range=(-1, 1)):
+    value = data_range if isinstance(data_range, tuple) else data_range
+    return InputCaseConfig(name=name, type="tensor", dtype="fp32", shape=shape, range_values=value)
+
+
+def test_post_check_evaluates_all_over_range():
+    # 修复前：沙箱没有 range，循环体里也找不到参数，这类约束一律求值失败、不被复核。
+    namespace = _namespace(_tensor("x", [2, 3, 4]), _tensor("y", [2, 3, 4]))
+    expr = "all(y.shape[i] == x.shape[i] for i in range(len(x.shape)))"
+    assert eval_constraint(expr, namespace) == (True, None)
+    namespace["y"].shape = [2, 3, 5]
+    assert eval_constraint(expr, namespace) == (False, None)
+
+
+def test_post_check_evaluates_broadcast_rule_with_negative_step():
+    namespace = _namespace(_tensor("self", [1, 1, 2, 1, 2, 4]), _tensor("gradOutput", [1, 1, 4]))
+    expr = ("len(self.shape) >= len(gradOutput.shape) and "
+            "all(gradOutput.shape[k] == self.shape[k] or gradOutput.shape[k] == 1 "
+            "for k in range(-1, -len(gradOutput.shape) - 1, -1))")
+    assert eval_constraint(expr, namespace) == (True, None)
+    namespace["gradOutput"].shape = [65532, 2, 2]
+    assert eval_constraint(expr, namespace) == (False, None)
+
+
+def test_post_check_evaluates_prod():
+    namespace = _namespace(_tensor("x", [2, 3, 4]))
+    assert eval_constraint("prod(x.shape) == 24", namespace) == (True, None)
+    assert eval_constraint("prod(x.shape) <= 20", namespace) == (False, None)
+
+
+def test_post_check_sees_every_element_of_a_list_stored_as_one_value():
+    # 列表参数各元素同值时，求解结果只存“一个值 + 长度”。修复前 out.shape == size.range_value 拿列表和整数比，
+    # 把正确的解（out.shape == [2, 2]，size 两个元素都是 2）判成违反。
+    size = InputCaseConfig(name="size", type="attrs", dtype="int64", range_values=2, length=2)
+    namespace = _namespace(size, _tensor("out", [2, 2]))
+    assert eval_constraint("out.shape == size.range_value", namespace) == (True, None)
+    assert eval_constraint("out.shape == [2, 2]", namespace) == (True, None)
+    assert eval_constraint("size.range_value[0] == 2 and size.range_value[1] == 2", namespace) == (True, None)
+    assert eval_constraint("all(v == 2 for v in size.range_value)", namespace) == (True, None)
+    namespace["out"].shape = [2, 3]
+    assert eval_constraint("out.shape == size.range_value", namespace) == (False, None)
+    # 张量的 range_values 是数据范围，不展开
+    assert _namespace(_tensor("x", [2, 4], data_range=-8))["x"].range_value == -8
+
+
+def test_post_check_evaluates_len_of_list_parameter():
+    repeats = InputCaseConfig(name="repeats", type="attrs", dtype="int64", range_values=[1, 2, 3], length=3)
+    namespace = _namespace(repeats)
+    assert eval_constraint("len(repeats) == 3", namespace) == (True, None)
+    assert eval_constraint("len(repeats) == 2", namespace) == (False, None)
+    assert eval_constraint("all(v > 0 for v in repeats.range_value)", namespace) == (True, None)
+    # 张量的 range_values 是数据范围，不是元素个数
+    assert eval_constraint("len(x) == 2", _namespace(_tensor("x", [2, 4])))[0] is None
 

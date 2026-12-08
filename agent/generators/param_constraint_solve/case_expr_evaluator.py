@@ -125,7 +125,8 @@ class _FloorDivRewriter(ast.NodeTransformer):
 
 SAFE_BUILTINS = {
     "len": len, "min": min, "max": max, "abs": abs, "sum": sum,
-    "any": any, "all": all, "True": True, "False": False, "None": None,
+    "any": any, "all": all, "range": range, "prod": math.prod,
+    "True": True, "False": False, "None": None,
     "ceil": math.ceil, "Ceil": math.ceil,
     "ceil_div": _ceil_div, "ceildiv": _ceil_div, "ceilDiv": _ceil_div,
     "CeilDiv": _ceil_div,
@@ -148,9 +149,11 @@ class Param:
     （故裸名 `dstFormat in [2,29,30,32,33]`、`dstFormat == 29` 经 `__eq__` 可求值），
     同时规范形 `dstFormat.range_value == 29`/`additionalDtype.range_value in [1,27,2,36]`
     也成立（`.range_value` 暴露标量 int）。`__eq__` 仅对纯数值匹配，否则 NotImplemented 回退身份比较。
+    `len(p)` 给出列表、tensorList 参数的元素个数；列表参数各元素同值时只存一个值，
+    这里按长度展开成逐元素的列表。
     """
 
-    __slots__ = ("name", "format", "dtype", "shape", "range_value", "is_attr_scalar")
+    __slots__ = ("name", "format", "dtype", "shape", "range_value", "length", "is_attr_scalar")
 
     def __init__(self, case_input: InputCaseConfig):
         self.name = getattr(case_input, "name", None)
@@ -161,7 +164,18 @@ class Param:
         self.format = getattr(case_input, "format", None)
         self.shape = getattr(case_input, "shape", None)
         self.range_value = getattr(case_input, "range_values", None)
+        self.length = getattr(case_input, "length", None)
+        # 列表参数各元素同值时只存“一个值 + 长度”，比较、遍历、取下标都要按逐元素来看
+        if getattr(case_input, "type", None) in ("attrs", "scalars") and self.length \
+                and not isinstance(self.range_value, list):
+            self.range_value = [self.range_value] * self.length
         self.is_attr_scalar = getattr(case_input, "type", None) == "attr"
+
+    def __len__(self):
+        # 张量的 range_values 是数据范围 [最小值, 最大值]，不是元素个数，不能拿来数
+        if self.length is None:
+            raise TypeError(f"object of type 'Param' has no len(): {self.name}")
+        return self.length
 
     def __eq__(self, other):
         if isinstance(other, bool):
@@ -209,7 +223,8 @@ def eval_constraint(expr: str, namespace: Dict[str, Param]) -> Tuple[Optional[bo
     ok=None 且 err 非 None=eval 本身失败（调用方应 fail-open，不阻断）。
     先 `normalize_json_null`（裸 `null`→`None`，tokenizer 安全，不动引号内串），再
     `ast.parse(mode='eval')` 校验并把 `ceil(A / B)` 改写成精确整数求值，最后编译执行
-    （沙箱 builtins 仅 len/min/max/abs/sum/any/all 与约束函数）。
+    （沙箱 builtins 仅 len/min/max/abs/sum/any/all/range/prod 与约束函数）。参数和内置函数
+    放在同一个命名空间里：`all(... for i in range(...))` 的循环体只能从这个命名空间找名字。
     """
     if not expr:
         return True, None
@@ -231,7 +246,10 @@ def eval_constraint(expr: str, namespace: Dict[str, Param]) -> Tuple[Optional[bo
     except Exception as e:
         return None, f"rewrite({type(e).__name__}): {e}"
     try:
-        result = eval(code, {"__builtins__": SAFE_BUILTINS}, namespace)  # noqa: S307/B307 沙箱 builtins
+        # 不分开传 globals 和 locals：分开时推导式里的循环体看不到参数（NameError）
+        sandbox = dict(namespace)
+        sandbox["__builtins__"] = SAFE_BUILTINS
+        result = eval(code, sandbox)  # noqa: S307/B307 沙箱 builtins
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
     if isinstance(result, bool):
