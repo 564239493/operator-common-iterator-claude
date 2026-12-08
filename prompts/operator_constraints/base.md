@@ -979,9 +979,9 @@ A 的 stride 表达会丢失 shape 重排；语义 A 误套 B 的 `transpose_id`
        `type_dependency`，不得为 `type_equality`。
 **聚合表达式求解器兼容性补充检查**：遍历所有 `expr`：
     a. 逐元素计算后再聚合写 `sum(生成器)`（或 `sum([...])` 列表推导）：被求和项须为
-       数值表达式；只支持**单个** `for` 子句与默认的 1 步长，禁止 `zip(...)` 生成器、
-       多 `for` 子句、`range(a, b, step)` 的非 1 步长；整段求和仍可直接写
-       `sum(param.range_value)`；
+       数值表达式；只支持**单个** `for` 子句，`range(a, b, step)` 的步长须为非零整数常量，
+       禁止 `zip(...)` 生成器、多 `for` 子句、步长为 0 或变量的 `range(a, b, step)`；
+       整段求和仍可直接写 `sum(param.range_value)`；
     b. 迭代窗口必须能静态确定：`range(...)` 的界须由整数常量、`len(p.shape)` 的维度个数
        范围、或 `len(p)` 的长度上界推出（可再做 `+ - * // 常量` 等整数运算）；用 `len(p)`
        当循环上界时，必须另有 `len(p) <= N` 或 `len(p) == N` 约束给出上界，或参数卡

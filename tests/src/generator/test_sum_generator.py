@@ -220,7 +220,6 @@ def test_sum_generator_without_static_bounds_still_rejected():
 
 
 @pytest.mark.parametrize("expr, message", [
-    ("sum(repeats.range_value[i] for i in range(0, len(repeats), 2))", "step"),
     ("sum(repeats.range_value[i] for i in range(len(repeats)) "
      "for j in range(2))", "multiple for clauses"),
     ("sum(v for v in repeats.range_value)", "statically known length"),
@@ -230,6 +229,40 @@ def test_sum_generator_unsupported_shapes_raise(expr, message):
     builder.set_static_length_max({"repeats": 4})
     with pytest.raises(NotImplementedError, match=message):
         _convert(builder, expr)
+
+
+def test_sum_generator_with_step_counts_only_the_stepped_elements():
+    """``range(0, len(p), 2)`` 只把偶数下标的元素相加。"""
+    builder = _repeat_builder()
+    builder.set_static_length_max({"repeats": 4})
+    expr = _convert(builder, "sum(repeats.range_value[i] for i in range(0, len(repeats), 2)) == 5")
+    builder.solver.push()
+    _fix_list(builder, "repeats", [2, 100, 3, 100])  # 下标 0、2：2 + 3 = 5
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    builder.solver.push()
+    _fix_list(builder, "repeats", [2, 100, 4, 100])  # 2 + 4 != 5
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_sum_generator_with_negative_step_counts_every_element():
+    """``range(len(p) - 1, -1, -1)`` 从最后一个元素往前数，求和与顺序无关。"""
+    builder = _repeat_builder()
+    builder.set_static_length_max({"repeats": 4})
+    expr = _convert(builder, "sum(repeats.range_value[i] for i in range(len(repeats) - 1, -1, -1)) == 5")
+    builder.solver.push()
+    _fix_list(builder, "repeats", [1, 1, 3])
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    builder.solver.push()
+    _fix_list(builder, "repeats", [1, 1, 4])
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
 
 
 def test_msda_sum_generator_uses_floor_div_bound():

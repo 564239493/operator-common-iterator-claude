@@ -311,6 +311,7 @@ def test_evaluator_floor_function_with_a_real_operand():
 
 def test_power_with_constant_exponent():
     assert _value(["n == x ** 2", "x == 7"], "n") == 49
+    assert _value(["n == x ** 0", "x == 7"], "n") == 1
     assert _value(["n == x ** 2", "x == -7"], "n") == 49
     assert _value(["n == x ** 3", "x == -2"], "n") == -8
     assert _value(["n == x ** 1", "x == 5"], "n") == 5

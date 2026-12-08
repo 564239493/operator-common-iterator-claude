@@ -13,18 +13,23 @@ import z3
 
 from agent.generators.atk_common_utils.case_config import InputCaseConfig
 from agent.generators.common_utils.logger_util import init_logger
+from agent.generators.data_definition.constants import ParamModelConfig
 from agent.generators.param_constraint_solve.case_expr_evaluator import build_namespace, eval_constraint
 from agent.generators.param_constraint_solve.expression_preprocess_utils import (
     ASTtoZ3Converter,
 )
 from agent.generators.param_constraint_solve.param_constraint_utils import (
     ParamConstraintUtils,
+    _rank_upper_from_exprs,
+    _shape_ref_names,
     resolve_static_lengths,
 )
 from agent.generators.param_constraint_solve.z3_expression_solver_utils import (
     MAX_STATIC_UNROLL,
     Z3ConstraintBuilder,
 )
+
+DEFAULT_TENSOR_SHAPE_DIM_MAX = ParamModelConfig.DEFAULT_TENSOR_SHAPE_DIM_MAX
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -746,9 +751,9 @@ def test_range_with_negative_step_is_unrolled():
         "all(A.shape[k] == self.shape[k] or A.shape[k] == 1 for k in range(-1, -len(A.shape) - 1, -1))",
     )
     assert not z3.is_quantifier(expr)
-    # 起点 -1，终点的最小值是 -4 - 1：展开 -5..-1 共 5 条
-    assert len(_conjuncts(expr.children()[1])) == 5
-    assert builder.unrolled_quantifiers == [{"param": "range", "kind": "all", "length": 5}]
+    # 起点 -1，下标要大于终点（终点的最小值是 -4 - 1）：展开 -4..-1 共 4 条
+    assert len(_conjuncts(expr.children()[1])) == 4
+    assert builder.unrolled_quantifiers == [{"param": "range", "kind": "all", "length": 4}]
     shape, other = builder.var_map["self"].shape, builder.var_map["A"].shape
     builder.solver.add(z3.Length(shape) == 4, z3.Length(other) == 3, expr)
     builder.solver.push()
@@ -783,6 +788,21 @@ def test_range_with_negative_step_keeps_quantifier_without_rank_bound():
         with_rank = z3.substitute(bounds, (rank, z3.IntVal(3)))
         picked = z3.simplify(z3.substitute_vars(with_rank, z3.IntVal(index)))  # 量词体里的循环变量是 Var(0)
         assert z3.is_true(picked) == expected, index
+
+
+def test_range_bounds_follow_the_sign_of_a_variable_step():
+    # 步长是变量时，范围的方向跟着步长的正负走
+    index, start, stop, step = (z3.Int(name) for name in ("index", "start", "stop", "step"))
+    bounds = ASTtoZ3Converter._range_bounds(index, start, stop, step)
+    # (start, stop, step, 下标, 是否在 range 里)
+    for first, last, stride, value, expected in (
+            (0, 4, 2, 0, True), (0, 4, 2, 1, False), (0, 4, 2, 2, True),      # range(0, 4, 2) 取 0、2
+            (3, 0, -1, 3, True), (3, 0, -1, 2, True), (3, 0, -1, 0, False),   # range(3, 0, -1) 取 3、2、1
+            (3, 0, -2, 3, True), (3, 0, -2, 2, False), (3, 0, -2, 1, True),   # range(3, 0, -2) 取 3、1
+            (0, 4, 0, 0, False)):                                             # 步长为 0 时 range() 为空
+        picked = z3.simplify(z3.substitute(bounds, (index, z3.IntVal(value)), (start, z3.IntVal(first)),
+                                           (stop, z3.IntVal(last)), (step, z3.IntVal(stride))))
+        assert z3.is_true(picked) == expected, (first, last, stride, value)
 
 
 def test_range_with_free_scalar_stop_keeps_quantifier():
@@ -835,6 +855,356 @@ def test_exact_length_within_limit_resolves(length):
 def test_length_outside_unroll_range_does_not_resolve(length):
     assert resolve_static_lengths([f"len(a) == {length}"]) == {}
     assert resolve_static_lengths([], {"a": length}) == {}
+
+
+# ---------------------------------------------------------------------------
+# D. 生成器过滤条件 comprehension.ifs
+#
+# 此前转换器只转循环体、整段丢弃过滤器，约束被**静默加严**：
+# DynamicMxQuantV2 的 C-017 丢了 `i != axis` 守卫，在 axis 维也强加相等，
+# 与 C-004 联立后把 x[axis] 逼成唯一解 1。核对器跑 Python 语义看不出问题。
+# ---------------------------------------------------------------------------
+
+
+def test_list_filter_guard_is_folded_into_forall():
+    """`all(P(v) for v in R if C(v))` 只约束满足 C 的元素。"""
+    builder, var = _length_builder(3)
+    expr = _convert(builder, "all(v < 100 for v in a.range_value if v != 1000)")
+    assert len(_conjuncts(expr)) == 3
+    builder.solver.add(expr)
+    # 过滤器为假（v == 1000）的元素不受 P 约束 —— 丢掉过滤器时这里会是 UNSAT。
+    builder.solver.push()
+    builder.solver.add(var[0] == 1000)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    # 过滤器为真时 P 仍然生效（与旧行为一致，防止折过头）。
+    builder.solver.push()
+    builder.solver.add(var[0] == 200)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_filter_guard_is_folded_into_fallback_quantifier():
+    """长度未知（退回 ForAll）时守卫同样生效。"""
+    builder = _list_builder()  # 无静态长度
+    var = builder.var_map["a"].z3_var
+    expr = _convert(builder, "all(v < 100 for v in a.range_value if v != 1000)")
+    assert z3.is_quantifier(expr)
+    builder.solver.add(z3.Length(var) == 2, expr)
+    builder.solver.push()
+    builder.solver.add(var[0] == 1000)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    builder.solver.push()
+    builder.solver.add(var[0] == 200)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_any_filter_guard_is_intersected():
+    """`any(P(v) for v in R if C(v))` 的见证必须同时满足 C 与 P。"""
+    builder, _ = _length_builder(2)
+    builder.solver.add(_convert(builder, "any(v > 100 for v in a.range_value if v < 50)"))
+    # 过滤条件与谓词互斥 → 不存在见证（丢掉过滤器时会 SAT）。
+    assert builder.solver.check() == z3.unsat
+
+
+def test_range_filter_guard_excludes_single_index():
+    """`range` 路径：`if i != 1` 只跳过第 1 维，其余维仍逐维相等。"""
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("self", type_hint="tensor", dtype="fp32")
+    builder.declare_var("m", type_hint="tensor", dtype="fp32")
+    builder.set_static_rank_max({"self.shape": 3, "m.shape": 3})
+    expr = _convert(
+        builder,
+        "all(m.shape[i] == self.shape[i] for i in range(len(self.shape)) if i != 1)",
+    )
+    assert not z3.is_quantifier(expr)
+    shape_m = builder.var_map["m"].shape
+    shape_self = builder.var_map["self"].shape
+    builder.solver.add(z3.Length(shape_self) == 3, z3.Length(shape_m) == 3)
+    builder.solver.add(expr)
+    for index in (0, 2):
+        builder.solver.push()
+        builder.solver.add(shape_m[index] != shape_self[index])
+        assert builder.solver.check() == z3.unsat
+        builder.solver.pop()
+    # 被跳过的第 1 维自由
+    builder.solver.push()
+    builder.solver.add(shape_m[1] != shape_self[1])
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+
+
+def test_skipped_axis_can_take_large_value():
+    """DynamicMxQuantV2 回归：被跳过的 axis 维可回到 139 这类真实取值。
+
+    旧行为（过滤器丢失）下，C-017 在 axis 维也强加 `m.shape[i] == x.shape[i]`，
+    与「axis 维被压缩」的 C-004 联立后 `x.shape[axis]` 唯一解为 1。
+    """
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("x", type_hint="tensor", dtype="fp32")
+    builder.declare_var("m", type_hint="tensor", dtype="fp32")
+    builder.declare_var("axis", type_hint="scalar", dtype="int")
+    builder.set_static_rank_max({"x.shape": 4, "m.shape": 4})
+    # 生产路径：区间来自硬约束 `-len(x.shape) <= axis <= len(x.shape) - 1`
+    builder.set_static_param_ranges({"axis": (0, 3)})
+    expr = _convert(
+        builder,
+        "all(m.shape[i] == x.shape[i] for i in range(len(x.shape)) "
+        "if i != axis.range_value)",
+    )
+    assert not z3.is_quantifier(expr)
+    shape_x = builder.var_map["x"].shape
+    shape_m = builder.var_map["m"].shape
+    builder.solver.add(z3.Length(shape_x) == 4, z3.Length(shape_m) == 4)
+    builder.solver.add(expr)
+    builder.solver.add(builder.var_map["axis"].z3_var == 2)
+    # C-004 形态：axis 维被压缩成远小于原长度的值
+    builder.solver.add(shape_m[2] == 1)
+    builder.solver.push()
+    builder.solver.add(shape_x[2] == 139)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    # 非 axis 维仍必须相等
+    builder.solver.push()
+    builder.solver.add(shape_x[0] != shape_m[0])
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_multiple_filters_are_conjuncted():
+    """多个 `if` 子句按 Python 语义取交集。"""
+    builder, var = _length_builder(2)
+    expr = _convert(
+        builder, "all(v < 100 for v in a.range_value if v < 100 if v > 0)")
+    assert len(_conjuncts(expr)) == 2
+    builder.solver.add(expr)
+    # v = -5 时第二个过滤器为假 → 不受约束
+    builder.solver.push()
+    builder.solver.add(var[0] == -5)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    # v = 50 时两个过滤器都为真 → 必须满足 v < 100
+    builder.solver.push()
+    builder.solver.add(var[0] == 50)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+
+
+# ---------------------------------------------------------------------------
+# E. 维度数上界兜底（文档 dimensions 为空时，range() 量词没有展开上界）
+#
+# 优先级：文档 dimensions → 约束里的 len(p.shape) 上界 → 默认 8。后两者的界须硬断言
+# 进求解器，否则冲突消解丢弃后展开会漏掉界外下标。
+# ---------------------------------------------------------------------------
+
+
+def _rank_builder(*names):
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    for name in names:
+        builder.declare_var(name, type_hint="tensor", dtype="fp32")
+    return builder
+
+
+def _rank_utils(doc_dims=None, types=None):
+    """构造只带维度数解析所需字段的 ParamConstraintUtils。"""
+    from agent.generators.common_model_definition import ValueWithSrcText
+
+    doc_dims = doc_dims or {}
+    types = types or {}
+    names = {"self", "gradOut", "out"}
+    names |= set(doc_dims) | set(types)
+    dims = {
+        name: ValueWithSrcText(value=doc_dims[name]) if name in doc_dims else "N/A"
+        for name in names
+    }
+    utils = object.__new__(ParamConstraintUtils)
+    utils.case_input_map = {
+        name: SimpleNamespace(type=types.get(name, "tensor")) for name in names
+    }
+    utils.operator_rule_data = SimpleNamespace(
+        inputs={name: SimpleNamespace(dimensions=dims[name]) for name in names},
+        outputs={},
+    )
+    utils._rank_hard_exprs = []
+    return utils
+
+
+def test_shape_ref_names_cover_quantifier_and_symbolic_axis():
+    assert _shape_ref_names(
+        ["all(0 <= self.shape[i] for i in range(len(self.shape)))"]) == {"self"}
+    assert _shape_ref_names(["x.shape[dim] == 1"]) == {"x"}
+    assert _shape_ref_names(["len(A[i].shape) == 2"]) == {"A"}
+    # 常量下标不需要维度数上界，不能触发兜底
+    assert _shape_ref_names(["x.shape[0] == 1", "x.shape[-1] == 3"]) == set()
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        ("len(x.shape) <= 4", 4),
+        ("len(x.shape) < 5", 4),
+        ("len(x.shape) == 3", 3),
+        ("3 >= len(x.shape)", 3),
+        ("len(x.shape) in [2, 3, 4]", 4),
+        ("x.shape[0] <= 8", None),
+    ],
+)
+def test_rank_upper_from_exprs(expr, expected):
+    assert _rank_upper_from_exprs([expr], "x") == expected
+
+
+def test_rank_upper_takes_tightest_across_conjuncts():
+    exprs = ["1 <= len(x.shape) <= 6", "len(x.shape) <= 5"]
+    assert _rank_upper_from_exprs(exprs, "x") == 5
+
+
+def test_rank_upper_ignores_disjunctive_branch():
+    # or 分支里的界只保证某分支成立，不能据此断言上界
+    assert _rank_upper_from_exprs(["len(x.shape) <= 3 or len(x.shape) == 9"], "x") is None
+
+
+def test_rank_max_prefers_doc_over_constraints():
+    utils = _rank_utils(doc_dims={"self": [3, 4]})
+    builder = _rank_builder("self")
+    constraints = [SimpleNamespace(expr="len(self.shape) <= 6")]
+    assert utils._static_rank_max_for_unroll(constraints, builder) == {"self.shape": 4}
+    # 文档值已由 build_param_shape_len_constraint 硬断言，无需重复
+    assert utils._rank_hard_exprs == []
+
+
+def test_rank_max_uses_constraint_bound_and_records_hard_expr():
+    utils = _rank_utils()
+    builder = _rank_builder("self", "out")
+    constraints = [
+        SimpleNamespace(expr="len(self.shape) <= 6 and len(out.shape) == 3"),
+    ]
+    assert utils._static_rank_max_for_unroll(constraints, builder) == {
+        "self.shape": 6,
+        "out.shape": 3,
+    }
+    assert sorted(utils._rank_hard_exprs) == [
+        "len(out.shape) <= 3",
+        "len(self.shape) <= 6",
+    ]
+
+
+def test_rank_max_falls_back_to_default_and_records_hard_expr():
+    # 文档与约束都没给上界 → 回退 DEFAULT_TENSOR_SHAPE_DIM_MAX（与 PICT 口径一致）
+    utils = _rank_utils()
+    builder = _rank_builder("self")
+    constraints = [
+        SimpleNamespace(expr="all(0 <= self.shape[i] for i in range(len(self.shape)))"),
+    ]
+    assert utils._static_rank_max_for_unroll(constraints, builder) == {
+        "self.shape": DEFAULT_TENSOR_SHAPE_DIM_MAX,
+    }
+    assert utils._rank_hard_exprs == [
+        f"len(self.shape) <= {DEFAULT_TENSOR_SHAPE_DIM_MAX}"
+    ]
+
+
+def test_rank_max_skips_tensor_list_and_undeclared_params():
+    # tensor_list 走 elem.shape、断言路径未验证，只认文档；未声明参数不兜底
+    utils = _rank_utils(types={"gradOut": "tensors"})
+    builder = _rank_builder("self")
+    constraints = [SimpleNamespace(
+        expr="len(gradOut.shape) <= 4 and len(out.shape) <= 4")]
+    assert utils._static_rank_max_for_unroll(constraints, builder) == {}
+    assert utils._rank_hard_exprs == []
+
+
+def test_fallback_rank_bound_makes_shape_range_unroll():
+    """文档 dimensions 为空时，靠兜底上界让 range(len(self.shape)) 展开而非退回量词。"""
+    utils = _rank_utils()
+    builder = _rank_builder("self")
+    expr_text = "all(self.shape[i] == 1 for i in range(len(self.shape) - 2))"
+    # 没有兜底界 → 保持量词（现状）
+    assert z3.is_quantifier(_convert(builder, expr_text))
+
+    constraints = [SimpleNamespace(expr="len(self.shape) >= 2")]
+    rank_max = utils._static_rank_max_for_unroll(constraints, builder)
+    builder.set_static_rank_max(rank_max)
+    for hard_expr in utils._rank_hard_exprs:
+        builder.solver.add(_convert(builder, hard_expr))
+
+    expr = _convert(builder, expr_text)
+    assert not z3.is_quantifier(expr)
+    # 展开窗口 [0, 8-2) 共 6 条
+    assert len(_conjuncts(expr)) == 6
+    # 兜底界是硬断言：解不出维度数 9
+    builder.solver.push()
+    builder.solver.add(_convert(builder, "len(self.shape) == 9"))
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+
+# ---------------------------------------------------------------------------
+# E. prod() 因子数取 rank 上界（get_rank_max 优先，兜底 8）
+# ---------------------------------------------------------------------------
+
+
+def _ite_count(expr):
+    """数表达式里的 If 节点数——prod 展开中每个因子一个守卫 If。"""
+    if not z3.is_app(expr):
+        return 0
+    count = 1 if expr.decl().kind() == z3.Z3_OP_ITE else 0
+    return count + sum(_ite_count(child) for child in expr.children())
+
+
+def _prod_builder(rank_max=None):
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("x", type_hint="tensor", dtype="fp32")
+    if rank_max:
+        builder.set_static_rank_max({"x.shape": rank_max})
+    return builder
+
+
+def test_prod_factor_count_follows_rank_max():
+    """声明上界 3 → 恰 3 个因子（旧实现固定 10）。"""
+    expr = _convert(_prod_builder(3), "prod(x.shape)")
+    assert _ite_count(expr) == 3
+
+
+def test_prod_factor_count_falls_back_to_default_eight():
+    """读取不到上界 → 兜底 8（旧实现固定 10）。"""
+    expr = _convert(_prod_builder(), "prod(x.shape)")
+    assert _ite_count(expr) == DEFAULT_TENSOR_SHAPE_DIM_MAX
+
+
+def test_prod_covers_ranks_above_ten_when_documented():
+    """文档形态 0～25 维（rank_max=25）：25 维全 2 的 shape，prod 必须等于 2**25。
+
+    固定 10 因子的旧实现只乘前 10 维（2**10），此断言为 UNSAT。
+    """
+    builder = _prod_builder(25)
+    shape = builder.var_map["x"].shape
+    builder.solver.add(z3.Length(shape) == 25)
+    for i in range(25):
+        builder.solver.add(shape[i] == 2)
+    builder.solver.add(_convert(builder, "prod(x.shape) == 33554432"))
+    assert builder.solver.check() == z3.sat
+    builder.solver.push()
+    builder.solver.add(_convert(builder, "prod(x.shape) == 1024"))  # 2**10，旧实现错值
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_prod_absent_dims_contribute_one():
+    """Length 小于展开因子数时，缺席维度贡献因子 1，不虚增乘积。"""
+    builder = _prod_builder(4)
+    shape = builder.var_map["x"].shape
+    builder.solver.add(z3.Length(shape) == 2)
+    builder.solver.add(shape[0] == 3)
+    builder.solver.add(shape[1] == 5)
+    builder.solver.add(_convert(builder, "prod(x.shape) == 15"))
+    assert builder.solver.check() == z3.sat
+    builder.solver.push()
+    builder.solver.add(_convert(builder, "prod(x.shape) == 60"))
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
 
 
 # ---------------------------------------------------------------------------
@@ -1082,4 +1452,49 @@ def test_post_check_evaluates_len_of_list_parameter():
     assert eval_constraint("all(v > 0 for v in repeats.range_value)", namespace) == (True, None)
     # 张量的 range_values 是数据范围，不是元素个数
     assert eval_constraint("len(x) == 2", _namespace(_tensor("x", [2, 4])))[0] is None
+
+
+def _param(name, kind, dtype, **fields):
+    return InputCaseConfig(name=name, type=kind, dtype=dtype, **fields)
+
+
+def test_post_check_compares_dtype_names_by_meaning():
+    # 约束里写 'INT8'、'FLOAT32'，用例里存的是 'int8'、'fp32'。按字面比较时 kCache.dtype != 'INT8' 得出相反的
+    # 结果，带 if ... else 的约束因此走错分支，正确的解被当成违反（aclnnQkvRmsNormRopeCache 就是这样）。
+    namespace = _namespace(_param("kCache", "tensor", "int8", shape=[2, 2, 32, 32], range_values=[-8, -1]))
+    for expr in ("kCache.dtype == 'INT8'", "kCache.dtype == 'int8'", "kCache.dtype != 'FLOAT16'",
+                 "kCache.dtype in ['INT8', 'INT32']", "kCache.dtype not in ['FLOAT16']", "'INT8' == kCache.dtype"):
+        assert eval_constraint(expr, namespace) == (True, None), expr
+    assert eval_constraint("kCache.dtype == 'FLOAT16'", namespace) == (False, None)
+    assert eval_constraint("kCache.dtype in ['FLOAT16', 'FLOAT32']", namespace) == (False, None)
+    assert eval_constraint("kCache.shape[3] == 16 if kCache.dtype != 'INT8' else kCache.shape[3] == 32",
+                           namespace) == (True, None)
+    # 张量和标量的映射表不同：DOUBLE 在张量是 fp64，在标量仍是 double
+    tensor = _namespace(_param("x", "tensor", "fp64", shape=[2], range_values=[-1, 1]))
+    scalar = _namespace(_param("s", "scalar", "double", range_values=0.5))
+    assert eval_constraint("x.dtype == 'DOUBLE'", tensor) == (True, None)
+    assert eval_constraint("s.dtype == 'DOUBLE'", scalar) == (True, None)
+
+
+def test_post_check_compares_a_string_parameter_written_as_a_bare_name():
+    namespace = _namespace(_param("layout", "scalar", "string", range_values="BNSD"))
+    assert eval_constraint("layout == 'BNSD'", namespace) == (True, None)
+    assert eval_constraint("layout != 'NCHW'", namespace) == (True, None)
+    assert eval_constraint("layout in ['ND', 'BNSD']", namespace) == (True, None)
+    assert eval_constraint("layout == 'NCHW'", namespace) == (False, None)
+
+
+def test_post_check_cannot_read_the_element_of_a_tensor():
+    # 用例里张量只有数据范围 [最小值, 最大值]，没有元素值。按下标取元素算不可求值，
+    # 不能拿最小值去比（修复前 x.range_value[0] 取到的是最小值 -8）。
+    namespace = _namespace(_tensor("x", [2, 3], data_range=(-8, -1)), _tensor("y", [2, 3], data_range=(0, 5)))
+    for name in ("x", "y"):
+        value, err = eval_constraint(f"{name}.range_value[0] == 0", namespace)
+        assert value is None and "not in the case" in err, name
+    # 遍历两个端点来检查取值范围，仍然可以
+    assert eval_constraint("all(v >= 0 for v in y.range_value)", namespace) == (True, None)
+    assert eval_constraint("all(v >= 0 for v in x.range_value)", namespace) == (False, None)
+    # 列表参数的元素值在用例里，照常可以取
+    sizes = InputCaseConfig(name="sizes", type="attrs", dtype="int64", range_values=[1, 2], length=2)
+    assert eval_constraint("sizes.range_value[0] == 1", _namespace(sizes)) == (True, None)
 

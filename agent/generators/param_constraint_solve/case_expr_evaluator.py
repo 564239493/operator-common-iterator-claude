@@ -13,28 +13,68 @@ from typing import Dict, Optional, Tuple
 
 from agent.generators.atk_common_utils.case_config import InputCaseConfig
 from agent.generators.common_utils.logger_util import LazyLogger
+from agent.generators.data_definition.constants import DataMatchMap
 from agent.generators.param_constraint_solve.z3_expression_solver_utils import ExpressionPreprocessor
 
 logger = LazyLogger()
 
-# 短名（InputCaseConfig.dtype 实际取值）→ Python 小写字面量名（constraints_in_parameters expr 用）。
-# 镜像 per-run post_check_cases.py 的 DTYPE_SHORT_TO_CANON（DataMatchMap.ACL_DTYPE_TRANSFER_TENSOR_MAP 反向），
-# 但 target 改为小写 Python 形式以匹配 prompts/torch_npu_constraints_extract_v2.md §3.2
-# 与 knowledge/torch_npu/operator_patterns/npu_sparse_flash_attention.md 的 dtype 约定
-# （prompt/knowledge 使用 'float16'/'bfloat16'/'int32'/'double' 等小写 Python 字面量，
-# 而非 ACL canonical 大写 'FLOAT16'/'BFLOAT16'）。
-DTYPE_SHORT_TO_CANON = {
-    "fp16": "float16", "fp32": "float32", "fp64": "float64", "bf16": "bfloat16",
-    "float": "float32", "double": "double",
-    "int8": "int8", "int16": "int16", "int32": "int32", "int64": "int64", "int": "int",
-    "uint8": "uint8", "uint16": "uint16", "uint32": "uint32", "uint64": "uint64",
-    "bool": "bool", "string": "string",
-    "float8_e5m2": "float8_e5m2", "float8_e4m3fn": "float8_e4m3fn", "float8_e8m0": "float8_e8m0",
-    "float4_e2m1": "float4_e2m1", "float4_e1m2": "float4_e1m2",
-    "float6_e3m2": "float6_e3m2", "float6_e2m3": "float6_e2m3",
-    "hifloat8": "hifloat8", "int4": "int4", "uint4": "uint4",
-    "complex64": "complex64", "complex128": "complex128",
-}
+
+def _dtype_table(kind):
+    """数据类型各种写法的映射表。张量和标量各用一张，两者对 DOUBLE、INT 的映射不同。"""
+    if kind in ("tensor", "tensors"):
+        return DataMatchMap.ACL_DTYPE_TRANSFER_TENSOR_MAP
+    return DataMatchMap.ACL_DTYPE_TRANSFER_SCALAR_MAP
+
+
+class _Dtype(str):
+    """参数的数据类型名：和同一个数据类型的其他写法比较时相等。
+
+    约束里常写 'FLOAT32'、'fp32' 或 'float32'，用例里存的是 'fp32'。按字面比较时
+    `x.dtype != 'INT8'` 这类判断会得出相反的结果，带 `if x.dtype == ... else ...` 的约束因此走错分支。
+    """
+
+    __slots__ = ("_table",)
+
+    def __new__(cls, name, table):
+        self = super().__new__(cls, name)
+        self._table = table
+        return self
+
+    def _spelling(self, name):
+        table = self._table
+        return table.get(name) or table.get(name.lower()) or table.get(name.upper()) or name
+
+    def __eq__(self, other):
+        if not isinstance(other, str):
+            return NotImplemented
+        return self._spelling(str(self)) == self._spelling(other)
+
+    def __ne__(self, other):
+        equal = self.__eq__(other)
+        return NotImplemented if equal is NotImplemented else not equal
+
+    def __hash__(self):
+        return hash(self._spelling(str(self)))
+
+
+class _DataRange:
+    """张量的数据范围 [最小值, 最大值]。
+
+    用例里没有张量的元素值，只有数据范围：遍历它得到两个端点，可以用来检查取值范围；
+    按下标取元素则无从得知，算不可求值。
+    """
+
+    __slots__ = ("_endpoints",)
+
+    def __init__(self, endpoints):
+        self._endpoints = endpoints
+
+    def __iter__(self):
+        return iter(self._endpoints)
+
+    def __getitem__(self, index):
+        raise TypeError("the elements of a tensor are not in the case, only its data range")
+
 
 def _ceil_div(a, b):
     """向上取整除法（整数运算，不经过浮点）。"""
@@ -145,12 +185,13 @@ SAFE_BUILTINS = {
 class Param:
     """包一个 `InputCaseConfig`，使约束 expr 能自然 eval。
 
-    暴露 `.format`/`.dtype`/`.shape`/`.range_value`；`__eq__` 对 int/float 比 `range_value`
-    （故裸名 `dstFormat in [2,29,30,32,33]`、`dstFormat == 29` 经 `__eq__` 可求值），
+    暴露 `.format`/`.dtype`/`.shape`/`.range_value`；`__eq__` 对 int/float/str 比 `range_value`
+    （故裸名 `dstFormat in [2,29,30,32,33]`、`dstFormat == 29`、`layout == 'ND'` 经 `__eq__` 可求值），
     同时规范形 `dstFormat.range_value == 29`/`additionalDtype.range_value in [1,27,2,36]`
-    也成立（`.range_value` 暴露标量 int）。`__eq__` 仅对纯数值匹配，否则 NotImplemented 回退身份比较。
-    `len(p)` 给出列表、tensorList 参数的元素个数；列表参数各元素同值时只存一个值，
-    这里按长度展开成逐元素的列表。
+    也成立（`.range_value` 暴露标量 int）。`__eq__` 仅对数值和字符串匹配，否则 NotImplemented 回退身份比较。
+    `.dtype` 按含义比较（见 `_Dtype`）。`len(p)` 给出列表、tensorList 参数的元素个数；
+    列表参数各元素同值时只存一个值，这里按长度展开成逐元素的列表。
+    张量的 `.range_value` 是数据范围，不能按下标取元素（见 `_DataRange`）。
     """
 
     __slots__ = ("name", "format", "dtype", "shape", "range_value", "length", "is_attr_scalar")
@@ -158,18 +199,18 @@ class Param:
     def __init__(self, case_input: InputCaseConfig):
         self.name = getattr(case_input, "name", None)
         short = getattr(case_input, "dtype", None)
-        # 兼容短名（表内映射到 Python 小写）与已 Python 化形式（不在表内 → lower 后回写）。
-        # 不再强制 UPPERCASE：prompt/knowledge 用 'float16'/'bfloat16'，与 'FLOAT16' 不相等。
-        self.dtype = DTYPE_SHORT_TO_CANON.get(short, (short.lower() if short else None))
+        kind = getattr(case_input, "type", None)
+        self.dtype = _Dtype(short, _dtype_table(kind)) if short else None
         self.format = getattr(case_input, "format", None)
         self.shape = getattr(case_input, "shape", None)
         self.range_value = getattr(case_input, "range_values", None)
         self.length = getattr(case_input, "length", None)
-        # 列表参数各元素同值时只存“一个值 + 长度”，比较、遍历、取下标都要按逐元素来看
-        if getattr(case_input, "type", None) in ("attrs", "scalars") and self.length \
-                and not isinstance(self.range_value, list):
+        if kind in ("attrs", "scalars") and self.length and not isinstance(self.range_value, list):
+            # 列表参数各元素同值时只存“一个值 + 长度”，比较、遍历、取下标都要按逐元素来看
             self.range_value = [self.range_value] * self.length
-        self.is_attr_scalar = getattr(case_input, "type", None) == "attr"
+        elif kind in ("tensor", "tensors") and isinstance(self.range_value, (list, tuple)):
+            self.range_value = _DataRange(self.range_value)
+        self.is_attr_scalar = kind == "attr"
 
     def __len__(self):
         # 张量的 range_values 是数据范围 [最小值, 最大值]，不是元素个数，不能拿来数
@@ -182,6 +223,8 @@ class Param:
             return bool(self.range_value) == other
         if isinstance(other, (int, float)):
             return self.range_value == other
+        if isinstance(other, str):                # 字符串参数写成裸名：layout == 'ND'
+            return isinstance(self.range_value, str) and self.range_value == other
         return NotImplemented
 
     def __ne__(self, other):
