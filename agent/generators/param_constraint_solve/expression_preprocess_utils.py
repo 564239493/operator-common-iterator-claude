@@ -528,16 +528,20 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         raise NotImplementedError(f"Unsupported binary op: {type(node.op).__name__}")
 
     def _handle_pow(self, left, right):
-        if not z3.is_expr(right) and isinstance(right, (int, float)):
+        # 常数指数：visit_BinOp 已把普通数字转成 Z3 的整数常量
+        if z3.is_int_value(right):
+            exp_val = right.as_long()
+        elif not z3.is_expr(right) and isinstance(right, (int, float)):
             exp_val = int(right)
-            if exp_val < 0: raise NotImplementedError("Negative exponents not supported")
-            if exp_val == 0: return 1
-            if exp_val == 1: return left
-            if exp_val > 8: raise NotImplementedError(f"Exponent {exp_val} too large")
-            res = left
-            for _ in range(exp_val - 1): res = res * left
-            return res
-        raise NotImplementedError("Only small integer constant exponents supported")
+        else:
+            raise NotImplementedError("Only small integer constant exponents supported")
+        if exp_val < 0: raise NotImplementedError("Negative exponents not supported")
+        if exp_val == 0: return 1
+        if exp_val == 1: return left
+        if exp_val > 8: raise NotImplementedError(f"Exponent {exp_val} too large")
+        res = left
+        for _ in range(exp_val - 1): res = res * left
+        return res
 
     def _handle_floor_div(self, left, right):
         """向下取整除法（Python `//`，ast.FloorDiv）。

@@ -304,3 +304,27 @@ def test_evaluator_floor_function_with_a_real_operand():
     assert eval_constraint("floor(-7 / 2) == -4", {}) == (True, None)
 
 
+# ---------------------------------------------------------------------------
+# 乘方：指数是常数
+# ---------------------------------------------------------------------------
+
+
+def test_power_with_constant_exponent():
+    assert _value(["n == x ** 2", "x == 7"], "n") == 49
+    assert _value(["n == x ** 2", "x == -7"], "n") == 49
+    assert _value(["n == x ** 3", "x == -2"], "n") == -8
+    assert _value(["n == x ** 1", "x == 5"], "n") == 5
+    assert _value(["n == x ** 0", "x == 5"], "n") == 1
+    assert _check(["n == x ** 2", "x == 7", "n == 50"]) == "unsat"
+
+
+def test_power_feeds_other_operations():
+    # floor(49 / 3) = 16
+    assert _value(["n == floor(x ** 2 / 3)", "x == 7"], "n") == 16
+    assert _value(["n == ceilDiv(x ** 3, 4)", "x == 3"], "n") == 7
+
+
+def test_power_rejects_what_it_cannot_handle():
+    for expr in ("n == x ** 9", "n == x ** -1", "n == 2 ** x"):
+        drops = _build([expr], ("x", "n")).dropped_constraints
+        assert drops and "exponent" in str(drops).lower(), expr
