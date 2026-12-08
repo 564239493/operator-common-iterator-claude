@@ -122,6 +122,8 @@ class TestCaseGenerator:
         json_constraints: dict[str, Any],
         *,
         seed: int | None = DEFAULT_SEED,
+        combination_strategy: str = "constructive",
+        pict_enabled: bool = True,
         dim_axes_config_path: str | None = None,
         dim_axes_scene: str | None = None,
     ) -> None:
@@ -133,6 +135,8 @@ class TestCaseGenerator:
         self._operator_name = _extract_operator_name(json_constraints)
         self._supported_platforms = _extract_supported_platforms(json_constraints)
         self._seed = seed
+        self._combination_strategy = combination_strategy
+        self._pict_enabled = pict_enabled
         self._dim_axes_config_path = dim_axes_config_path
         self._dim_axes_scene = dim_axes_scene
         logger.debug(
@@ -201,6 +205,8 @@ class TestCaseGenerator:
                     platform=platform,
                     case_num=count,
                     jsonl_save_path=jsonl_save_path,
+                    combination_strategy=self._combination_strategy,
+                    pict_enabled=self._pict_enabled,
                     dim_axes_config_path=self._dim_axes_config_path,
                     dim_axes_scene=self._dim_axes_scene,
                     seed=self._seed if self._seed is not None else 42,

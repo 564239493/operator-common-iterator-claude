@@ -142,6 +142,8 @@ class PICTGenerator(BaseGenerator):
             candidate_generator=candidate_generator,
             pair_builder=pair_builder,
             candidate_pool_size=candidate_pool_size,
+            parameters=(domain_data or {}).get("parameters") if isinstance(domain_data, dict) else None,
+            constraint_expressions=(domain_data or {}).get("constraints") if isinstance(domain_data, dict) else None,
         )
         self._pict_report: Optional[PictRunReport] = None
         self._pict_model: Optional[PictModel] = None
