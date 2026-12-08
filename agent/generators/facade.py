@@ -122,6 +122,8 @@ class TestCaseGenerator:
         json_constraints: dict[str, Any],
         *,
         seed: int | None = DEFAULT_SEED,
+        combination_strategy: str = "constructive",
+        pict_enabled: bool = True,
     ) -> None:
         if not isinstance(json_constraints, dict):
             raise TypeError(
@@ -131,6 +133,8 @@ class TestCaseGenerator:
         self._operator_name = _extract_operator_name(json_constraints)
         self._supported_platforms = _extract_supported_platforms(json_constraints)
         self._seed = seed
+        self._combination_strategy = combination_strategy
+        self._pict_enabled = pict_enabled
         logger.debug(
             "TestCaseGenerator: operator=%s count_default=%d seed=%s platforms=%d",
             self._operator_name, DEFAULT_COUNT, seed, len(self._supported_platforms),
@@ -197,6 +201,8 @@ class TestCaseGenerator:
                     platform=platform,
                     case_num=count,
                     jsonl_save_path=jsonl_save_path,
+                    combination_strategy=self._combination_strategy,
+                    pict_enabled=self._pict_enabled,
                 )
             except Exception as gen_err:
                 platform_logger.exception(

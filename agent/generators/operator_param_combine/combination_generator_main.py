@@ -34,9 +34,24 @@ logger = LazyLogger()
 
 
 class PairwiseParamCombinationGenerator:
-    def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, combination_data_save_path=None):
+    def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, combination_data_save_path=None,
+                 combination_strategy: str = "constructive",
+                 constructive_retry_limit: int = 12,
+                 cluster_sample_k: int = 48,
+                 pict_enabled: bool = True):
+        """
+        :param combination_strategy: 候选生成策略：constructive（默认，从合法簇元组出发填充）
+            或 backtrack（旧行为，逐属性回溯）；无大析取时自动退回 backtrack。
+        :param constructive_retry_limit: 构造式生成整行重试上限
+        :param cluster_sample_k: 构造式生成每行抽样簇元组个数
+        :param pict_enabled: 是否尝试真实 PICT（False 时直接走 in_process）
+        """
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
+        self.combination_strategy = combination_strategy
+        self.constructive_retry_limit = constructive_retry_limit
+        self.cluster_sample_k = cluster_sample_k
+        self.pict_enabled = pict_enabled
         self.generated_combinations: List[OperatorParameterCombination] | None = None
         self.combination_data_save_path = combination_data_save_path
 
@@ -85,7 +100,16 @@ class PairwiseParamCombinationGenerator:
             with track_block("Constraint build"):
                 generator_config = PairwiseParamCombinationGenerator.load_config(
                     combination_input_data=combination_input_data)
-                generator_options = GeneratorOptions()
+                # 候选生成策略由调用入口以参数传入（默认 constructive）。
+                # 仅在「存在支数 >= 20 的大析取」时生效，否则自动退回旧回溯路径。
+                generator_options = GeneratorOptions(
+                    cluster_cache_dir=self.combination_data_save_path,
+                    strategy=self.combination_strategy,
+                    constructive_retry_limit=self.constructive_retry_limit,
+                    cluster_sample_k=self.cluster_sample_k,
+                )
+                logger.info("combination strategy = %s, pict_enabled = %s",
+                            generator_options.strategy, self.pict_enabled)
                 constraint_utils = build_constraint(
                     generator_config.constraints,
                     list(generator_config.parameters.keys()))
@@ -119,6 +143,7 @@ class PairwiseParamCombinationGenerator:
                     domain_data=combination_input_data,
                     model_output_dir=self.combination_data_save_path,
                     pict_timeout=pict_timeout,
+                    use_real_pict=self.pict_enabled,
                 )
                 combination_data_result = gen.generate()
 

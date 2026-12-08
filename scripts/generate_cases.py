@@ -724,6 +724,17 @@ def _main() -> int:
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--combination-strategy",
+        choices=("constructive", "backtrack"),
+        default="constructive",
+        help="参数组合生成策略：constructive（默认，从合法簇元组出发填充）/ backtrack（旧回溯行为）",
+    )
+    parser.add_argument(
+        "--disable-pict",
+        action="store_true",
+        help="跳过真实 PICT，直接用 in_process 生成（用于单独度量 in_process 路径）",
+    )
+    parser.add_argument(
         "--test-framework", choices=("atk", "ttk"), default="atk",
         help=(
             "测试框架；ttk 会按算子名分流：aclnn* 输出 TTK ACLNN CSV，"
@@ -856,7 +867,12 @@ def _main() -> int:
     # ``single_operator_handle`` for each platform.
     from agent.generators.facade import TestCaseGenerator
 
-    generator = TestCaseGenerator(constraints, seed=args.seed)
+    generator = TestCaseGenerator(
+        constraints,
+        seed=args.seed,
+        combination_strategy=getattr(args, "combination_strategy", "constructive"),
+        pict_enabled=not getattr(args, "disable_pict", False),
+    )
     output_dir = output_path.parent
     generation_status_path = output_dir / "generation_status.json"
     if args.test_framework == "ttk":

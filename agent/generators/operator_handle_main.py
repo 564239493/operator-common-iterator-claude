@@ -66,7 +66,9 @@ def _resolve_operator_name(operator_constraint: Union[str, os.PathLike, Mapping]
 
 
 def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
-                           case_num=1, jsonl_save_path=None, json_file_name = None) -> tuple[List, str]:
+                           case_num=1, jsonl_save_path=None, json_file_name=None,
+                           combination_strategy="constructive", pict_enabled=True,
+                           constructive_retry_limit=12, cluster_sample_k=48) -> tuple[List, str]:
     """
     算子用例生成的主入口。
 
@@ -96,6 +98,10 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
     :param case_num: 生成用例个数
     :param jsonl_save_path: jsonl文件保存路径
     :param json_file_name: json文件名称，默认为constraints的名字
+    :param combination_strategy: 组合生成策略：constructive（默认）/ backtrack（旧行为）
+    :param pict_enabled: 是否尝试真实 PICT；False 时直接用 in_process 生成
+    :param constructive_retry_limit: 构造式生成的整行重试上限
+    :param cluster_sample_k: 构造式生成每行抽样的簇元组个数
     :return: ``List[CaseConfig]``，已通过 inter-parameter 约束求解与修正
     """
     # 正式生成代码依赖 ``init_logger`` 初始化文件 logger，这里做一次惰性兜底。
@@ -122,7 +128,11 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
         return [], operator_name
     param_combination_generator = PairwiseParamCombinationGenerator(
         operator_rule_data=effective_operator_constraint_data, case_num=case_num,
-        combination_data_save_path=jsonl_save_path)
+        combination_data_save_path=jsonl_save_path,
+        combination_strategy=combination_strategy,
+        constructive_retry_limit=constructive_retry_limit,
+        cluster_sample_k=cluster_sample_k,
+        pict_enabled=pict_enabled)
     param_domain_data, param_combination_list = param_combination_generator.get_param_combination_input()
     case_list = operator_case_generate.handle_single_operator(
         operator_constraint_data=effective_operator_constraint_data, param_domain_data=param_domain_data,
