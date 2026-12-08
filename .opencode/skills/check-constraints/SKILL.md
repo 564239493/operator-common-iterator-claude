@@ -22,39 +22,58 @@ description: 对照算子文档及本轮明确补充证据检查最终 constrain
   当前轮 `constraint_update.json` 或 `constraints_patch.json`；
 - 首轮（初始化 EXTRACT 后）还必须读取：当前 `<iter-dir>/extraction_provenance.json`
   与 `inputs/prompt_preanalysis.json`（做必载知识审计，见检查规则第 9 条）；
-- Metadata/TTK（`run_state.test_framework=ttk` 且存在 `inputs/plugin_requirements.json`）
-  还必须读取：`inputs/plugin_requirements.json`、`inputs/value_constraints.candidates.json`
-  与（若存在）`inputs/plugin_contract_review.json`，按「步骤 M」复核。
+- Metadata/TTK（`run_state.test_framework=ttk`、`run_state.csv_plugin` 为空、且存在
+  `inputs/plugin_requirements.json`）还必须读取：`inputs/plugin_requirements.json`、
+  `inputs/value_constraints.candidates.json`、
+  `<iter-dir>/value_constraints.json`（若存在，权威值契约）、（若存在）
+  `inputs/plugin_value_waivers.json` 与 `<iter-dir>/plugin_value_coverage.json`、
+  `inputs/plugin_contract_review.json`，按「步骤 M」复核。
+  **`run_state.csv_plugin` 非空时不做步骤 M**：`*_values` 由 csv-plugin 脚本写入
+  最终 CSV，内置值契约与覆盖门禁都不参与本轮检查。
 
 只读上述输入与理解结构所必需的 schema/校验代码；其他 run、历史产物、memory 与
 Agent 对话的完整隔离禁令以 constraint-checker agent 定义为唯一权威，此处不再
 复述。允许通过 skill 工具加载 `.opencode/skills/` 下按 family 匹配的知识 skill
 （`aclnn-*` / `torch-npu-*`）复核对应规则是否被正确应用。
 
-## 步骤 M：插件值契约候选复核（Metadata/TTK 条件触发）
+## 步骤 M：插件值契约复核（Metadata/TTK 条件触发）
 
-若 `inputs/value_constraints.candidates.json` 存在，逐条核对候选（`review_required=true`）：
+当 `run_state.csv_plugin` 为空且存在 `inputs/plugin_requirements.json` 时复核值契约
+（`csv_plugin` 非空时跳过本步，值由外部脚本接管）：
 
-- `value_attr` / `param` 必须与 `plugin_requirements.json` 的
-  `required_value_attrs` 一一对应；对不上或插件未要求 → 记 open issue；
-- `rules` 必须被 `src_txt_line` 引用的原文支撑；窗口误命中（例如把 cuSeqlens 规则
-  挂到 cmpResidualK）或缺少依据 → 记 open issue；
-- `generator` 必须与规则一致（`prefix_sum_prefix0` / `within_prefix` /
-  `lt_scalar` / `non_negative_monotonic`），options 中的 `length_from` /
-  `total_from` / `ref_attr` / `ratio_attr` 必须能由文档参数表与 plugin 契约推出；
-- `within_prefix` 的 `block_budget_from` / `block_num_dim` / `block_size_dim` /
-  `block_layout_*` 只用于 PA_BBND key 容量约束（block_table 容量覆盖
-  `sum(ceil(seqused_k/block_size))`），必须能由 blockTable/PA 文档条款支撑；
-- 值级 issue 在 `constraint_check.json` 中用 `constraint="value_constraints:<param>"`
-  记录；只有本轮报告 `passed` 后，主协调器才能运行
-  `scripts/prepare_plugin_values.py --run-dir <run> --confirm` 落正式
-  `value_constraints.json`；
-- 未确认的候选（`review_required=true`）不得被生成侧消费；
-- `confidence="unresolved"` 的条目不得 confirm，必须记 open issue 并说明缺口；
+- 权威值契约是 `<iter-dir>/value_constraints.json`（PLUGIN VALUE CONTRACT 步由
+  `plugin-contract-analyst` 读文档+插件源码**用模型判断后产出**）；
+  `inputs/value_constraints.candidates.json` 是其文档证据来源（名字来自插件源码），
+  仅用于追溯规则推理，脚本不写死 generator 映射。
+- 逐条核对 `value_constraints.json`（含 candidates 推理）：
+  - `value_attr` / `param` 必须与 `required_value_attrs` 一一对应；对不上或插件未要求 → open issue；
+  - `rules` 必须被 `src_txt_line` 引用的原文支撑；窗口误命中（例如把 cuSeqlens 规则
+    挂到 cmpResidualK）或缺少依据 → open issue；
+  - `generator` 必须与语义一致：`cu_seqlens*`→`prefix_sum_prefix0`、`cmpResidualKv`→`lt_scalar`、
+    纯单调占位→`non_negative_monotonic`；`seqused*` 的选择取决于布局——
+    TND（有 `cu_seqlens` 参照）→`within_prefix`，**PA_BBND/BSND（`cu_seqlens` 为 None）→
+    `capacity_seq`**（`seqused_ori`=`value_mode:kv_ori`、`seqused_cmp`=`kv_cmp`、
+    `cmp_residual`=`residual`）。options 中 `length_from` / `total_from` / `ref_attr` /
+    `ratio_attr` / `ori_capacity_from` / `value_mode` 必须能由文档参数表与 plugin 契约推出；
+  - **PA/分页布局或 BSND 下（对应 cu_seqlens 为 None）**：`seqused_ori_kv`/`seqused_cmp_kv`/
+    `cmp_residual_kv` 若仍用 `within_prefix`（会退化成全 1）或 `non_negative_monotonic`
+    （`0,1,2,…` 索引占位）→ 记 open issue，应改为 `capacity_seq` 按容量派生；
+  - `*TopkLength`（“0≤v≤索引末维”、可能多维）没有确定性 generator，应判为**未解析**
+    （进 waiver 或 csv-plugin），**禁止**强行套 `lt_scalar`；
+  - `within_prefix` 的 `block_budget_from` / `block_num_dim` / `block_size_dim` /
+    `block_layout_*` 只用于 PA_BBND key 容量约束，必须能由 blockTable/PA 文档条款支撑；
+- **覆盖硬门禁**：对 `required_value_attrs` 中“目标张量在本轮 cases 出现”的每一项，必须被
+  `value_constraints.json` 覆盖或经 `inputs/plugin_value_waivers.json` 显式豁免；否则记 open
+  issue（对应生成期 `PLUGIN_VALUE_CONTRACT_UNRESOLVED`）。
 - `plugin_requirements.json.required_attributes`（如 `template_run_mode`）必须有生成侧
   覆盖证据（插件契约报告或生成代码/规则），否则记 open issue；
 - 若存在 `inputs/plugin_contract_review.json`：其 `constraint_suggestions` 必须已落库
   或被明确拒绝并说明理由；`gaps` 非空时逐条记 open 或标注非阻断理由。
+
+**修复语义（强制）**：value 候选/契约被判定错误时，唯一合法收口是“纠正规则（必要时重写
+reviewed candidates）→ `finalize_value_constraints.py --confirm` 或 `prepare_plugin_values.py`
+落 `value_constraints.json` → 本 checker 复检该文件与覆盖”。**禁止**把“不确认候选 / 让插件
+回退张量 shape”当作 required value 的 `fixed` 结论；required 项缺失必须记为 `open`/`needs_repair`。
 
 ## 步骤 0：正反例取证（仅 operator_family=aclnn）
 
@@ -87,6 +106,14 @@ Agent 对话的完整隔离禁令以 constraint-checker agent 定义为唯一权
    例外：`origin=param_pin` 的条目是用户在 PARAM PIN PROBE 里裁决的长度，
    `src_text` 记的是确认依据而非文档条款，本来就没有文档行号——不报 `src_txt_line`
    缺失，只核对它是否与文档约束、其它约束冲突（冲突照常记 blocking issue）。
+   例外：`allowed_range_value.src_text` 以 `fallback_range:` 开头的条目，是知识模块
+   `non_tensor_fallback_range` 给的建议取值范围（提取器写入），不是文档摘录——所以不要求有文档依据，
+   也不要按“无依据新增”记 issue。只核对下面四件事，任何一件不满足就记 issue（修复方式：放宽或删除）：
+   (1) 这个参数在文档里确实没有取值范围、枚举或固定值；
+   (2) 它不是“文档建议传入 2147483647 表示不限制”的参数（如 `preTokens`/`nextTokens`），
+       不是由多个值拼接组成的参数（如 `groupSize`），不是由框架传入的参数，也不是 NaN/Inf 替换值；
+   (3) 文档的示例值、建议值、默认值都落在这个范围内；
+   (4) 整型参数的上下限是整数。
 4. `validate_artifacts.py constraints` 通过只说明结构/确定性规则合法，不能替代本检查。
 5. 使用 read 显示的实际行号记录错误；`line` 必须指向当前约束中最直接的错误行。
 6. 第 2 轮起逐条复核原有 open/unfixed：已正确则 fixed，仍错误则 unfixed 并更新
@@ -113,8 +140,12 @@ Agent 对话的完整隔离禁令以 constraint-checker agent 定义为唯一权
       引用具体实例值作为证据；
     - `tautology`：先判成因。参数卡 `allowed_range_value` 已收窄导致的冗余
       （如场景 fix 后 expr 与域重叠、前件在当前域永假）语义正确，不记 issue——
-      域与 expr 一致本身就是场景屏蔽自洽的佐证；表达式写法本身恒真（与取值域
-      无关）记 open issue；
+      域与 expr 一致本身就是场景屏蔽自洽的佐证；同理，条目带 `length_bounds`
+      （取证脚本按参数卡 `array_length` / 伴随约束 `len(p) <= N` 登记并断言的
+      列表长度上界）时，**界约束本身**（如 `len(repeats) <= 8`）被判恒真属
+      界与 expr 同源，语义正确不记 issue，**不得因此删除或改写该约束**——它是
+      `sum()`/`range(len(p))` 展开窗口的上界来源，删除会使生成期转换失败；
+      表达式写法本身恒真（与取值域无关）记 open issue；
     - `unsatisfiable`（参数卡域内不可满足）、`bucket_status=contradiction`
       （整桶矛盾，引用 `unsat_core`）→ open issue；
     - `unconvertible`：按 `error` 归因。error 为 `'NoneType' object has no
@@ -136,6 +167,25 @@ Agent 对话的完整隔离禁令以 constraint-checker agent 定义为唯一权
       要求改为别名写法（关键字本身**不是**不可形式化的理由）；
     - 仅当关系语义本身不可形式化时才允许降级 `description`，不得以“参数名是关键字”
       作为降级依据。
+12. **dim_axes 契约审计（`scene_directive.md` 含 dim_axes 段时）**：
+    - **shape_axes**：directive「已由 layouts 覆盖的张量」之外、文档给出 shape 轴的
+      Tensor 必须有其参数卡 `shape_axes`，`value` 只用 directive 的可用轴名或整数常量，
+      且与文档 shape 语义一致（如 learnableSink=(Q_N)→`["N"]`、pseShift→`["B","N","S","S_k"]`）；
+      已覆盖张量**不得**有 `shape_axes`；`dimensions` 仍应为 rank 枚举。缺失/多余/轴名
+      不在可用清单 → open issue。
+    - **dim_axes 优先且只收窄**：检查「文档约束 ∩ dim_axes 场景固定形状」可满足。若
+      dim_axes 固定形状（如 attenMask 常量 2048）与文档硬约束冲突，正确做法是把相关
+      **离散参数取值域收窄**（如 sparseMode）到可满足子集；发现删除/放宽文档约束或新增
+      文档没有的约束 → open issue。若收窄后仍不可满足 → open issue，要求从 dim_axes 侧
+      收窄轴值/布局，不得放宽文档。
+    - **单布局多分支局限**：dim_axes 一个布局只能表达张量的一种形状，无法表达按参数
+      分支的多形状张量（如 attenMask 在 sparseMode 0/1 与 2/3/4 不同）。发现场景形状
+       只覆盖单一 regime 时，确认参数域已相应收窄（或应拆 scene），否则记 open。
+13. **“不支持”必填标量取值核查**：标量参数的 `description`/`src_text` 含“不支持/
+    暂不支持/不可用”时，`allowed_range_value` 必须把该参数钉成**单值**（取值来自文档
+    调用示例或默认值，如 `enum [0]`），**不得为空**。为空 → 记 open issue（空域会让
+    生成器按角色随机取值，产出非法非 0 值）；`suggestion` 给出应钉的具体值
+    （如 `antiquantMode` → `0`）。
 
 ## 唯一报告
 
@@ -174,7 +224,12 @@ Agent 对话的完整隔离禁令以 constraint-checker agent 定义为唯一权
 
 - 无 open/unfixed → `passed`；允许保留 fixed 历史。
 - 有 open/unfixed 且 `current_round < max_rounds` → `needs_repair`。
-- 有 open/unfixed 且 `current_round == max_rounds` → `failed`。
+- 有 open/unfixed 且 `current_round == max_rounds` → `failed`。该状态只表示
+  **本 iteration 的检查轮次预算耗尽**，不代表问题不可修复；协调器可在用户选择
+  「继续修复」后用 `scripts/extend_constraint_check.py` 扩容预算（report 的
+  `max_rounds` 提升、`status` 改回 `needs_repair`），修复后由新一轮完整复检重写本报告。
+- `max_rounds` 以 `run_state.constraint_check.max_rounds` 为准（`init_run.py`
+  `--constraint-check-rounds` 配置，默认 3；可能已被扩容），不得写死 3。
 
 每次写完运行：
 

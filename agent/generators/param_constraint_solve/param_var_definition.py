@@ -866,6 +866,9 @@ class TensorListVar(BaseVar):
         SeqIntSort = z3.SeqSort(z3.IntSort())
         ProdShape = _get_or_register_prod_shape(prod_func_name, SeqIntSort)
         self.solver.add(ProdShape(self.elem_shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
+        # tensorList 总量 = 单张乘积 × 张数
+        self.solver.add(
+            ProdShape(self.elem_shape) * self.length < ParamModelConfig.TENSOR_LIST_TOTAL_ELEMENT_LIMIT)
 
         self._add_dtype_constraints(dtype, allowed_dtypes)
         self._add_format_constraints(allowed_formats)

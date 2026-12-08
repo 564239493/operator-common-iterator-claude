@@ -42,8 +42,27 @@ class ParamAttributes(BaseModel):
     is_support_discontinuous: ValueWithSrcText | str = Field(..., description="是否支持非连续")
     is_operator_param: ValueWithSrcText | str = Field(..., description="是否为算子参数")
     array_length: ValueWithSrcText | str = Field(default="N/A", description="数组长度（可能为字符串或对象）")
+    array_length_expr: ValueWithSrcText | str = Field(
+        default="N/A",
+        description=(
+            "数组长度的条件取值表达式（文档要求 (1)/(B)/(>B) 等符号/关系长度时使用）。"
+            "value 为候选列表，元素可为整数、dim_axes 场景轴表达式（如 \"B\"、\">B\"、"
+            "\"B + 1\"），也可为参数锚点形式（如 \"query.shape[0]\"、\">query.shape[0]\"）。"
+            "生成时按用例轮转候选得到长度偏好，并与 shape 一同交给 Z3 求解。"
+            "array_length 已给出静态长度时忽略本字段。"
+        ),
+    )
     dtype: ValueWithSrcText | str = Field(..., description="支持的数据类型")
     dimensions: ValueWithSrcText | str = Field(..., description="维度信息")
+    shape_axes: ValueWithSrcText | str = Field(
+        default_factory=lambda: ValueWithSrcText(value=[], src_text=""),
+        description=(
+            "张量轴序（List[Any]：字符串=dim_axes 场景轴名，整数=常量维）。当该张量未在"
+            "dim_axes 场景 layouts 中声明时，生成器据此用场景轴值组装 shape（如 "
+            "learnableSink=[\"N\"]、pseShift=[\"B\",\"N\",\"S\",\"S_k\"]）。[]/\"N/A\"=无轴绑定，"
+            "回退文档/角色 shape"
+        ),
+    )
     allowed_range_value: ValueWithSrcText | str = Field(default_factory=lambda : ValueWithSrcText(value=[], src_text=""), description="允许的取值范围")
     transpose_id: ValueWithSrcText | str = Field(
         default_factory=lambda: ValueWithSrcText(value=[], src_text=""),
@@ -60,6 +79,15 @@ class ParamAttributes(BaseModel):
             "张量逻辑视图 shape 轴，t 引用转置态（1/0）；生成阶段求值为用例 "
             "storage_shape（shape 字段承载逻辑 viewShape）；[]或N/A=无分块存储语义"
             "（storage==view，旧产物行为不变）"
+        ),
+    )
+    value_expr: ValueWithSrcText | str = Field(
+        default="N/A",
+        description=(
+            "标量参数通用取值表达式（引用命名轴/参数，如 \"1/sqrt(query.D)\"）。"
+            "生成阶段在 shape/标量解析后按白名单求值写入该标量 range_values；"
+            "N/A/空=不派生（保持原有角色/取值逻辑）。支持 + - * / ** 、sqrt()、"
+            "tensor.axis、tensor.shape[i]、已解标量名。"
         ),
     )
 

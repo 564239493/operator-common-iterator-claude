@@ -22,6 +22,12 @@ description: 根据 constraint_check.json 对当前 constraints.json 做最小�
   （当前最大编号 +1，全局唯一）。
 - `src_txt_line`（文档快照行号数组）为溯源字段：修复保留原条目时原样保留，新增条目
   必须带该字段（从 `inputs/` 快照核实），来源条款不变时保持原值。
+- `allowed_range_value.src_text` 以 `fallback_range:` 开头的条目，不是文档摘录，是知识模块 `non_tensor_fallback_range` 给的建议取值范围（提取器写进来的）。
+  怎么处理：
+  - issue 没提到这个参数 → 不要动它；
+  - issue 说这个范围把文档允许的取值挡住了 → 先 skill 加载 `aclnn-non-tensor-fallback-range`，按它 §何时用 的规则处理：
+    优先把上下限放宽，让那个取值落在范围内；实在放不进去（说明这个参数本来就不该套建议范围）就把这条建议范围删掉；
+  - 不管怎么改，`src_text` 都保持 `fallback_range:` 开头，不要改得像文档摘录。
 - 关键字参数名（`keyword.iskeyword`，如 `from`）相关修复：表达式层使用 `<参数名>_`
   别名（如 `from_.range_value <= to.range_value`），`relation_params`、参数卡 key、`id`
   与执行层参数名仍用真实名 `from`；不得因参数名是关键字而继续降级 `description`。
@@ -29,6 +35,13 @@ description: 根据 constraint_check.json 对当前 constraints.json 做最小�
 **知识 skill 按需加载**：待修复问题涉及量化、NZ/格式、广播、dtype 推导等主题时，
 先 skill 加载对应 `aclnn-*` / `torch-npu-*` 知识 skill（description 按信号匹配）再
 修复，修复表达必须符合 skill 中的规则。
+
+**dim_axes 相关修复边界**（报告问题涉及 dim_axes / shape_axes 时）：
+- `shape_axes` 错误按文档 shape 语义改（token 只用场景可用轴名或整数）；不得改
+  dim_axes 布局，也不得给已覆盖张量补 `shape_axes`。
+- 文档约束与 dim_axes 固定形状冲突时，**只收窄离散参数取值域**；禁止删除/放宽文档
+  约束，禁止新增文档不存在的约束。若只能靠放宽文档才能满足，保留 issue 并注明需从
+  dim_axes 侧收窄，不得擅自放宽。
 
 ## 修复和校验
 

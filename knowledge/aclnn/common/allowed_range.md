@@ -19,8 +19,8 @@ depends_on: []
 | `"0-100"` / `"[-1,1]"` | `[[0, 100]]` / `[[-1, 1]]` | `range` | 区间 |
 | `"0或1"` | `[[0, 1]]` | `range` | 二元 |
 | `"0到5"` | `[[0, 5]]` | `range` | 中文区间 |
-| `"大于0"` | `[]` | `range` | 单边/开区间不在 `allowed_range_value` 中伪造边界；写 `value_dependency`：`param.range_value > 0` |
-| `"小于1024"` | `[]` | `range` | 写 `value_dependency`：`param.range_value < 1024` |
+| `"大于0"` | `[]` | `range` | 单边/开区间不在 `allowed_range_value` 中伪造边界；写 `value_dependency`：`param.range_value > 0`。非张量参数且路由命中 `non_tensor_fallback_range` 时另加该模块的建议值域（见 §无约束参数处理） |
+| `"小于1024"` | `[]` | `range` | 写 `value_dependency`：`param.range_value < 1024`（非张量参数同样可另加 `non_tensor_fallback_range` 的建议值域） |
 | `"padding的两个数值都需小于self最后一维度"` | `[]` | `range` | 动态边界依赖 `self.shape[-1]`，必须写入 `constraints_in_parameters`，禁止枚举几个样例值 |
 | `"大于等于1"` | `[]` | `range` | 写 `value_dependency`：`param.range_value >= 1` |
 | `"取值范围为245~333"` | `[[245, 333]]` | `range` | ~分隔 |
@@ -88,6 +88,16 @@ bool 参数（`is_xxx`/`xxxFlag` / `transposeX*` 等）**必须**产出 `allowed
 
 ## §无约束参数处理
 
+**非张量参数在文档里没给取值范围、枚举或固定值时（「取值范围」为空或只有单边不等式），不要直接留 `[]`**：
+如果必载清单含 `knowledge/aclnn/reference/non_tensor_fallback_range.md`，先按它判断这个参数属于哪一类
+（看参数名、「描述」、「使用说明」三处），对上了就写
+`{"value": [[lo, hi]], "type": "range", "src_text": "fallback_range:<类id> <类名>"}`，文档的单边不等式照旧写，两者并存。
+以下情况仍然留 `[]`（或只写表达式）：判断不出类别；文档的示例值、建议值、默认值不在建议范围内（以文档为准）；
+上界依赖其他参数（写 `constraints_in_parameters` 表达式）；
+属于该模块 §何时不套 的参数（文档建议传入 2147483647 这类值表示“不限制”的、由多个值拼接组成的、由框架传入的、NaN/Inf 替换值）；
+文档已有上下限、枚举或固定值。
+这只是建议：`src_text` 必须以 `fallback_range:` 开头标明来源，不要写成文档摘录的样子。
+
 下列场景**不**产出 `allowed_range_value.value` 条目（保持 `[]`）：
 
 - 描述只涉及 shape/dtype/format，不涉及值域；
@@ -107,5 +117,5 @@ bool 参数（`is_xxx`/`xxxFlag` / `transposeX*` 等）**必须**产出 `allowed
   `dtype.value=["string"]`。
 - 非 Tensor 数组（`aclIntArray` / `aclFloatArray` / `aclBoolArray`）的元素 dtype 与
   Tensor 参数同规则：文档"数据类型"列有值就逐字提取进 `dtype.value`（如 `INT64`），
-  不再一律改写为 int；仅当该列缺失、为空、为 `-` / `N/A` 时才回落int / float32 / bool。列值只进 `dtype`，不得写进本字段的值域。
+  不再一律改写；仅当该列缺失、为空、为 `-` / `N/A` 或只写容器类型名（如 `aclIntArray` / `aclIntArray*`）时才回落 INT64 / float32 / bool（aclIntArray 未明确说明元素数据类型时默认 INT64：`aclCreateIntArray` 只接受 int64 数组，默认回落不算伪造文档没有的信息）。列值只进 `dtype`，不得写进本字段的值域。
 - 块尺寸、shape 轴范围和跨参数取值关系不得塞进 `allowed_range_value`。

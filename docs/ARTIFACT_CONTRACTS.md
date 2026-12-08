@@ -112,6 +112,8 @@ constraint-extractor 始终只读 `current_prompt` 快照， 不感知装配过�
 `constraint_check={max_rounds, iteration, current_round, status, report}` 保存当前约束版本的内部检查进度。
 `max_rounds` 默认 3；首轮 EXTRACT 或 UPDATE_CONSTRAINTS 创建新 iteration 时重置其他字段并保留上限。
 同 iteration 恢复时不得重置已通过结果。
+轮次用尽后用户选择继续修复时，`scripts/extend_constraint_check.py` 把 `max_rounds` 提升
+（默认 +3）并同步 `status=needs_repair`；新上限随重置保留到本 run 的后续 iteration。
 
 `hs_scenario_mode` 为 `original` 或 `planned`，默认 `original`。它只影响 torch_npu + TTK 的 GENERATE：
 `original` 使用原生生成器，`planned` 才启用 TND/BSND/paged-attention 场景拆分和投影。
@@ -228,7 +230,9 @@ issue status 只能为`open|fixed|unfixed`。
 constraint-repairer 不修改报告。
 `passed` 不得含 active issue；
 `needs_repair` 要求尚未到上限；
-`failed` 要求已到 上限且仍有 active issue。
+`failed` 要求已到 上限且仍有 active issue——`failed` 只表示**本 iteration 的检查轮次预算耗尽**，不代表问题不可修复。
+用户确认继续修复后，协调器运行 `scripts/extend_constraint_check.py` 把本文件 `max_rounds` 提升、
+`status` 改回 `needs_repair`（本轮唯一允许的非 checker 改写，只动这两个字段）。
 
 被 validate_artifacts.py constraint_check 校验，使用：
 `python scripts/validate_artifacts.py constraint_check <iter>/constraint_check.json`
@@ -386,7 +390,9 @@ CHECK 前的**参数长度探针**（advisory，不阻断流程）。它针对�
 }
 ```
 
-`skipped.reason` 取值：`array_length_pinned`（已有长度/区间）、`has_upper_bound`（桶内已有
+`skipped.reason` 取值：`array_length_pinned`（已有长度/区间）、`array_length_expr_pinned`
+（已有条件长度候选 `array_length_expr`，生成侧按场景轴/参数锚点轮转求值、无需再提问）、
+`has_upper_bound`（桶内已有
 `len(p)==N`/`<=N`/`in [...]`/区间，或经 `len(p)==len(q)` 等长链传递到上界）、`invalid_length_entry`、
 `optional`、`unknown_optional`、`not_operator_param`、`mapping_anomaly`、`zero_length_conflict`、
 `not_len_referenced`（未被跨参数 `len()` 引用，不提问）。`warnings.code` 另有
@@ -450,8 +456,12 @@ CHECK 前的**参数长度探针**（advisory，不阻断流程）。它针对�
 `apply_supplement_constraints.py` 每次覆盖 `constraints.json.pre_supplement`，
 因此固定值合并后该备份是 **pre-pin** 而非 EXTRACT 原始版；回滚按 `origin="param_pin"` 过滤，
 不依赖该备份。
-探针**只固定长度**，不写 `x[0] < x[1]` 之类逐元素展开。列表参数的 `all()/any()` 量词由
-生成器在**长度可静态确定**时定长展开为逐元素 `And`/`Or`，约束文本保持文档原样
+探针**只固定长度**，不写 `x[0] < x[1]` 之类逐元素展开。以下均为**生成器内部行为**，
+约束文本保持文档原样（量词/聚合照常书写，不需逐下标展开）：列表参数的 `all()/any()`
+量词在**长度可静态确定**时定长展开为逐元素 `And`/`Or`；`range(...)` 量词在循环界可由
+常量 / `len(p.shape)` 维度数范围 / `len(p)` 长度上界推出时展开为逐下标 `Implies` 合取；
+`sum(表达式 for i in ...)`（含 `sum([...])`）按同一套静态窗口展开为逐项连加，窗口外的
+下标由 guard 短路
 （上限 `MAX_STATIC_UNROLL = 128`，见 `agent/generators/param_constraint_solve/`）。
 选择长度超过 `UNROLL_LIMIT`（同 128）、且组内存在量词时，patch 带
 `large_length_quantifier` 警告，此时仍按量词求解，可能明显变慢。
@@ -529,14 +539,16 @@ Metadata 前置算子 + TTK `--plugin` 时，EXTRACT 阶段由
 - `inputs/plugin_contract_review.json`：`plugin-contract-analyst` 读插件源码后的核对
   结果（`confirmed_value_attrs` / `scenario_attributes` / `constraint_suggestions` /
   `gaps`，每条带 `plugin: file:line` 证据）。
-- `inputs/value_constraints.candidates.json`：从主/伴随文档 + 插件契约自动提取的候选
-  value 规则（`origin="doc_candidate"`、`review_required=true`）；
-  `confidence=unresolved` 的条目不得 confirm。
+- `inputs/value_constraints.candidates.json`：每个 `*_values` 的**文档证据脚手架**
+  （`rules`/`rule_evidence`/`src_txt_line`；`generator` 留空、`review_required=true`）。
+  名字与 `resolution` 来自插件源码静态分析（不按算子/参数名写死），但**值语义不在脚本里
+  判定**。
 - `<iter>/plugin_case_contract_report.json`：生成器 `apply_plugin_case_contract` 的审计
   （注入的 `template_run_mode`/`*_kv_topk_mode` 与 canonical shape 修改明细）。
-- `iter_<N>/value_constraints.json`：经 constraint-checker 复核、主协调器
-  `--confirm` 终审后的正式文件（生成/更新只读这一份）。首轮同时写
-  `inputs/value_constraints.json` 作为审计副本。反馈轮的值级更新由
+- `iter_<N>/value_constraints.json`：由 `plugin-contract-analyst`（模型）读插件源码 +
+  算子文档 + 候选证据后**判断值语义**并产出的正式契约（`review_required=false`，生成/更新
+  只读这一份；`--confirm` 已退化为兼容 no-op）。`required_value_attrs` 里无法确定语义的项
+  不得臆造 generator，留待 waiver/csv-plugin。反馈轮的值级更新由
   `scripts/value_constraints_update_state.py` 版本化，产出
   `iter_<N>/value_constraints_update.json` + `value_constraints.json.pre_update`。
   结构为列表（或 `{"value_constraints":[...]}`），每条：
@@ -554,9 +566,17 @@ Metadata 前置算子 + TTK `--plugin` 时，EXTRACT 阶段由
 }
 ```
 
-约束：`value_attr` 唯一；`src_txt_line` 非空升序；`generator` 必须在白名单内；
-未带 `--confirm` 的候选（`review_required=true`）不会被生成侧消费。
+约束：`value_attr` 唯一；`src_txt_line` 非空升序；`generator` 必须在白名单内。
 由 `python scripts/validate_artifacts.py value_constraints <path>` 校验。
+
+**覆盖硬门禁（fail-closed）**：生成阶段对 `plugin_requirements.json.required_value_attrs`
+中“目标张量在本轮 cases 出现”的每一项，必须被 `value_constraints.json` 覆盖，或被
+`inputs/plugin_value_waivers.json` 显式豁免（列表 / `{"waivers":[...]}`，每项为
+`value_attr`/`param` 字符串或 `{"value_attr"|"param","reason"}`）；否则生成以
+`PLUGIN_VALUE_CONTRACT_UNRESOLVED` 阻断，并在 `<iter>/plugin_value_coverage.json` 记录
+`{ok, checked_specs, unresolved:[{value_attr,target_param}]}`。传 `--csv-plugin` 时该脚本
+接管这些取值，内置覆盖门禁跳过。该门禁保证“插件识别到 `*_values` 但因未生成而静默缺失”
+不再发生——缺失会显式阻断，而不是产出缺参用例。
 
 ## selection.json
 
@@ -679,9 +699,20 @@ python <csv_plugin> --input_case_csv <iter>/cases_ttk.pre_plugin.csv \
   `scripts.validate_ttk_aclnn_csv.validate_csv`（基础 CSV 原本 valid 时）。
 - 插件非 0 退出、输出缺失/非法或校验失败即阻断 GENERATE，不写出可执行的
   `cases_ttk.csv`，不得回退使用基础 CSV。
-- 启用 `--csv-plugin` 时跳过文档驱动的 `inputs/aux_params.json`、groupListData
-  materialize 和 aux `golden.py`；`ttk_plugin` 值契约（plugin_requirements /
-  value_constraints / plugin_case_contract）仍保留。
+- 启用 `--csv-plugin` 时跳过**全部内置序列化 tensor 流程**：
+  - 插件值契约分析：不产 `plugin_requirements.json` /
+    `value_constraints.candidates.json` / `value_constraints.json`、不委派
+    `plugin-contract-analyst`、CHECK 不做步骤 M、内置覆盖门禁跳过；
+  - `*_values` 生成与注入（`detect_plugin_value_specs` / `inject_aux_params_into_file`）；
+  - `apply_plugin_case_contract`、`inputs/aux_params.json`、groupListData materialize、
+    aux `golden.py`，以及算子专属 `materialize_*_cases`。
+  生成器只产出结构 CSV（shapes/dtypes/formats/attributes 骨架，`pre_plugin.csv` 不含
+  `*_values`），序列化 tensor 由 `csv-plugin` 写入最终 `cases_ttk.csv`；值承载张量
+  （`required_value_attrs[].target_param`）的 `tensor_view_shapes` 仍保持具体 shape，
+  供插件反推长度/总量。`ttk_plugin` 仍仅用于 EXECUTE 的前置 metadata
+  （`metadataOptional` 的 `(-1,)` 哨兵由 constraints 描述驱动，不受影响）。
+  `generation_summary.json.serialized_tensor_generation` 记录
+  `mode=external_csv_plugin` / `builtin_skipped=true` / `value_params`。
 - `generation_summary.json.csv_plugin` 记录摘要（脚本、输入/输出路径、报告路径、
   row_count、hashes）；未启用时为 `null`。
 

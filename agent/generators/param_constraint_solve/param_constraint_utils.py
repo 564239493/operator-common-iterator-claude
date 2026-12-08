@@ -21,18 +21,29 @@ from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.common_utils.logger_util import LazyLogger
 from agent.generators.data_definition.constants import ParamModelConfig, DataMatchMap
-from agent.generators.data_definition.param_models_def import ParameterPropertyData, ParamRangeValueType
+from agent.generators.data_definition.param_models_def import ParameterPropertyData, ParamRangeValueType, \
+    ParamShapeRoleRules
 from agent.generators.operator_param_combine.combination_result_generator.constraint.remover import \
     remove_missing_param_exprs
 from agent.generators.operator_param_combine.generate_combination_input.combination_constraint_generate import \
     CombinationConstraintGenerate
 from agent.generators.operator_param_models.case_generate import CaseGenerate
+from agent.generators.operator_param_models.param_shape_models import ParamShapeModel
 from agent.generators.param_constraint_solve.customize_expression_solver_utils import CustomizeConstraintPatch
 from agent.generators.param_constraint_solve.case_expr_evaluator import build_namespace, eval_constraint
+from agent.generators.param_constraint_solve.static_prefilter import (
+    run_static_prefilter,
+    static_prefilter_enabled,
+    static_prefilter_repair_enabled,
+)
 from agent.generators.param_constraint_solve.z3_expression_solver_utils import (
     Z3ConstraintBuilder,
     ASTtoZ3Converter,
     MAX_STATIC_UNROLL,
+)
+from agent.generators.param_constraint_solve.length_bounds import (
+    resolve_unroll_window,
+    sum_window_len_refs,
 )
 
 logger = LazyLogger()
@@ -111,6 +122,176 @@ def _exact_len_facts(tree) -> tuple[dict, list]:
                     edges.append((left_name, right_name))
             left_node = right_node
     return constants, edges
+
+
+def _shape_len_target_name(node):
+    """把 `len(p.shape)` / `len(p[i].shape)` 归一成参数名，其余形态返回 None。"""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "len" and len(node.args) == 1):
+        return None
+    arg = node.args[0]
+    if not (isinstance(arg, ast.Attribute) and arg.attr == "shape"):
+        return None
+    owner = arg.value
+    if isinstance(owner, ast.Name):
+        return owner.id
+    if isinstance(owner, ast.Subscript) and isinstance(owner.value, ast.Name):
+        return owner.value.id
+    return None
+
+
+def _is_static_int_node(node) -> bool:
+    """`3` / `-1` 这类写死的整数下标（不随循环变量变化）。"""
+    if isinstance(node, ast.Constant):
+        return _is_static_int(node.value)
+    return (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant) and _is_static_int(node.operand.value))
+
+
+def _shape_ref_names(exprs) -> set:
+    """约束里按轴引用过 shape 的参数名：`len(p.shape)` 与 `p.shape[<符号>]`（常量下标不算）。"""
+    names = set()
+    for expr in exprs or []:
+        if not isinstance(expr, str) or not expr.strip():
+            continue
+        try:
+            tree = ast.parse(expr, mode="eval")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            target = _shape_len_target_name(node)
+            if target:
+                names.add(target)
+                continue
+            if not isinstance(node, ast.Subscript):
+                continue
+            value = node.value
+            if not (isinstance(value, ast.Attribute) and value.attr == "shape"):
+                continue
+            owner = value.value
+            if isinstance(owner, ast.Name):
+                if not _is_static_int_node(node.slice):
+                    names.add(owner.id)
+            elif isinstance(owner, ast.Subscript) and isinstance(owner.value, ast.Name):
+                names.add(owner.value.id)
+    return names
+
+
+def _len_ref_names(exprs) -> set:
+    """约束里用 `len(p)` / `p.length` 引用过长度的参数名。"""
+    names = set()
+    for expr in exprs or []:
+        if not isinstance(expr, str) or not expr.strip():
+            continue
+        try:
+            tree = ast.parse(expr, mode="eval")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            target = _len_target_name(node)
+            if target:
+                names.add(target)
+    return names
+
+
+def _sum_range_len_refs(exprs) -> set:
+    """`sum(... for i in range(...))` 展开窗口里引用长度的参数名。
+
+    只认 ``sum`` 生成式/列表推导、单条 ``for ... in range(...)`` 且 ``range()``
+    参数里出现的 ``len(p)`` / ``p.length``：这些参数的长度上界决定展开窗口，
+    超阈值截断只落在它们身上。``sum`` 外的 ``range(len(p))`` 量词不算窗口。
+    """
+    names = set()
+    for expr in exprs or []:
+        if not isinstance(expr, str) or not expr.strip():
+            continue
+        try:
+            tree = ast.parse(expr, mode="eval")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "sum" and len(node.args) == 1):
+                continue
+            container = node.args[0]
+            if not isinstance(container, (ast.GeneratorExp, ast.ListComp)):
+                continue
+            for comprehension in container.generators:
+                iter_node = comprehension.iter
+                if not (isinstance(iter_node, ast.Call)
+                        and isinstance(iter_node.func, ast.Name)
+                        and iter_node.func.id == "range"):
+                    continue
+                for arg in iter_node.args:
+                    for sub_node in ast.walk(arg):
+                        target = _len_target_name(sub_node)
+                        if target:
+                            names.add(target)
+    return names
+
+
+def _rank_upper_facts(tree, name_of=_shape_len_target_name) -> dict:
+    """合取式里 `len(...)` 的静态上界：name -> {上界, ...}。
+
+    ``name_of`` 选择识别形态：默认 ``len(p.shape)``（维度个数），传 ``_len_target_name``
+    则识别 ``len(p)``（列表长度）。只认 `<=` / `<` / `==` / `in [..]` 的整数常量
+    （含链式比较）；整棵树须已是合取式（由调用方保证），否则界可能只在某个分支成立。
+    """
+    facts = {}
+
+    def add(name, value):
+        # 0 维/空列表无下标可展开；超上限由 set_static_* 过滤
+        if _is_static_int(value) and value >= 1:
+            facts.setdefault(name, set()).add(value)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        left_node = node.left
+        for op, right_node in zip(node.ops, node.comparators):
+            shape_name = name_of(left_node)
+            right_is_int = isinstance(right_node, ast.Constant) and _is_static_int(right_node.value)
+            if isinstance(op, (ast.LtE, ast.Lt, ast.Eq)) and shape_name and right_is_int:
+                add(shape_name, right_node.value - 1 if isinstance(op, ast.Lt) else right_node.value)
+            else:
+                right_name = name_of(right_node)
+                left_is_int = isinstance(left_node, ast.Constant) and _is_static_int(left_node.value)
+                if isinstance(op, (ast.GtE, ast.Gt, ast.Eq)) and right_name and left_is_int:
+                    add(right_name, left_node.value - 1 if isinstance(op, ast.Gt) else left_node.value)
+                elif isinstance(op, ast.In) and shape_name and isinstance(right_node, (ast.List, ast.Tuple)):
+                    values = [elem.value for elem in right_node.elts
+                              if isinstance(elem, ast.Constant) and _is_static_int(elem.value)]
+                    if values:
+                        add(shape_name, max(values))
+            left_node = right_node
+    return facts
+
+
+def _upper_from_exprs(exprs, param_name, name_of=_shape_len_target_name):
+    """多条合取约束里 `len(...)` 的静态上界，多个候选取最小；推不出返回 None。"""
+    upper = None
+    for expr in exprs or []:
+        if not isinstance(expr, str) or not expr.strip():
+            continue
+        try:
+            tree = ast.parse(expr, mode="eval")
+        except SyntaxError:
+            continue
+        if not _is_conjunctive(tree):
+            continue
+        for value in _rank_upper_facts(tree, name_of).get(param_name, ()):
+            upper = value if upper is None else min(upper, value)
+    return upper
+
+
+def _rank_upper_from_exprs(exprs, param_name):
+    """多条合取约束里 `len(p.shape)` 的静态上界，多个候选取最小；推不出返回 None。"""
+    return _upper_from_exprs(exprs, param_name, _shape_len_target_name)
+
+
+def _len_upper_from_exprs(exprs, param_name):
+    """多条合取约束里 `len(p)` 的静态上界，多个候选取最小；推不出返回 None。"""
+    return _upper_from_exprs(exprs, param_name, _len_target_name)
 
 
 def resolve_static_lengths(exprs, hard_lengths=None, param_names=None) -> dict:
@@ -372,6 +553,10 @@ def derive_reduce_output_shapes(case, operator_rule_data) -> bool:
 
 
 class ParamConstraintUtils(CommonDispatcher):
+    # 真实参数名白名单由 __init__ 按算子参数表填充；只补全部分属性的实例取空表，
+    # 此时不做 Python 关键字参数名的别名还原，行为与未引入该白名单时一致。
+    _expr_param_names: List[str] = []
+
     def __init__(self, case: CaseConfig, case_generate_instance: CaseGenerate,
                  inter_param_constraints: List[InterParamConstraint], operator_rule_data: OperatorRule,
                  param_combinations: Dict[str, ParameterPropertyData] = None,
@@ -408,6 +593,8 @@ class ParamConstraintUtils(CommonDispatcher):
         self._LEN_REF_RE = re.compile(r"\blen\(\s*([A-Za-z_]\w*)\s*\)")
         # H-5：识别「秩被跨参数关系式约束」的参数（len(P.shape) 形态引用）
         self._RANK_COUPLED_RE = re.compile(r"len\(\s*(\w+)\.shape\s*\)")
+        # 非文档来源的维度个数上限，稍后并入 domain_static
+        self._rank_hard_exprs: List[str] = []
 
     def get_param_domain_value(self) -> tuple[Dict[str, List], Dict[str, List]]:
         """
@@ -1193,6 +1380,26 @@ class ParamConstraintUtils(CommonDispatcher):
         else:
             constraint_exprs.extend(shape_static_value_expr_list)
 
+    def build_axis_plan_hard_exprs(self, builder: Z3ConstraintBuilder) -> List[str]:
+        """dim_axes 分支：把轴计划产出的 shape 作为不可丢弃的硬断言。
+
+        InputCaseConfig.layout 非空表示该张量来自 dim_axes 场景；此时 shape 已由
+        配置确定，不能再作为软偏好被冲突消解丢弃。未在 Z3 中声明的参数
+        （如缺席的可选参数）跳过，避免硬断言失败。
+        """
+        exprs: List[str] = []
+        for param_name, case_input in self.case_input_map.items():
+            layout = getattr(case_input, "layout", None)
+            shape = getattr(case_input, "shape", None)
+            if not layout or not shape:
+                continue
+            if param_name not in builder.var_map:
+                continue
+            exprs.append(f"len({param_name}.shape) == {len(shape)}")
+            for index, value in enumerate(shape):
+                exprs.append(f"{param_name}.shape[{index}] == {int(value)}")
+        return exprs
+
     def build_param_format_constraint(self, constraint_exprs: List[str],
                                       builder: Z3ConstraintBuilder, check: bool = True) -> None:
         """
@@ -1225,16 +1432,87 @@ class ParamConstraintUtils(CommonDispatcher):
                 logger.debug(
                     f"Skip length constraint of undeclared param : '{param}'")
                 continue
-            if self.case_input_map.get(param).type in ParamModelConfig.LIST_ATK_TYPE and self.case_input_map.get(
-                    param).length is not None:
+            case_param = self.case_input_map.get(param)
+            if case_param.type not in ParamModelConfig.LIST_ATK_TYPE:
+                continue
+            # array_length_expr 产出的长度偏好是关系表达式（如 query.shape[0] + 1），
+            # 与 shape 一起交给 Z3 求解，避免生成期锚点 shape 被后续改写导致不一致。
+            param_property = self.param_combinations.get(param) if self.param_combinations else None
+            length_pref_expr = getattr(param_property, "length_pref_expr", None)
+            if length_pref_expr:
                 logger.debug(
-                    f"******************* param.length : len({param}) == {self.case_input_map.get(param).length} ******************")
-                length_static_value_expr_list.append(f"len({param}) == {self.case_input_map.get(param).length}")
+                    f"******************* param.length_pref : len({param}) == {length_pref_expr} ******************")
+                length_static_value_expr_list.append(f"len({param}) == {length_pref_expr}")
+            elif case_param.length is not None:
+                logger.debug(
+                    f"******************* param.length : len({param}) == {case_param.length} ******************")
+                length_static_value_expr_list.append(f"len({param}) == {case_param.length}")
         if check:
             self.choice_no_conflicts_expr(builder=builder, param_union_expr=constraint_exprs,
                                           param_static_expr_list=length_static_value_expr_list)
         else:
             constraint_exprs.extend(length_static_value_expr_list)
+
+    def _shape_dim_cap_exempt_params(self, builder: Z3ConstraintBuilder, constraints) -> set:
+        """找出不加"65535"限制的 tensor 参数。
+
+        只有从词表类参数出发的才不加限制：
+        一是按参数名查到的 shape 候选池在 SHAPE_DIM_CAP_EXEMPT_POOLS 里（如词表大小池，本身就有 100000、150000 这样的值）；
+        二是和这类参数整个 shape 相等（``X.shape == Y.shape``）的参数，两者的维必须相同，限制它就等于限制了前者。
+        两个都是普通参数的 ``X.shape == Y.shape`` 不在此列，两边都照常限制。
+        """
+        # 候选池按参数名查：优先复用组合阶段建好的模型，没有就新建一个
+        shape_model = (getattr(getattr(self, "case_generate_instance", None), "param_shape_instance", None)
+                       or ParamShapeModel(self.operator_name))
+        tensors = {name for name, var in builder.var_map.items()
+                   if getattr(var, "type", None) in ("tensor", "tensor_list")}
+        exempt = {name for name in tensors
+                  if shape_model.get_strategy_pool(ParamShapeRoleRules.TYPICAL.value, name)[2]
+                  in ParamModelConfig.SHAPE_DIM_CAP_EXEMPT_POOLS}
+        partners = defaultdict(set)
+        for constraint in constraints or []:
+            expr = getattr(constraint, "expr", None)
+            if not isinstance(expr, str) or not expr.strip():
+                continue
+            try:
+                replaced = ExpressionPreprocessor.apply_keyword_replace(expr)
+                if not ExpressionPreprocessor.validate_expression(replaced, self._expr_param_names):
+                    continue
+                tree = ExpressionPreprocessor.parse_expression(replaced, self._expr_param_names)
+            except Exception:  # noqa: BLE001 表达式解析失败就跳过这条
+                continue
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.Eq)):
+                    continue
+                names = [operand.value.id for operand in [node.left, *node.comparators]
+                         if isinstance(operand, ast.Attribute) and operand.attr == "shape"
+                         and isinstance(operand.value, ast.Name) and operand.value.id in tensors]
+                for name in names:
+                    partners[name].update(names)
+        stack = list(exempt)
+        while stack:
+            for name in partners.get(stack.pop(), ()):
+                if name not in exempt:
+                    exempt.add(name)
+                    stack.append(name)
+        if exempt:
+            logger.info(f"[DimCap] tensor params without 65535 cap (exempt pool / shape-equal partners) "
+                        f": '{sorted(exempt)}'")
+        return exempt
+
+    def build_shape_dim_cap_constraint(self, constraint_exprs: List[str], builder: Z3ConstraintBuilder,
+                                       exempt_params: set) -> None:
+        """给每个 tensor 加一条"所有维都不超过 65535"的求解条件。
+
+        候选池给出的初值本来不超过 65535，但初值和文档约束冲突被丢弃后，Z3 会重新取值，可能取到接近 1 亿。
+        这条条件只在和文档约束冲突时才丢弃，所以文档要求某一维更大时仍然按文档取值。
+        每个 tensor 只写一条 all(...)、不按维拆开：按维拆开在高维算子上条件数太多，会明显拖慢求解。
+        """
+        cap = ParamModelConfig.TENSOR_SHAPE_MAX_VALUE
+        constraint_exprs.extend(
+            f"all(d <= {cap} for d in {name}.shape)"
+            for name, var in builder.var_map.items()
+            if getattr(var, "type", None) in ("tensor", "tensor_list") and name not in exempt_params)
 
     def set_param_is_present(self, builder: Z3ConstraintBuilder):
         """
@@ -1343,14 +1621,70 @@ class ParamConstraintUtils(CommonDispatcher):
             self._expr_param_names,
         )
 
-    def _static_rank_max_for_unroll(self) -> dict:
-        """收集文档声明的张量维度个数上限，供 range() 量词守护式展开。
+    def _param_ori_data(self, param_name):
+        """按名字取参数卡：inputs 优先，其次 outputs。"""
+        if param_name in self.operator_rule_data.inputs:
+            return self.operator_rule_data.inputs.get(param_name)
+        return self.operator_rule_data.outputs.get(param_name)
 
-        来源是文档 `dimensions` 列（如 2-8，指 len(p.shape) 的上界，不是某个轴的长度）。
-        这个值已被 ``build_param_shape_len_constraint`` 写成 `len(p.shape) in [...]` 永久
-        断言，属确定性事实，不会被冲突消解丢弃。
+    def _static_length_max_for_unroll(self, constraints=None, builder=None) -> dict:
+        """收集列表参数的长度上限，供 ``range(len(p))`` / ``sum()`` 展开推导静态窗口。
 
-        :return: shape seq 常量名（``"<param>.shape"``，命名同 param_var_definition）-> 上界
+        取值优先级（与维度个数上限的文档档同构，实现在 ``length_bounds.resolve_length_upper``，
+        与取证脚本 ``scripts/verify_relation_exprs.py`` 共用同一份代码）：
+        ① 文档 ``array_length`` 声明的上限（枚举取 max / 区间取最大上端）；
+        ② 合取约束里 ``len(p) <= N`` / ``< N`` / ``in [...]`` 推出的上界（含链式比较；
+        精确长度 ``len(p) == N`` 归 ``_static_lengths_for_unroll`` 管，这里顺带也能得到
+        同样的界）。两档都没有则不登记（列表长度没有兜底档），转换器随之拒绝展开该
+        表达式（fail-closed）。
+
+        上界超过静态展开阈值时，只有作为 ``sum()`` 窗口的参数才截断到阈值
+        （``length_bounds.resolve_unroll_window``），其余参数照旧不登记、量词保持原样。
+        截断后 ``len(p) <= 阈值`` 与文档档上界一并并入硬断言：冲突消解会丢弃软表达式，
+        丢弃后展开只覆盖 ``[0, 界)``，原不等式被悄悄削弱。
+
+        :param constraints: 本轮 ``constraints_in_parameters`` 条目（取 ``.expr``）
+        :param builder: 已建好的求解器，用于跳过未声明的参数
+        :return: 参数名 -> 长度上界
+        """
+        length_max = {}
+        self._len_hard_exprs = []
+        exprs = [getattr(constraint, "expr", "") or "" for constraint in constraints or []]
+        sum_refs = sum_window_len_refs(exprs)
+        for param_name in sorted(_len_ref_names(exprs)):
+            param_info = self.case_input_map.get(param_name)
+            if param_info is None or DataMatchMap.Z3_VAR_TYPE_MAP.get(
+                    getattr(param_info, "type", None)) not in ("list", "tensor_list"):
+                continue
+            combination = self.param_combinations.get(param_name) if self.param_combinations else None
+            if combination is not None and not combination.is_present:
+                continue
+            if builder is not None and param_name not in builder.var_map:
+                continue
+            # ① 文档 array_length；推不出再看 ② 约束文本（文档优先、不回退）。
+            # 取值优先级、阈值与截断范围统一在 length_bounds，取证脚本调同一份实现。
+            param_ori_data = self._param_ori_data(param_name)
+            bound, declared = resolve_unroll_window(
+                param_name,
+                getattr(param_ori_data, "array_length", None) if param_ori_data else None,
+                exprs,
+                allow_clamp=param_name in sum_refs)
+            if bound is None:
+                continue
+            if declared is not None:
+                logger.warning(
+                    f"[Unroll] list length bound for '{param_name}' narrowed to {bound} : "
+                    f"declared upper bound {declared} exceeds the static unroll limit, "
+                    f"generation is limited to len({param_name}) <= {bound}")
+            length_max[param_name] = bound
+            self._len_hard_exprs.append(f"len({param_name}) <= {bound}")
+        if length_max:
+            logger.debug(f"[Unroll] Static list length bounds: {length_max}")
+        return length_max
+
+    def _rank_max_from_doc(self) -> dict:
+        """文档 `dimensions` 声明的维度个数上限，已由
+        ``build_param_shape_len_constraint`` 硬断言，不会被冲突消解丢弃。
         """
         rank_max = {}
         for param_name in self.case_input_map.keys():
@@ -1378,6 +1712,44 @@ class ParamConstraintUtils(CommonDispatcher):
                     getattr(case_input, "type", None)) if case_input is not None else None
                 suffix = "elem.shape" if z3_type == "tensor_list" else "shape"
                 rank_max[f"{param_name}.{suffix}"] = max(values)
+        return rank_max
+
+    def _static_rank_max_for_unroll(self, constraints=None, builder=None) -> dict:
+        """收集维度个数上限，供 range() 量词守护式展开。
+
+        取值优先级：文档 `dimensions` 声明的上限 → 约束里 `len(p.shape) <= N` / `in [...]`
+        推出的上限 → 默认 ``DEFAULT_TENSOR_SHAPE_DIM_MAX``（与 PICT 组合期口径一致）。
+
+        后两者的界由本层推出，调用方须并入 domain_static 硬断言：冲突消解会丢弃软表达式，
+        丢弃后展开只覆盖 `[0, 界)`，原约束被悄悄削弱。
+
+        :param constraints: 本轮 ``constraints_in_parameters`` 条目（取 ``.expr``）
+        :param builder: 已建好的求解器，用于跳过未声明的参数
+        :return: ``"<param>.shape"`` -> 上界
+        """
+        rank_max = self._rank_max_from_doc()
+        self._rank_hard_exprs = []
+        exprs = [getattr(constraint, "expr", "") or "" for constraint in constraints or []]
+        for param_name in sorted(_shape_ref_names(exprs)):
+            key = f"{param_name}.shape"
+            if key in rank_max:
+                continue
+            case_input = self.case_input_map.get(param_name)
+            # tensor_list 的界只认文档（elem.shape 断言路径未验证）
+            if case_input is None or DataMatchMap.Z3_VAR_TYPE_MAP.get(
+                    getattr(case_input, "type", None)) != "tensor":
+                continue
+            if builder is not None and param_name not in builder.var_map:
+                continue
+            bound = _rank_upper_from_exprs(exprs, param_name)
+            if bound is None:
+                bound = ParamModelConfig.DEFAULT_TENSOR_SHAPE_DIM_MAX
+            if not 1 <= bound <= MAX_STATIC_UNROLL:
+                continue
+            rank_max[key] = bound
+            self._rank_hard_exprs.append(f"len({param_name}.shape) <= {bound}")
+        if self._rank_hard_exprs:
+            logger.debug(f"[Unroll] Static shape rank bounds: {rank_max}")
         return rank_max
 
     def _static_scalar_ranges_for_unroll(self, constraints, builder) -> dict:
@@ -1613,8 +1985,12 @@ class ParamConstraintUtils(CommonDispatcher):
             builder.set_static_lengths(
                 {name: value for name, value in static_lengths.items() if name in builder.var_map}
             )
-        # range() 展开的循环上界：文档 dimensions 已作为硬约束断言，可据此推出取值范围。
-        rank_max = self._static_rank_max_for_unroll()
+        # 列表长度上限，供 range(len(p)) / sum() 展开推导静态窗口
+        length_max = self._static_length_max_for_unroll(constraint_after_solve_no, builder)
+        if length_max:
+            builder.set_static_length_max(length_max)
+        # range() 展开的循环上界，取值规则见 _static_rank_max_for_unroll
+        rank_max = self._static_rank_max_for_unroll(constraint_after_solve_no, builder)
         if rank_max:
             builder.set_static_rank_max(rank_max)
         # range() 量词的符号界（如 range(0, axis.range_value)）：标量参数没有文档声明的
@@ -1666,7 +2042,17 @@ class ParamConstraintUtils(CommonDispatcher):
         self.build_param_range_value_seed_constraint(all_static, builder, check=False)
         self.build_param_shape_len_constraint(all_static, builder, check=False,
                                               hard_static_expr_list=domain_static)
+        # 非文档来源的维度个数上限须与文档域同权硬断言，否则会被偏好消解丢弃
+        domain_static.extend(getattr(self, "_rank_hard_exprs", None) or [])
+        # 同理：约束推出的列表长度上限也必须硬断言，否则 range(len(p)) / sum() 的展开窗口会大于实际可达长度，原不等式被悄悄削弱
+        domain_static.extend(getattr(self, "_len_hard_exprs", None) or [])
+        # dim_axes 分支：轴计划值必须硬断言，不能被偏好消解改写
+        domain_static.extend(self.build_axis_plan_hard_exprs(builder))
         self.build_param_length_constraint(all_static, builder, check=False)
+        # 每个 tensor"所有维 <= 65535"的求解条件，放在初值之后：冲突时先丢初值，后丢它
+        self.build_shape_dim_cap_constraint(
+            all_static, builder,
+            self._shape_dim_cap_exempt_params(builder, constraint_after_solve_no))
 
         # 文档声明的标量取值域（allowed_range_value enum/range）是硬约束：在偏好
         # 消解之前永久断言。旧实现把它与 dtype/长度等偏好静态同权重送入
@@ -1696,6 +2082,20 @@ class ParamConstraintUtils(CommonDispatcher):
                 logger.error(
                     f"hard domain static assert failed, expr : '{domain_expr}', "
                     f"err msg : '{str(e)}'")
+
+        # 确定性预检。进 Z3 冲突消解之前，先用 Python 把采样值代入文档约束逐条求值，按固定顺序摘掉必然冲突的软静态
+        # 修复优先（STATIC_PREFILTER_REPAIR）开启时，本该摘的软静态先就地修复并写回采样值。
+        if all_static and static_prefilter_enabled():
+            all_static = run_static_prefilter(
+                operator_name=self.operator_name,
+                case_input_map=self.case_input_map,
+                constraint_exprs=expr_list + [d for d in domain_static if d and d.strip()],
+                static_exprs=all_static,
+                output_params=set(getattr(self.operator_rule_data, "outputs", None) or {}),
+                derived_params=self._detect_derived_params(
+                    self.inter_param_constraints, set(self.case_input_map.keys())),
+                param_names=self._expr_param_names,
+                repair=static_prefilter_repair_enabled()).static_exprs
 
         if all_static:
             self.choice_no_conflicts_expr_core(builder=builder, param_union_expr=expr_list,

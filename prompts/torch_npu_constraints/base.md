@@ -281,6 +281,11 @@ torch_npu 原型中的每个真实输入参数以及原型/返回段定义的每
   `expr="p is None"` 的 `presence_dependency`，使当前 HS 校验器识别其恒缺省；
 - 其它 Tensor 若文档完全未给 rank，不得猜占位 rank。写 `[]` 并在 description 加
   `[DOC_GAP:rank]`；这可能触发质量门禁阻断，是比生成错误 shape 更安全的结果。
+- 文档只给 rank 下界（“不少于 N 维”“N 维及以上”“rank ≥ N”）时，上界取项目维度数
+  上限 8，写 `[N, N+1, …, 8]`（如“至少 2 维”写 `[2,3,4,5,6,7,8]`），并在 description
+  加 `[DOC_GAP:rank]` 注明上界为补齐值；下界已 ≥8 时只写 `[8]` 并同样标注。不得
+  留 `[]`：约束按 `range(len(p.shape))` 引用 shape 时没有上界会退回符号量词，求解
+  明显变慢甚至超时。
 
 只写 rank 不足以表达 shape。文档给出的每个固定轴、跨参数轴和输出轴仍须进入关系约束。
 
@@ -299,6 +304,10 @@ torch_npu 原型中的每个真实输入参数以及原型/返回段定义的每
   `[[lo1,hi1],[lo2,hi2]]`。不要写扁平 `[lo,hi]`：当前 validator 虽接受它，生成器却
   会把它当两个离散端点而漏掉中间长度。
 - 动态长度或只给与 B/其它参数的关系时留 `[]`，并用 `len(container)` 关系表达。
+- 长度写成 `(1) 或 (B) 或 (>B)` 等符号/关系候选时，可留 `array_length=[]` 并填
+  `array_length_expr={"value":[1,"B",">B"],"src_text":"...","type":"enum"}`；
+  无场景轴名时用参数锚点（如 `"query.shape[0]"`、`">query.shape[0]"`）。
+  生成时按用例轮转候选并与 shape 一起交给 Z3 求解。
 - Tensor rank 不写进 `array_length`；list 长度也不写进 `dimensions`。
 - `allowed_range_value` 只描述容器元素的值域，不描述 Python List/aclIntArray 的
   shape 或长度。不得因为“shape 为 `[1]`”写成 `allowed_range_value=[1,null]`。

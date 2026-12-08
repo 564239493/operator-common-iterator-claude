@@ -185,6 +185,14 @@ def _array_length_state(attributes: dict) -> str:
     return "invalid"
 
 
+def _has_length_expr(attributes: dict) -> bool:
+    """``array_length_expr`` 已给出条件长度候选时，生成侧会按场景轴/锚点求值。"""
+    raw = attributes.get("array_length_expr") if isinstance(attributes, dict) else None
+    if isinstance(raw, dict):
+        raw = raw.get("value")
+    return isinstance(raw, list) and len(raw) > 0
+
+
 def _iter_param_attributes(value: dict):
     """遍历参数卡 ``{param: {platform: attrs}}``，yield (section, param, platform, attrs)。"""
     for section in ("inputs", "outputs"):
@@ -591,6 +599,12 @@ def build_probe(constraints_path: Path) -> dict:
         for platform, attributes in platforms.items():
             type_name = _type_name(attributes)
             if type_name not in LIST_TYPES:
+                continue
+            if _has_length_expr(attributes):
+                skipped.append(
+                    {"param": param, "platform": platform,
+                     "reason": "array_length_expr_pinned"}
+                )
                 continue
             length_state = _array_length_state(attributes)
             if length_state == "pinned":

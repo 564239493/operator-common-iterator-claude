@@ -124,6 +124,8 @@ class TestCaseGenerator:
         seed: int | None = DEFAULT_SEED,
         combination_strategy: str = "constructive",
         pict_enabled: bool = True,
+        dim_axes_config_path: str | None = None,
+        dim_axes_scene: str | None = None,
     ) -> None:
         if not isinstance(json_constraints, dict):
             raise TypeError(
@@ -135,6 +137,8 @@ class TestCaseGenerator:
         self._seed = seed
         self._combination_strategy = combination_strategy
         self._pict_enabled = pict_enabled
+        self._dim_axes_config_path = dim_axes_config_path
+        self._dim_axes_scene = dim_axes_scene
         logger.debug(
             "TestCaseGenerator: operator=%s count_default=%d seed=%s platforms=%d",
             self._operator_name, DEFAULT_COUNT, seed, len(self._supported_platforms),
@@ -203,6 +207,9 @@ class TestCaseGenerator:
                     jsonl_save_path=jsonl_save_path,
                     combination_strategy=self._combination_strategy,
                     pict_enabled=self._pict_enabled,
+                    dim_axes_config_path=self._dim_axes_config_path,
+                    dim_axes_scene=self._dim_axes_scene,
+                    seed=self._seed if self._seed is not None else 42,
                 )
             except Exception as gen_err:
                 platform_logger.exception(

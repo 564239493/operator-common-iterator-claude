@@ -114,6 +114,16 @@ def main() -> int:
 
     run_dir = Path(args.run_dir).expanduser().resolve()
     state = _load_state(run_dir)
+    if str(state.get("csv_plugin") or "").strip():
+        # ``--csv-plugin`` owns ALL serialized-tensor content, so the built-in
+        # plugin value-contract pipeline (analyze ttk-plugin -> *_values ->
+        # value_constraints) is unnecessary. Skip it entirely.
+        print(json.dumps({
+            "ok": True,
+            "skipped": "csv_plugin owns serialized tensor content",
+            "csv_plugin": state.get("csv_plugin"),
+        }, ensure_ascii=False))
+        return 0
     if state.get("test_framework") != "ttk":
         print(json.dumps({
             "ok": True, "skipped": "test_framework is not ttk",

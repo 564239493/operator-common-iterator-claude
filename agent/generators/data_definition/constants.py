@@ -20,6 +20,10 @@ class GlobalConfig:
     OPTIONAL_PARAM_PROBABILITY = 0.5
     # 每个用例使用Z3求解次数的上限，如果每个算子使用Z3求解次数的次数超出该上限，则终止求解过程，输出已有用例，并通知工作人员查看是否约束冲突导致无解
     Z3_SOLVE_TIME_LIMIT = 500
+    # 确定性预检摘除是否开启
+    STATIC_PREFILTER_ENABLED = True
+    # 确定性预检修复优先是否开启
+    STATIC_PREFILTER_REPAIR = True
     # 不区分平台时，代码通用平台的关键字
     COMMON_PLATFORM = "common"
 
@@ -41,7 +45,11 @@ class ParamModelConfig:
     # tensor shape中的每一维可以取到的最小值
     TENSOR_SHAPE_MIN_VALUE = 1
     # tensor中所有元素个数上限，即shape中所有元素的乘积
-    TENSOR_TENSOR_ELEMENT_LIMIT = 100_000_000
+    TENSOR_TENSOR_ELEMENT_LIMIT = 2_147_483_648
+    # tensorList元素总数上限 = 单个tensor的shape乘积 × 张量个数
+    TENSOR_LIST_TOTAL_ELEMENT_LIMIT = 2_500_000_000
+    # 不被 TENSOR_SHAPE_MAX_VALUE 单维限制的 shape 候选池
+    SHAPE_DIM_CAP_EXEMPT_POOLS = ["vocab_size"]
     # tensor shape数据模型中用于区分高维和低维的边界，小于此值为低维矩阵，对应shape建模配置文件中的small_integers，
     # 否则为高维矩阵，对应配置文件中的high_dimensional_shape
     TENSOR_HIGH_DIMENSION_BOUNDARY = 4

@@ -4,8 +4,7 @@
 1. `expression_preprocess_utils.ASTtoZ3Converter` 新增 ceil 族调用：
    `ceil(a/b)`、`Ceil(a/b)`、`ceildiv(a,b)`、`CeilDiv(a,b)`、`ceilDiv(a,b)`，
    以及 `CeilAlign` / `AlignUp` / `RoundUp`；编码为“新整数 q + 符号感知夹逼”。
-   **`//` 的既有编码不动**（A2 需先找到真实反例再评估），下面的 floor 网格用例
-   是回归护栏。
+   **`//` 的既有编码已在 A2 切换为整数带编码**，下面的 floor 网格用例是回归护栏。
 2. `case_expr_evaluator.SAFE_BUILTINS` 同步补齐同名函数，保证真实执行期
    （回归求值）与求解期语义一致。
 
