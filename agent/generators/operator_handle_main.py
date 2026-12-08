@@ -68,9 +68,7 @@ def _resolve_operator_name(operator_constraint: Union[str, os.PathLike, Mapping]
 def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
                            case_num=1, jsonl_save_path=None, json_file_name=None,
                            combination_strategy="constructive", pict_enabled=True,
-                           constructive_retry_limit=12, cluster_sample_k=48) -> tuple[List, str]:
-                           case_num=1, jsonl_save_path=None, json_file_name = None,
-                           dim_axes_config_path=None, dim_axes_scene=None,
+                           constructive_retry_limit=12, cluster_sample_k=48,dim_axes_config_path=None, dim_axes_scene=None,
                            seed: int = 42) -> tuple[List, str]:
     """
     算子用例生成的主入口。
@@ -164,7 +162,7 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
         combination_strategy=combination_strategy,
         constructive_retry_limit=constructive_retry_limit,
         cluster_sample_k=cluster_sample_k,
-        pict_enabled=pict_enabled)
+        pict_enabled=pict_enabled,
         dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene)
     param_domain_data, param_combination_list = param_combination_generator.get_param_combination_input()
     case_list = operator_case_generate.handle_single_operator(
@@ -241,7 +239,7 @@ def main():
                         help="Operator constraint json file directory")
     parser.add_argument("--operator_constraint_path", type=str, required=False, default=None,
                         help="Operator constraint json path")
-    parser.add_argument("--platform", type=str, default=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
+    parser.add_argument("--platform", type=str, default="Ascend 950PR&950DT系列产品",
                         required=False,
                         help="Test case executor environment platform")
     parser.add_argument("--case_save_path", type=str, default="output", required=False,

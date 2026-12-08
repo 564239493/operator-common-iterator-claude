@@ -1041,8 +1041,9 @@ def _main() -> int:
     parser.add_argument(
         "--disable-pict",
         action="store_true",
-        help="跳过真实 PICT，直接用 in_process 生成（用于单独度量 in_process 路径）",
-        "--dim-axes-config",
+        help="跳过真实 PICT，直接用 in_process 生成（用于单独度量 in_process 路径）")
+
+    parser.add_argument("--dim-axes-config",
         default=None,
         help="维度轴取值配置路径；缺省使用 agent/generators/configs/dim_axes.json（存在时）。",
     )
