@@ -38,7 +38,8 @@ class PairwiseParamCombinationGenerator:
                  combination_strategy: str = "constructive",
                  constructive_retry_limit: int = 12,
                  cluster_sample_k: int = 48,
-                 pict_enabled: bool = True):
+                 pict_enabled: bool = True,
+                 dim_axes_profile=None, dim_axes_scene=None):
         """
         :param combination_strategy: 候选生成策略：constructive（默认，从合法簇元组出发填充）
             或 backtrack（旧行为，逐属性回溯）；无大析取时自动退回 backtrack。
@@ -46,7 +47,6 @@ class PairwiseParamCombinationGenerator:
         :param cluster_sample_k: 构造式生成每行抽样簇元组个数
         :param pict_enabled: 是否尝试真实 PICT（False 时直接走 in_process）
         """
-                 dim_axes_profile=None, dim_axes_scene=None):
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
         self.combination_strategy = combination_strategy
