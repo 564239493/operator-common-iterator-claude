@@ -262,6 +262,22 @@ def test_msda_sum_generator_uses_floor_div_bound():
     builder.solver.pop()
 
 
+def test_sum_generator_floor_div_bound_of_scalar_param():
+    """``range(0, n // 2)``：被除数是标量参数时，窗口按声明区间展开，声明区间也断言进求解器。"""
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("a", type_hint="list", dtype="int32", length=None)
+    builder.declare_var("n", type_hint="scalar", dtype="int", range_value=[0, 3])
+    expr = _convert(builder, "sum(a.range_value[i] for i in range(0, n.range_value // 2)) == 0")
+    assert not z3.is_quantifier(expr)
+    # 窗口 [0, 3 // 2)
+    assert builder.unrolled_quantifiers == [{"param": "range", "kind": "sum", "length": 1}]
+    # 窗口依赖 n 的声明区间：不把区间断言进去，n 取 9 时会漏掉下标 1 到 4
+    builder.solver.push()
+    builder.solver.add(builder.var_map["n"].z3_var == 9)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
 def test_sum_generator_drops_constraint_as_conversion_failed():
     """转换失败仍 fail-closed：builder 记 conversion_failed，由求解主流程阻断。"""
     builder = _repeat_builder()

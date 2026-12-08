@@ -726,6 +726,9 @@ class ASTtoZ3Converter(ast.NodeVisitor):
 
         self.builder.solver.assert_and_track(band, f"__div_{div_id}:band")
         cache[key] = q
+        # 记下 q 代表的除法：_int_bounds 给 range(...) 推算取值范围时要用
+        terms = self.builder.__dict__.setdefault("_div_terms", {})
+        terms[str(q)] = (left, right)
         return q
 
     def _floor_div_expr(self, left, right, func_name):
@@ -1122,6 +1125,15 @@ class ASTtoZ3Converter(ast.NodeVisitor):
             # tensor_list 的个数是 Int 常量 `<参数名>.length`（不是 Length(seq)），
             # 上界同样来自约束里 len(p) 推出的列表长度上界。
             name = expr.decl().name()
+            # `//` 译成的辅助整数变量（见 _floor_div_int）：除数是非零整数常量时，
+            # 取值范围由被除数的范围整除得到
+            divided = getattr(self.builder, "_div_terms", {}).get(name)
+            if divided is not None:
+                divisor = self._int_constant(divided[1])
+                inner = self._int_bounds(divided[0], depth + 1) if divisor else None
+                if inner is not None:
+                    return (min(inner[0] // divisor, inner[1] // divisor),
+                            max(inner[0] // divisor, inner[1] // divisor))
             if name.endswith(_TENSOR_LIST_LEN_SUFFIX):
                 param_name = name[:-len(_TENSOR_LIST_LEN_SUFFIX)]
                 upper = min(filter(None, (
@@ -1211,7 +1223,10 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         if bounds is not None:
             return [(expr.decl().name(), bounds, z3.And(expr >= bounds[0], expr <= bounds[1]))]
         found = []
-        for arg in expr.children():
+        # `//` 译成的辅助整数变量：界的取值取决于它代表的除法的两边
+        divided = (getattr(self.builder, "_div_terms", {}).get(expr.decl().name())
+                   if z3.is_const(expr) else None)
+        for arg in (divided if divided is not None else expr.children()):
             found.extend(self._param_domain_assertions(arg, depth + 1))
         return found
 
