@@ -925,6 +925,10 @@ class ASTtoZ3Converter(ast.NodeVisitor):
             step = z3.IntVal(step)
         if isinstance(start, int):
             start = z3.IntVal(start)
+        # 写成 -1 的步长转出来是“负号作用在 1 上”，折叠成常数后才能判断方向
+        step = z3.simplify(step)
+        if z3.is_int_value(step) and step.as_long() == 0:
+            raise ValueError("range() arg 3 must not be zero")
 
         loop_var_name = comprehension.target.id
         slice_id = self.builder.get_next_slice_id()
@@ -960,14 +964,34 @@ class ASTtoZ3Converter(ast.NodeVisitor):
             lambda: build_cond(k), {k.decl()},
             f"range() 量词 {ast.unparse(condition_ast)[:160]}")
 
-        bounds = z3.And(k >= start, k < stop)
-        if not (isinstance(step, z3.IntNumRef) and step.as_long() == 1):
-            bounds = z3.And(bounds, (k - start) % step == 0)
+        bounds = self._range_bounds(k, start, stop, step)
 
         if quantifier_op == z3.ForAll:
             return z3.ForAll([k], z3.Implies(bounds, cond_expr))
         else:
             return z3.Exists([k], z3.And(bounds, cond_expr))
+
+    @staticmethod
+    def _range_bounds(index, start, stop, step):
+        """index 取自 range(start, stop, step) 的条件。
+
+        步长为正时下标从 start 往上数：start <= index < stop；
+        步长为负时从 start 往下数：stop < index <= start。
+        方向写反时条件恒为假，整条 all()/any() 就等于没写。
+        """
+        if z3.is_int_value(step):
+            step_value = step.as_long()
+            if step_value > 0:
+                bounds = z3.And(index >= start, index < stop)
+            else:
+                bounds = z3.And(index <= start, index > stop)
+            if abs(step_value) != 1:
+                bounds = z3.And(bounds, (index - start) % abs(step_value) == 0)
+            return bounds
+        # 步长是变量时两种方向都写出来；步长为 0 时 Python 会报错，这里按空范围处理
+        ascending = z3.And(index >= start, index < stop, (index - start) % step == 0)
+        descending = z3.And(index <= start, index > stop, (index - start) % (-step) == 0)
+        return z3.And(step != 0, z3.If(step > 0, ascending, descending))
 
     @staticmethod
     def _apply_generator_filters(visitor, comprehension, cond_expr, quantifier_op):
@@ -1243,7 +1267,8 @@ class ASTtoZ3Converter(ast.NodeVisitor):
     def _try_unroll_range(self, start, stop, step, build_term, quantifier_op):
         """range() 量词守护式展开；返回 None 表示保持原量词。
 
-        等价性：设 ``[lo, hi)`` 覆盖所有可达模型里 ``[start, stop)`` 的取值，则
+        等价性：设 ``[lo, hi)`` 覆盖所有可达模型里 ``range(start, stop, step)`` 的全部下标
+        （步长是整数常量时），则
 
             ForAll(k, start<=k<stop => P(k))  ==  And(Implies(i>=start & i<stop, P(i)) for i in [lo,hi))
             Exists(k, start<=k<stop &  P(k))  ==  Or (And     (i>=start & i<stop, P(i)) for i in [lo,hi))
@@ -1261,14 +1286,18 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         界的区间可能来自标量参数的声明区间；此时把该区间断言进求解器，否则模型可以
         取到区间外的值，展开就会漏掉可达下标、悄悄削弱约束。
         """
-        if not (z3.is_int_value(step) and step.as_long() == 1):
+        step_value = self._int_constant(step)
+        if step_value is None:                 # 步长不是非零整数常量，下标列不出来
             return None
         start_bounds = self._int_bounds(start)
         stop_bounds = self._int_bounds(stop)
         if not start_bounds or not stop_bounds:
             return None
-        lo = start_bounds[0]
-        hi = stop_bounds[1]
+        # 步长为正时下标落在 [start 的最小值, stop 的最大值)，为负时落在 (stop 的最小值, start 的最大值]
+        if step_value > 0:
+            lo, hi = start_bounds[0], stop_bounds[1]
+        else:
+            lo, hi = stop_bounds[0], start_bounds[1] + 1
         if hi <= lo:
             return None
         unroll_limit = self.builder.unroll_limit
@@ -1281,9 +1310,10 @@ class ASTtoZ3Converter(ast.NodeVisitor):
             for name, bounds, assertion in self._param_domain_assertions(bound_expr):
                 self.builder.assert_param_domain(name, bounds, assertion)
 
+        values = range(lo, hi)
         terms = []
-        for value in range(lo, hi):
-            guard = z3.And(z3.IntVal(value) >= start, z3.IntVal(value) < stop)
+        for value in values:
+            guard = self._range_bounds(z3.IntVal(value), start, stop, step)
             body = z3.simplify(build_term(z3.IntVal(value)))
             terms.append(z3.Implies(guard, body) if quantifier_op == z3.ForAll
                          else z3.And(guard, body))
@@ -1298,7 +1328,7 @@ class ASTtoZ3Converter(ast.NodeVisitor):
         # 超过 16 条时只打首 8 + 尾 4。
         logger.info(f"[Unroll-Range] 转后表达式 ({hi - lo} 条, {kind}) :")
         total = len(terms)
-        for index, (value, term) in enumerate(zip(range(lo, hi), terms), 1):
+        for index, (value, term) in enumerate(zip(values, terms), 1):
             if total > 16 and 8 < index <= total - 4:
                 if index == 9:
                     logger.info(f"[Unroll-Range]   ...（省略 {total - 12} 条）...")

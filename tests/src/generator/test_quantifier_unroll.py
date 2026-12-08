@@ -236,11 +236,31 @@ def test_tensor_list_shape_range_is_unrolled():
     assert len(expr.children()) == 8
 
 
-def test_range_with_step_keeps_quantifier():
-    # 步长非 1 时不能按逐下标展开，保持量词。
+def test_range_with_step_is_unrolled():
+    # 步长为 2 时只约束偶数下标：展开 0..3 共 4 条，奇数下标的条件恒为假。
     builder = _tensor_builder({"self.shape": 4})
     expr = _convert(builder, "all(self.shape[i] == 1 for i in range(0, len(self.shape), 2))")
-    assert z3.is_quantifier(expr)
+    assert not z3.is_quantifier(expr)
+    assert len(_conjuncts(expr)) == 4
+    shape = builder.var_map["self"].shape
+    builder.solver.add(z3.Length(shape) == 4, expr)
+    for index in (0, 2):  # range(0, 4, 2) 取 0、2
+        builder.solver.push()
+        builder.solver.add(shape[index] != 1)
+        assert builder.solver.check() == z3.unsat
+        builder.solver.pop()
+    for index in (1, 3):  # 奇数下标不在 range 里
+        builder.solver.push()
+        builder.solver.add(shape[index] != 1)
+        assert builder.solver.check() == z3.sat
+        builder.solver.pop()
+
+
+def test_range_with_zero_step_is_rejected():
+    # 与 Python 一致：range(a, b, 0) 报错，不能当成空范围放行。
+    builder = _tensor_builder({"self.shape": 4})
+    with pytest.raises(ValueError):
+        _convert(builder, "all(self.shape[i] == 1 for i in range(0, len(self.shape), 0))")
 
 
 def test_negative_start_range_is_unrolled():
@@ -712,14 +732,55 @@ def test_unrolled_shape_range_matches_quantifier_at_every_position(rank):
     builder.solver.pop()
 
 
-def test_range_with_negative_step_keeps_quantifier():
-    builder = _tensor_builder({"self.shape": 4})
+def test_range_with_negative_step_is_unrolled():
+    """aclnnBinaryCrossEntropyWithLogitsTargetBackward 的广播规则：从最后一维往前逐维比较。
+
+    旧实现在步长为负时仍按“start <= k < stop”写下标范围，范围恒为空，整条规则等于没写。
+    """
+    builder = _tensor_builder({"self.shape": 4, "A.shape": 4})
     expr = _convert(
         builder,
-        "all(self.shape[i] == 1 for i in range(len(self.shape) - 1, -1, -1))",
+        "len(self.shape) >= len(A.shape) and "
+        "all(A.shape[k] == self.shape[k] or A.shape[k] == 1 for k in range(-1, -len(A.shape) - 1, -1))",
+    )
+    assert not z3.is_quantifier(expr)
+    # 起点 -1，终点的最小值是 -4 - 1：展开 -5..-1 共 5 条
+    assert len(_conjuncts(expr.children()[1])) == 5
+    assert builder.unrolled_quantifiers == [{"param": "range", "kind": "all", "length": 5}]
+    shape, other = builder.var_map["self"].shape, builder.var_map["A"].shape
+    builder.solver.add(z3.Length(shape) == 4, z3.Length(other) == 3, expr)
+    builder.solver.push()
+    builder.solver.add(other[2] == shape[3], other[1] == 1, other[0] == shape[1])  # 逐维相等或为 1
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    # 中间一维既不相等也不为 1
+    for index in (0, 1, 2):
+        builder.solver.push()
+        builder.solver.add(other[index] != shape[index + 1], other[index] != 1)
+        assert builder.solver.check() == z3.unsat
+        builder.solver.pop()
+    builder.solver.push()
+    builder.solver.add(other[2] != shape[3], other[2] != 1)  # 最后一维
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_range_with_negative_step_keeps_quantifier_without_rank_bound():
+    # 推不出维度个数时保留量词，下标范围的方向仍然要写对：-1、-2、-3 在范围内，0 和 -4 不在。
+    # 这里不交给 Z3 判 sat/unsat：同一个进程里建过几十个求解器之后，这种带负下标的量词会算得极慢。
+    builder = _tensor_builder()
+    expr = _convert(
+        builder,
+        "all(A.shape[k] == self.shape[k] or A.shape[k] == 1 for k in range(-1, -len(A.shape) - 1, -1))",
     )
     assert z3.is_quantifier(expr)
     assert builder.unrolled_quantifiers == []
+    bounds = expr.body().arg(0)
+    rank = z3.Length(builder.var_map["A"].shape)
+    for index, expected in ((-1, True), (-2, True), (-3, True), (0, False), (-4, False)):
+        with_rank = z3.substitute(bounds, (rank, z3.IntVal(3)))
+        picked = z3.simplify(z3.substitute_vars(with_rank, z3.IntVal(index)))  # 量词体里的循环变量是 Var(0)
+        assert z3.is_true(picked) == expected, index
 
 
 def test_range_with_free_scalar_stop_keeps_quantifier():
