@@ -304,6 +304,10 @@ torch_npu 原型中的每个真实输入参数以及原型/返回段定义的每
   `[[lo1,hi1],[lo2,hi2]]`。不要写扁平 `[lo,hi]`：当前 validator 虽接受它，生成器却
   会把它当两个离散端点而漏掉中间长度。
 - 动态长度或只给与 B/其它参数的关系时留 `[]`，并用 `len(container)` 关系表达。
+- 长度写成 `(1) 或 (B) 或 (>B)` 等符号/关系候选时，可留 `array_length=[]` 并填
+  `array_length_expr={"value":[1,"B",">B"],"src_text":"...","type":"enum"}`；
+  无场景轴名时用参数锚点（如 `"query.shape[0]"`、`">query.shape[0]"`）。
+  生成时按用例轮转候选并与 shape 一起交给 Z3 求解。
 - Tensor rank 不写进 `array_length`；list 长度也不写进 `dimensions`。
 - `allowed_range_value` 只描述容器元素的值域，不描述 Python List/aclIntArray 的
   shape 或长度。不得因为“shape 为 `[1]`”写成 `allowed_range_value=[1,null]`。

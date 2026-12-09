@@ -38,6 +38,49 @@ def _node_budget(attr_count: int) -> int:
     )
 
 
+
+
+_DEFAULT_ROW_KEYS = ("dimension", "shape_property", "format", "length")
+
+
+class _PartialRowView(dict):
+    """部分求值用的只读行视图（dict 子类，保持 evaluator 的 isinstance(row, dict) 分支）。
+
+    背景：每次候选值检查都重建上下文（16 次 dict 拷贝 + 64 次 setdefault）占单次检查
+    约 1/8 的耗时；这里改为「不复制真实行 + 缺失属性按 UNFILLED 兜底 + 单个候选值覆盖」，
+    语义与原实现逐字对齐（_DEFAULT_ROW_KEYS 缺省为 UNFILLED，候选值优先）。
+    """
+
+    __slots__ = ("_row", "_overlay_attr", "_overlay_value")
+
+    def __init__(self, row, overlay_attr=None, overlay_value=UNFILLED):
+        super().__init__()
+        self._row = row if row is not None else {}
+        self._overlay_attr = overlay_attr
+        self._overlay_value = overlay_value
+
+    def __contains__(self, key):
+        if self._overlay_attr is not None and key == self._overlay_attr:
+            return True
+        return key in self._row or key in _DEFAULT_ROW_KEYS
+
+    def __getitem__(self, key):
+        if self._overlay_attr is not None and key == self._overlay_attr:
+            return self._overlay_value
+        row = self._row
+        if key in row:
+            return row[key]
+        if key in _DEFAULT_ROW_KEYS:
+            return UNFILLED
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
 class CandidateGenerator:
 
     def __init__(
@@ -220,6 +263,29 @@ class CandidateGenerator:
             return True
         return self._constraint.evaluate(testcase.values)
 
+    def check_value_partial(self, testcase, param_name, attr_name, value) -> bool:
+        """构造式生成复用的公开入口：当前赋值是否仍可能满足约束（部分求值）。"""
+        return self._check_value_partial(testcase, param_name, attr_name, value)
+
+    def gain_of_value(self, testcase, param_name, attr_name, value, uncovered_mask: int) -> int:
+        """构造式生成复用的公开入口：把 value 追加到 testcase 能新覆盖多少未覆盖对。"""
+        if self._constraint is None and self._universe is None:
+            return 0
+        existing_factors = self._extract_existing_factors(testcase)
+        return self._compute_incremental_gain(
+            new_value=FactorValue(factor=Factor(parameter=param_name, attribute=attr_name), value=value),
+            existing_factors=existing_factors,
+            uncovered_mask=uncovered_mask,
+        )
+
+    def is_valid(self, testcase) -> bool:
+        """构造式生成复用的公开入口：整行是否满足全部约束（填充完成后的复检）。"""
+        return self._is_valid(testcase)
+
+    def gain_of_testcase(self, testcase, uncovered_mask: int) -> int:
+        """构造式生成复用的公开入口：整个（部分）用例能新覆盖多少未覆盖对。"""
+        return self._compute_total_gain(testcase, uncovered_mask)
+
     @track("CandidateGenerator._check_value_partial")
     def _check_value_partial(self, testcase, param_name, attr_name, value):
         if self._constraint is None:
@@ -228,13 +294,18 @@ class CandidateGenerator:
         # 实值——None == 2 会求值为 False，把增量填充中途的候选错杀
         # （gmmV5 实证：400 轮 0 行）。UNFILLED 哨兵在 evaluator 中按
         # 不可判定处理（缺席降级路径放行）。
+        # 零拷贝：真实行直接引用，缺失属性由视图兜底成 UNFILLED，候选值作为覆盖层。
         context = {}
-        for p, attrs in testcase.values.items():
-            row = dict(attrs)
-            for key in ("dimension", "shape_property", "format", "length"):
-                row.setdefault(key, UNFILLED)
-            context[p] = row
+        values = testcase.values
+        for p, attrs in values.items():
+            if attrs is None:
+                # 缺席参数必须原样传 None：evaluator 依赖 None 判定 is_present=False
+                context[p] = None
+                continue
+            if p == param_name:
+                context[p] = _PartialRowView(attrs, attr_name, value)
+            else:
+                context[p] = _PartialRowView(attrs)
         if param_name not in context:
-            context[param_name] = {}
-        context[param_name][attr_name] = value
+            context[param_name] = _PartialRowView({}, attr_name, value)
         return self._constraint.evaluate(context)

@@ -144,11 +144,16 @@ class PICTGenerator(BaseGenerator):
             candidate_generator=candidate_generator,
             pair_builder=pair_builder,
             candidate_pool_size=candidate_pool_size,
+            parameters=(domain_data or {}).get("parameters") if isinstance(domain_data, dict) else None,
+            constraint_expressions=(domain_data or {}).get("constraints") if isinstance(domain_data, dict) else None,
         )
         self._pict_report: Optional[PictRunReport] = None
         self._pict_model: Optional[PictModel] = None
         self._pict_col_map: Dict[str, Tuple[str, str]] = {}
         self._pict_used = False
+        # 组合期无法保证的约束（表达式 -> 原因），以及引擎选择的依据
+        self._unenforced_origins: Dict[str, str] = {}
+        self._engine_decision: Dict[str, Any] = {}
 
     def initialize(self) -> None:
         """初始化：重置内部回退生成器状态与 PICT 记录。"""
@@ -157,6 +162,8 @@ class PICTGenerator(BaseGenerator):
         self._pict_model = None
         self._pict_col_map = {}
         self._pict_used = False
+        self._unenforced_origins = {}
+        self._engine_decision = {}
 
     @track("PICTGenerator.build")
     def build(self) -> GenerationResult:
@@ -170,7 +177,15 @@ class PICTGenerator(BaseGenerator):
             if result is not None:
                 return result
             logger.info("PICTGenerator fell back to in-process generator")
-        return self._inner.build()
+        result = self._inner.build()
+        # 回退结果同样要带出「组合期哪些约束没保证」「为什么回退」，
+        # 否则产物只能看到 engine=in_process_fallback，看不出原因。
+        result.combination_unenforced = tuple(sorted(self._unenforced_origins.items()))
+        result.engine_decision = dict(self._engine_decision or {
+            "engine": "in_process_fallback",
+            "reason": "pict_disabled",
+        })
+        return result
 
     def finalize(self) -> None:
         """清理。"""
@@ -195,6 +210,11 @@ class PICTGenerator(BaseGenerator):
                 "diagnostics=%s suggestions=%s",
                 self._operator_name, env.failure_category, env.platform, env.diagnostics, env.suggestions,
             )
+            self._engine_decision = {
+                "engine": "in_process_fallback",
+                "reason": "pict_unavailable",
+                "signals": {"category": env.failure_category, "platform": env.platform},
+            }
             return None
 
         # 功能点3：构建 PICT 模型（domain_data.json -> model.txt）
@@ -233,36 +253,54 @@ class PICTGenerator(BaseGenerator):
                 "rounds=%d removed_constraints=%s",
                 self._operator_name, report.failure_category, len(report.rounds), report.removed_constraints,
             )
+            self._engine_decision = {
+                "engine": "in_process_fallback",
+                "reason": "pict_{}".format(report.failure_category or "failed"),
+                "signals": {"rounds": len(report.rounds),
+                            "removed_lines": len(report.removed_constraints or ())},
+            }
             return None
 
         cases, headers = _parse_tsv(report.success_stdout or "")
         if not cases:
             logger.warning("operator=%s real PICT returned no rows, fall back to in-process generator",
                            self._operator_name)
+            self._engine_decision = {"engine": "in_process_fallback", "reason": "pict_no_rows"}
             return None
 
-        # M7 约束集一致性：PICT 收敛时若松弛过约束（removed_constraints 非空），
-        # 后过滤必须用与 PICT 相同的约束集——否则按全量约束过滤会把 PICT 按
-        # 松弛后约束集生成的行再用全量判死（实证 149 行全灭）。
-        # 注意：必须在 _pict_rows_to_suite 之前设置——全灭早退路径也需要生效。
+        # 约束集一致性：后过滤只判「模型承诺过的约束」。
+        # 两类不判：被 PICT 松弛的（含部分松弛，见 collect_unenforced_origins 注释）与
+        # 翻译期丢弃的（PICT 根本无法表达）。它们由 Z3 侧保证：
+        # correct_case -> correct_operator_param -> solve_z3_constraints 拿全量约束求解，失败即丢弃 case。
+        # 必须在 _pict_rows_to_suite 之前设置——全灭早退路径也需要生效。
         removed_lines = set(report.removed_constraints or [])
-        if removed_lines and self._pict_model is not None:
-            dropped_origins = {
-                origin for origin, lines in (self._pict_model.constraint_map or {}).items()
-                if any(line in removed_lines for line in lines)
-            }
-            if dropped_origins:
-                self._removed_constraint_origins = dropped_origins
-                logger.warning(
-                    "operator=%s post-filter aligned with PICT: %d origin constraint(s) relaxed "
-                    "by PICT will also be skipped in filtering",
-                    self._operator_name, len(dropped_origins))
+        self._unenforced_origins = collect_unenforced_origins(self._pict_model, removed_lines)
+        # 无条件覆盖：旧写法只在「本次有松弛」时才赋值，于是上一次运行留下的跳过集合会残留
+        # （initialize 也不重置它），导致本次本应判定的约束被静默豁免。
+        self._removed_constraint_origins = set(self._unenforced_origins)
+        if self._unenforced_origins:
+            relaxed = sorted(e for e, r in self._unenforced_origins.items() if r == "relaxed")
+            dropped = sorted(e for e, r in self._unenforced_origins.items()
+                             if r == "translation_dropped")
+            logger.warning(
+                "operator=%s post-filter will NOT judge %d constraint(s) the PICT model never "
+                "committed (relaxed=%d, translation_dropped=%d); they are enforced by Z3. "
+                "relaxed=%s dropped=%s",
+                self._operator_name, len(self._unenforced_origins), len(relaxed), len(dropped),
+                relaxed, [e[:80] for e in dropped])
 
         self._pict_used = True
         suite = self._pict_rows_to_suite(cases)
         if suite.size() == 0:
-            logger.warning("operator=%s PICT rows all filtered by constraint; fall back to in-process generator",
-                           self._operator_name)
+            logger.warning("operator=%s PICT rows all filtered by committed constraints; "
+                           "fall back to in-process generator (unenforced=%d)",
+                           self._operator_name, len(self._unenforced_origins))
+            self._engine_decision = {
+                "engine": "in_process_fallback",
+                "reason": "committed_constraints_violated",
+                "signals": {"post_filter_in": len(cases),
+                            "unenforced": len(self._unenforced_origins)},
+            }
             return None
         return GenerationResult(
             suite=suite,
@@ -270,6 +308,14 @@ class PICTGenerator(BaseGenerator):
             iterations=len(suite.cases),
             elapsed_time=time.time() - start_time,
             engine="real_pict",
+            combination_unenforced=tuple(sorted(self._unenforced_origins.items())),
+            engine_decision={
+                "engine": "real_pict",
+                "reason": "pict_converged",
+                "signals": {"post_filter_in": len(cases),
+                            "post_filter_kept": suite.size(),
+                            "unenforced": len(self._unenforced_origins)},
+            },
         )
 
     @track("PictGenerator._build_pict_model")
@@ -601,6 +647,8 @@ class PictModel:
     constraints: List[str] = field(default_factory=list)
     pict_constraints: List[str] = field(default_factory=list)
     dropped_constraints: List[str] = field(default_factory=list)
+    # 翻译得出来但 PICT 搜索命中不了的稀疏大析取（不进模型，交 Z3 保证）
+    unsolvable_constraints: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     operator_name: str = ""
     # 非标量值 token 映射：{列名: {token: 原值}}，行解析后反解还原。
@@ -2570,6 +2618,87 @@ def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
         terms += part
     return terms or None
 
+
+# ---- 稀疏析取判定（origin/main: 81023a5）------------------------------------------- #
+_SPARSE_MIN_BRANCHES = 20            # 只有支数 >= 20 的析取才进入候选池
+_SPARSE_DENSITY_THRESHOLD = 1e-4     # 主判据：允许密度低于该值 -> PICT 基本命中不了
+_SPARSE_FALLBACK_MIN_COLUMNS = 10    # 备用判据（拿不到值域时）：引用列数
+_SPARSE_FALLBACK_MIN_CMP_PER_BRANCH = 8.0  # 备用判据：每支的原子比较数
+
+
+def sparse_disjunction_metrics(expr, domains: Optional[Dict[str, int]] = None):
+    """统计一条约束里「最大析取」的规模指标，用于判定 PICT 是否可能解动。
+
+    标定依据（2026-12-07，13 份 test_data + 24 份 domain_data 全量普查，只有 2 条命中候选池）：
+      A dtype 组合表 : 103 支 / 6 列 / 4.7 比较每支 / 密度 1.43e-2 -> PICT 实测**收敛**
+      B 多列白名单表 :  26 支 / 16 列 / 11.7 比较每支 / 密度 2.09e-6 -> PICT 实测**单条即超时**
+    两者密度相差约 6,800 倍，阈值 1e-4 位于其间（距 A 143 倍、距 B 48 倍余量）。
+
+    :param expr: 约束表达式文本
+    :param domains: {列名: 取值数}，用于精确密度；缺列时密度为 None
+    :return: dict(branches, columns, comparisons, cmp_per_branch, density) 或 None（不是大 Or）
+    """
+    try:
+        body = ExpressionPreprocessor.parse_expression(expr)
+    except SyntaxError:
+        return None
+    best = None
+    for node in ast.walk(body):
+        if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
+            continue
+        branches = len(node.values)
+        if branches < _SPARSE_MIN_BRANCHES:
+            continue
+        columns: List[str] = []
+        comparisons = 0
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Compare):
+                continue
+            comparisons += 1
+            left = getattr(sub, "left", None)
+            if isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name):
+                column = left.value.id + "_" + left.attr
+                if column not in columns:
+                    columns.append(column)
+        product = 1
+        unknown = 0
+        for column in columns:
+            size = (domains or {}).get(column)
+            if size:
+                product *= size
+            else:
+                unknown += 1
+        density = None
+        if unknown == 0 and product > 1:
+            density = branches / product
+        candidate = {
+            "branches": branches,
+            "columns": len(columns),
+            "comparisons": comparisons,
+            "cmp_per_branch": comparisons / branches,
+            "density": density,
+        }
+        if best is None or candidate["branches"] > best["branches"]:
+            best = candidate
+    return best
+
+
+def pict_unsolvable_reason(expr, domains: Optional[Dict[str, int]] = None) -> Optional[str]:
+    """该约束是否「PICT 表达/求解不了」；命中时返回原因字符串（用于日志与记账）。"""
+    metrics = sparse_disjunction_metrics(expr, domains)
+    if metrics is None:
+        return None
+    if metrics["density"] is not None and metrics["density"] < _SPARSE_DENSITY_THRESHOLD:
+        return "sparse_disjunction(density={:.2e},branches={},columns={})".format(
+            metrics["density"], metrics["branches"], metrics["columns"])
+    if (metrics["columns"] >= _SPARSE_FALLBACK_MIN_COLUMNS
+            and metrics["cmp_per_branch"] >= _SPARSE_FALLBACK_MIN_CMP_PER_BRANCH):
+        return "sparse_disjunction(fallback:columns={},cmp_per_branch={:.1f},branches={})".format(
+            metrics["columns"], metrics["cmp_per_branch"], metrics["branches"])
+    return None
+
+
+
 def _translate_constraint(expr: str, columns: set,
                           parameters: Optional[Dict[str, List[Any]]] = None,
                           param_names=None, rewrite_arithmetic: bool = True) -> Tuple[Optional[str], List[str]]:
@@ -2677,11 +2806,29 @@ def convert_domain_json_to_pict_model(operator_name: str,
 
     pict_constraints: List[str] = []
     dropped_constraints: List[str] = []
+    unsolvable_constraints: List[str] = []
     constraint_map: Dict[str, List[str]] = {}
     lines_without_arithmetic: List[str] = []
     col_set = set(columns)
     param_names = list(raw_parameters.keys())
+    # 列名 -> 取值数：密度判据用（parameters 是展平后的 {列: token 列表}）
+    column_domain_sizes = {
+        name: len(values) for name, values in (parameters or {}).items() if isinstance(values, list)
+    }
     for c in constraints:
+        # 稀疏大析取：PICT 表达得出来但搜索命中不了（实测 26 支 / 16 列 / 密度 2e-6 -> 30 s 超时）。
+        # 这类约束不进模型，改由 Z3 逐 case 保证（Z3 拿的是全量 constraints_in_parameters）。
+        unsolvable_reason = pict_unsolvable_reason(c, column_domain_sizes)
+        if unsolvable_reason:
+            unsolvable_constraints.append(c)
+            warnings.append(
+                "pict-unsolvable constraint excluded from model ({}): {}".format(
+                    unsolvable_reason, c[:80]))
+            logger.warning(
+                "operator=%s PICT cannot solve this constraint reliably, excluded from model "
+                "(enforced by Z3 instead): %r | %s",
+                operator_name, c[:120], unsolvable_reason)
+            continue
         translated, ws = _translate_constraint(c, col_set, typed_domains, param_names)
         if translated is None:
             dropped_constraints.append(c)
@@ -2726,6 +2873,7 @@ def convert_domain_json_to_pict_model(operator_name: str,
         constraints=constraints,
         pict_constraints=pict_constraints,
         dropped_constraints=dropped_constraints,
+        unsolvable_constraints=unsolvable_constraints,
         warnings=warnings,
         operator_name=operator_name,
         token_map=token_map,
@@ -2801,6 +2949,40 @@ def _coerce_value(v: str) -> Any:
     except ValueError:
         return v
 
+
+def collect_unenforced_origins(model, removed_lines) -> Dict[str, str]:
+    """返回「组合期无法保证」的表达式 -> 原因。
+
+    后过滤的判定集 = 全部约束 - 本函数返回的键集合。
+
+    不入集合的三类：
+      relaxed            : 该表达式的任一 PICT 行被松弛移除。**部分松弛也算整条**——
+                           残留行语义已弱于原文，用原文判会大面积误杀（实测 149/149 全灭）。
+      translation_dropped: PICT 无法表达，从未进入模型。
+      （恒真：翻译结果为 0 行，永远成立，没有语义可丢，故不记录。）
+
+    这些约束改由 Z3 保证：correct_case -> correct_operator_param -> solve_z3_constraints
+    拿到的是全量 constraints_in_parameters，失败即丢弃该 case。
+
+    :param model: PictModel（可为 None，表示模型未建立）
+    :param removed_lines: execute_pict 报告的 removed_constraints（PICT 行级）
+    :return: {原始表达式: "relaxed" | "translation_dropped"}
+    """
+    unenforced: Dict[str, str] = {}
+    if model is None:
+        return unenforced
+    removed = set(removed_lines or ())
+    for origin, lines in (getattr(model, "constraint_map", None) or {}).items():
+        if not lines:
+            continue  # 恒真（VACUOUS）：0 行，不判也永远成立
+        if removed and any(line in removed for line in lines):
+            unenforced[origin] = "relaxed"
+    for expr in (getattr(model, "dropped_constraints", None) or ()):
+        unenforced[expr] = "translation_dropped"
+    # 翻译得出来、但 PICT 搜索命中不了的稀疏大析取：不进模型，同样不参与组合期判定
+    for expr in (getattr(model, "unsolvable_constraints", None) or ()):
+        unenforced.setdefault(expr, "pict_unsolvable")
+    return unenforced
 
 def _parse_tsv(text: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     """解析 PICT TSV 输出（跳过 Constraints Warning / Input Error 等非表格行）。"""

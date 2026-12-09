@@ -801,6 +801,57 @@ def _validate_array_lengths(value) -> list[str]:
     return errors
 
 
+def _validate_array_length_exprs(value) -> list[str]:
+    """校验条件长度候选 ``array_length_expr.value`` 的结构。"""
+    errors: list[str] = []
+    for section, param, platform, attributes in _iter_param_attributes(value):
+        field = attributes.get("array_length_expr")
+        if not isinstance(field, dict):
+            continue
+        tokens = field.get("value")
+        path = f"{section}.{param}[{platform}].array_length_expr.value"
+        if not isinstance(tokens, list) or not tokens:
+            errors.append(
+                f"{path} must be a non-empty list of int/axis expressions")
+            continue
+        for idx, token in enumerate(tokens):
+            if isinstance(token, bool) or not isinstance(token, (int, str)):
+                errors.append(
+                    f"{path}[{idx}] must be int or string, got {token!r}")
+            elif isinstance(token, str) and not token.strip():
+                errors.append(f"{path}[{idx}] must not be an empty string")
+    return errors
+
+
+def _validate_value_exprs(value) -> list[str]:
+    """校验通用标量派生字段 ``value_expr`` 的表达式语法。"""
+    errors: list[str] = []
+    _allowed_calls = {"sqrt", "abs"}
+    for section, param, platform, attributes in _iter_param_attributes(value):
+        field = attributes.get("value_expr")
+        if not field or (isinstance(field, str) and field.strip().upper() == "N/A"):
+            continue
+        path = f"{section}.{param}[{platform}].value_expr"
+        expr = field.get("value") if isinstance(field, dict) else field
+        if not isinstance(expr, str) or not expr.strip():
+            errors.append(f"{path} must be a non-empty string expression")
+            continue
+        try:
+            tree = ast.parse(expr, mode="eval")
+        except SyntaxError as exc:
+            errors.append(f"{path} invalid expression: {exc}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if not isinstance(func, ast.Name) or func.id not in _allowed_calls:
+                    errors.append(
+                        f"{path} uses disallowed call in {expr!r}; only "
+                        f"{sorted(_allowed_calls)} are allowed")
+                    break
+    return errors
+
+
 _DYNAMIC_VALUE_RELATION_RE = re.compile(
     r"(?:小于|大于|不超过|不小于|等于|相同|一致|依赖|根据)"
 )
@@ -1076,6 +1127,8 @@ def validate_constraints(value) -> list[str]:
             _validate_product_support_text(value)
             + validate_constraint_semantics(value)
             + array_length_errors
+            + _validate_array_length_exprs(value)
+            + _validate_value_exprs(value)
             + _validate_tensor_format_values(value)
             + _validate_support_descriptions(value)
             + _validate_conditional_shape_constraints(value)
@@ -2434,6 +2487,7 @@ VALUE_CONSTRAINT_GENERATORS = frozenset({
     "within_prefix",
     "lt_scalar",
     "non_negative_monotonic",
+    "capacity_seq",
 })
 
 

@@ -34,11 +34,29 @@ logger = LazyLogger()
 
 
 class PairwiseParamCombinationGenerator:
-    def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, combination_data_save_path=None):
+    def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, combination_data_save_path=None,
+                 combination_strategy: str = "constructive",
+                 constructive_retry_limit: int = 12,
+                 cluster_sample_k: int = 48,
+                 pict_enabled: bool = True,
+                 dim_axes_profile=None, dim_axes_scene=None):
+        """
+        :param combination_strategy: 候选生成策略：constructive（默认，从合法簇元组出发填充）
+            或 backtrack（旧行为，逐属性回溯）；无大析取时自动退回 backtrack。
+        :param constructive_retry_limit: 构造式生成整行重试上限
+        :param cluster_sample_k: 构造式生成每行抽样簇元组个数
+        :param pict_enabled: 是否尝试真实 PICT（False 时直接走 in_process）
+        """
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
+        self.combination_strategy = combination_strategy
+        self.constructive_retry_limit = constructive_retry_limit
+        self.cluster_sample_k = cluster_sample_k
+        self.pict_enabled = pict_enabled
         self.generated_combinations: List[OperatorParameterCombination] | None = None
         self.combination_data_save_path = combination_data_save_path
+        self.dim_axes_profile = dim_axes_profile
+        self.dim_axes_scene = dim_axes_scene
 
     @staticmethod
     def load_config(combination_input_data: Dict) -> GeneratorConfig:
@@ -73,7 +91,10 @@ class PairwiseParamCombinationGenerator:
         t0 = time.perf_counter()
         try:
             with track_block("Parameter info generator"):
-                combination_input_generator = CombinationInputGenerate(operator_rule_data=self.operator_rule_data)
+                combination_input_generator = CombinationInputGenerate(
+                    operator_rule_data=self.operator_rule_data,
+                    dim_axes_profile=self.dim_axes_profile,
+                    dim_axes_scene=self.dim_axes_scene)
                 combination_input_data = combination_input_generator.generate_combination_input_data()
                 param_domain_data_save_path = os.path.join(self.combination_data_save_path,
                                                            f"{self.operator_rule_data.operator_name}_domain_data.json")
@@ -85,7 +106,16 @@ class PairwiseParamCombinationGenerator:
             with track_block("Constraint build"):
                 generator_config = PairwiseParamCombinationGenerator.load_config(
                     combination_input_data=combination_input_data)
-                generator_options = GeneratorOptions()
+                # 候选生成策略由调用入口以参数传入（默认 constructive）。
+                # 仅在「存在支数 >= 20 的大析取」时生效，否则自动退回旧回溯路径。
+                generator_options = GeneratorOptions(
+                    cluster_cache_dir=self.combination_data_save_path,
+                    strategy=self.combination_strategy,
+                    constructive_retry_limit=self.constructive_retry_limit,
+                    cluster_sample_k=self.cluster_sample_k,
+                )
+                logger.info("combination strategy = %s, pict_enabled = %s",
+                            generator_options.strategy, self.pict_enabled)
                 constraint_utils = build_constraint(
                     generator_config.constraints,
                     list(generator_config.parameters.keys()))
@@ -119,6 +149,7 @@ class PairwiseParamCombinationGenerator:
                     domain_data=combination_input_data,
                     model_output_dir=self.combination_data_save_path,
                     pict_timeout=pict_timeout,
+                    use_real_pict=self.pict_enabled,
                 )
                 combination_data_result = gen.generate()
 
@@ -157,6 +188,12 @@ class PairwiseParamCombinationGenerator:
             # M5：引擎标识落盘，回退（in_process_fallback）一眼可见
             "engine": getattr(result, "engine", "in_process_fallback"),
             "pict_failure_category": getattr(result, "pict_failure_category", ""),
+            # 组合期未保证的约束（交 Z3）+ 引擎选择依据，避免「静默豁免」与「黑箱回退」
+            "combination_unenforced": [
+                {"expr": expr, "reason": reason}
+                for expr, reason in (getattr(result, "combination_unenforced", ()) or ())
+            ],
+            "engine_decision": dict(getattr(result, "engine_decision", {}) or {}),
             "cases": cases,
         }
         with open(output_path, "w", encoding="utf-8") as f:
@@ -188,6 +225,24 @@ class PairwiseParamCombinationGenerator:
                 is_operator_param, _ = DataHandleUtil.get_relevant_attribute_value(param_name,
                                                                                    input_attribute.is_operator_param,
                                                                                    "is_operator_param")
+                shape_axes = None
+                shape_axes_attr = getattr(input_attribute, "shape_axes", None)
+                if shape_axes_attr is not None:
+                    shape_axes_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                        param_name, shape_axes_attr, "shape_axes")
+                    if isinstance(shape_axes_value, list) and shape_axes_value:
+                        shape_axes = shape_axes_value
+                # array_length_expr 是静态 array_length 表达不出来时的补充通道：
+                # array_length 已有值时优先静态长度，不再采用条件候选。
+                length_expr = None
+                array_length_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                    param_name, input_attribute.array_length, "array_length")
+                length_expr_attr = getattr(input_attribute, "array_length_expr", None)
+                if not array_length_value and length_expr_attr is not None:
+                    length_expr_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                        param_name, length_expr_attr, "array_length_expr")
+                    if isinstance(length_expr_value, list) and length_expr_value:
+                        length_expr = length_expr_value
                 # 语义修复：range_value 为真 None（token 反解产物）表示该行该参数取
                 # “空”枚举值（如 alltoAllAxesOptional 支持配置空），按缺席处理。
                 # 守卫条件说明：只要 range_value 为真 None 且 PICT 该行判定参数缺席
@@ -205,8 +260,10 @@ class PairwiseParamCombinationGenerator:
                                                                 range_value_profile=case_attribute.get(
                                                                     ParameterAttribute.RANGE_VALUE),
                                                                 length=case_attribute.get(ParameterAttribute.LENGTH),
+                                                                length_expr=length_expr,
                                                                 is_present=is_present_value,
-                                                                is_operator_param=is_operator_param)
+                                                                is_operator_param=is_operator_param,
+                                                                shape_axes=shape_axes)
                 if param_type in ParamModelConfig.TENSOR_ATK_TYPE:
                     shape_property = ParameterShapeProperty(dim_count=case_attribute.get(ParameterAttribute.DIMENSION),
                                                             dim_value_profile=case_attribute.get(
