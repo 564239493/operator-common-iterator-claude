@@ -392,7 +392,8 @@ def _channels(node: ast.AST, names: Set[str]) -> Set[Tuple[str, str]]:
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "len" \
                 and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in names:
             out.add((n.args[0].id, CHANNEL_LENGTH))
-        elif isinstance(n, ast.Name) and n.id in names and n.id not in attr_bases:
+        elif isinstance(n, ast.Name) and n.id in names and n.id not in attr_bases \
+                and id(n) not in len_args:
             out.add((n.id, CHANNEL_VALUE))
     return out
 

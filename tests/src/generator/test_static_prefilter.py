@@ -3,6 +3,7 @@
 
 运行：.venv/Scripts/python.exe -m pytest tests/src/generator/test_static_prefilter.py --basetemp=.tmp_pytest/p1
 """
+import ast
 from types import SimpleNamespace
 
 import pytest
@@ -60,6 +61,32 @@ def test_list_length_and_bare_scalar_arithmetic():
                   ["len(lst) == 5", "n.range_value == 20"])
     assert result.static_exprs == []
     assert _reasons(result) == {"len(lst) == 5": sp.REASON_NON_SEED, "n.range_value == 20": sp.REASON_SEED_SELF}
+
+
+def test_len_of_a_list_does_not_make_its_value_a_drop_candidate():
+    """``len(x) == 2`` 只引用 x 的长度，不应把 x 的取值初值列为可丢候选。
+
+    修复前 ``_channels`` 把 ``len(x)`` 里的裸名 x 也记成取值引用，长度初值冲突时取值初值被连带丢弃；
+    取值失去锚点后求解器随意取值（aclnnExpand 的 size 被解到 65535）。
+    """
+    cases = {"size": _case("size", "attrs", "int64", value=128, length=1), "out": _case("out", shape=[128, 1])}
+    statics = ["size.range_value[0] == 128", "len(size) == 1"]
+    result = _run(cases, ["len(size) == 2"], statics, outputs={"out"})
+    assert result.static_exprs == ["size.range_value[0] == 128"]       # 只有长度初值被丢
+    assert _reasons(result) == {"len(size) == 1": sp.REASON_NON_SEED}
+
+
+def test_a_name_used_as_a_value_stays_a_value_reference_next_to_len():
+    """``len(n) == 0 and n > 3`` 里 n 既数长度又当数值用，取值引用必须保留。"""
+    # 直接验证引用解析：n 同时出现在 len() 和数值比较里，两个通道都要在
+    tree = ast.parse("len(n) == 4 and n > 3", mode="eval")
+    assert sp._channels(tree.body, {"n"}) == {("n", sp.CHANNEL_LENGTH), ("n", sp.CHANNEL_VALUE)}
+    # 只出现在 len() 里时，只剩长度通道
+    tree = ast.parse("len(n) == 4", mode="eval")
+    assert sp._channels(tree.body, {"n"}) == {("n", sp.CHANNEL_LENGTH)}
+    # 属性主体不算取值：len(x.shape) 只引用 x 的形状与维度数
+    tree = ast.parse("len(x.shape) == 3", mode="eval")
+    assert sp._channels(tree.body, {"x"}) == {("x", sp.CHANNEL_SHAPE), ("x", sp.CHANNEL_RANK)}
 
 
 def test_dtype_literals_are_normalized_and_dtype_statics_are_never_dropped():
