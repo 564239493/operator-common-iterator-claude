@@ -150,6 +150,7 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
     except Exception as dim_axes_err:
         logger.error("dim_axes config rejected: %s", dim_axes_err)
         raise
+    GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT = dim_axes_scene is not None
 
     effective_operator_constraint_data = DataHandleUtil.select_effective_parameters(operator_constraint_data,
                                                                                     target_platform=platform)

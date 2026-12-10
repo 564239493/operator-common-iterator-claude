@@ -161,8 +161,12 @@ HTML `<table>`、`rowspan/colspan`、`<br>` 单元格都要读取；先还原表
 5. “某场景必须传入”的 optional 参数仍保持 `is_optional=true`，再用
    `presence_dependency` 表达条件必传。
 
-当前 schema 没有 `default` 字段。默认值必须保留在 description 和相关字段的
-`src_text` 中，不得新增 schema 字段。
+`default_value` 字段（每个可选标量参数必须填）：对**可选的非张量标量参数**（int/float/bool，必要时 string；layout/format 等结构字符串除外），必须给出默认值并写入 `default_value.value`：
+- 文档写明“默认值 X” → 用 X；
+- 文档未写默认值 → 取算子**调用示例**里该参数实参的值（如示例传 `max_seqlen_q=Q_S` 则填示例实参；示例中未出现该参数视为不传，可留空 `N/A`）；
+- 来源原文写入 `default_value.src_text`。
+- **张量**可选参数不需要 `default_value`（缺席即 None，由 `is_optional` 表达）。
+- 该默认值用于生成阶段：即使该可选标量“选择不传”，也会把默认值显式写入用例，避免下游把缺席当成 None（int/bool/float 标量不允许 None）。
 
 ### 4.4 建立场景矩阵
 
@@ -328,8 +332,7 @@ torch_npu 原型中的每个真实输入参数以及原型/返回段定义的每
    `[1,2,4,8,16,32,64,128]`，避免幂函数和非线性表达式。
 5. “仅支持默认值 D”是固定合法值，写 enum `[D]`；“预留 Tensor，仅支持默认 None”
    是 presence，不把 None 塞进 Tensor 的 `allowed_range_value`。
-6. 只有默认值、没有合法域时，`allowed_range_value.value=[]`；把默认值原文保留在
-   description/src_text。默认值不是合法域，不得把它写成单元素 enum。
+6. 只有默认值、没有合法域时，`allowed_range_value.value=[]`；默认值不是合法域，不得把它写成单元素 enum。**可选标量把默认值 D 写入 `default_value.value`（见 §4.3），原文保留到 `default_value.src_text`。**
 7. “默认 D”与“仅支持 X”冲突时，不把 D 和 X 无脑合并。按 §11 处理；通常以更强的
    “仅支持 X”作为可执行域，并保留默认值冲突。
 8. `2^63-1` 是数学写法，不可按 Python XOR 求值。结构化候选中规范为

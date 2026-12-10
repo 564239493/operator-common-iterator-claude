@@ -159,7 +159,11 @@ class CaseGenerate:
                     else:
                         parts.append("")
                 row_layout = "_".join(parts) if len(parts) > 1 else parts[0]
-            resolver.begin_case(case_index, row_layout)
+            case_params = {
+                name: getattr(prop, "range_value_profile", None)
+                for name, prop in param_combination.items()
+            }
+            resolver.begin_case(case_index, row_layout, case_params=case_params)
         for param_name, param_attributes in param_combination.items():
             if getattr(param_attributes, "is_present", True) is False:
                 logger.debug(

@@ -939,7 +939,7 @@ def _element_count_ok(p) -> bool:
     product = 1
     for dim in p._shape:
         product *= dim
-    return product <= ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT
+    return GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT or product <= ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT
 
 
 def _const_index(node: ast.AST, param: str) -> Optional[int]:
