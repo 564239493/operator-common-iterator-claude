@@ -209,6 +209,45 @@ class AxisSpec:
 
 
 @dataclass
+class ShapeVariant:
+    """按"额外 shape-defining 参数"（如 quant_mode）覆盖部分张量轴序的变体。
+
+    在 ``layouts`` 基础形状之上叠加：``when`` 用参数取值匹配（``"*"`` 通配表示
+    "与某参数无关"），``tensors`` 只列出需要覆盖的张量轴序，其余沿用 ``layouts``。
+    多个变体命中时按 specificity（非通配键数量）取胜，同优先级歧义 fail-closed。
+    """
+
+    when: Dict[str, Any] = field(default_factory=dict)
+    tensors: Dict[str, List[Any]] = field(default_factory=dict)
+
+    @staticmethod
+    def _value_equal(expected: Any, actual: Any) -> bool:
+        if isinstance(expected, list):
+            return any(ShapeVariant._value_equal(item, actual) for item in expected)
+        if expected == "*":
+            return True
+        if expected == actual:
+            return True
+        return str(expected) == str(actual)
+
+    def matches(self, case_params: Dict[str, Any]) -> bool:
+        for key, expected in self.when.items():
+            if isinstance(expected, str) and expected == "*":
+                continue
+            if key not in case_params:
+                return False
+            if not self._value_equal(expected, case_params[key]):
+                return False
+        return True
+
+    def specificity(self) -> int:
+        return sum(
+            0 if (isinstance(v, str) and v == "*") else 1
+            for v in self.when.values()
+        )
+
+
+@dataclass
 class SceneSpec:
     name: str
     layout_param: Optional[str]
@@ -223,6 +262,10 @@ class SceneSpec:
     # 需要从 axis_values 提升为 TTK CSV ``attributes`` 的轴名清单（用于把
     # 场景派生的 Smax 等边界值交给 csv-plugin 消费，如非等分 cu_seqlens）。
     csv_attr_axes: List[str] = field(default_factory=list)
+    # 额外参与 shape 决定的参数名（如 quant_mode）。为空时等价纯 layouts 场景。
+    shape_key_params: List[str] = field(default_factory=list)
+    # 在 layouts 基础形状之上按额外参数覆盖部分张量的变体（向后兼容：空=旧行为）。
+    shape_variants: List[ShapeVariant] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
     @property
@@ -244,11 +287,19 @@ class SceneSpec:
         return names
 
     def rank_options(self, param_name: str) -> List[int]:
+        names = {param_name, self.layout_tensor_key(param_name)}
         ranks = {
-            len(orders[param_name])
+            len(orders[name])
             for orders in self.layouts.values()
-            if param_name in orders
+            for name in names
+            if name in orders
         }
+        # 额外的 shape_variants 可能给出不同秩（如 HIF8 descale 为 [1]），
+        # 必须纳入枚举，否则组合层不会生成该秩的取值行。
+        for variant in self.shape_variants:
+            for name, tokens in variant.tensors.items():
+                if name in names:
+                    ranks.add(len(tokens))
         return sorted(ranks)
 
     def required_cases(self) -> int:
@@ -280,6 +331,50 @@ class SceneSpec:
             used.add(name)
             stack.extend(self.axes[name].depends_on)
         cached[layout] = used
+        return used
+
+    def match_variant(self, case_params: Optional[Dict[str, Any]]) -> Optional[ShapeVariant]:
+        """按本用例参数取值匹配 shape 变体；无变体/无命中返回 None。"""
+        if not self.shape_variants:
+            return None
+        params = case_params or {}
+        matched = [v for v in self.shape_variants if v.matches(params)]
+        if not matched:
+            return None
+        best = max(v.specificity() for v in matched)
+        top = [v for v in matched if v.specificity() == best]
+        if len(top) > 1:
+            raise DimAxesError(
+                f"场景 {self.name} 命中多个同优先级 shape_variants"
+                f"（specificity={best}）: {[v.when for v in top]}"
+            )
+        return top[0]
+
+    def tensor_orders_for(self, layout: str,
+                          variant: Optional[ShapeVariant]) -> Dict[str, List[Any]]:
+        """layouts 基础轴序 + 变体按张量覆盖后的最终轴序。"""
+        orders = dict(self.layouts.get(layout, {}))
+        if variant is not None:
+            for tensor_name, tokens in variant.tensors.items():
+                orders[tensor_name] = tokens
+        return orders
+
+    def used_axes_for(self, layout: str,
+                      variant: Optional[ShapeVariant]) -> set[str]:
+        """layouts+变体最终轴序引用到的轴及其派生依赖。"""
+        orders = self.tensor_orders_for(layout, variant)
+        used: set[str] = set()
+        stack: List[str] = []
+        for tokens in orders.values():
+            for token in tokens:
+                if isinstance(token, str):
+                    stack.append(token)
+        while stack:
+            name = stack.pop()
+            if name in used or name not in self.axes:
+                continue
+            used.add(name)
+            stack.extend(self.axes[name].depends_on)
         return used
 
     def topological_axes(self) -> List[str]:
@@ -370,6 +465,12 @@ class SceneSpec:
             )
         return self.layout_names[case_index % len(self.layout_names)]
 
+    def _all_order_maps(self) -> List[Dict[str, List[Any]]]:
+        maps: List[Dict[str, List[Any]]] = list(self.layouts.values())
+        for variant in self.shape_variants:
+            maps.append(variant.tensors)
+        return maps
+
     def layout_tensor_key(self, param_name: str) -> str:
         """Map an ACLNN param name to the layout tensor key used in this scene.
 
@@ -378,13 +479,13 @@ class SceneSpec:
         (``blockTableOptional``). Match the base name so optional tensors present in
         a case can also be planned, instead of failing "layout does not cover".
         """
-        for orders in self.layouts.values():
+        for orders in self._all_order_maps():
             if param_name in orders:
                 return param_name
         for suffix in ("Optional", "optional"):
             if param_name.endswith(suffix):
                 base = param_name[: -len(suffix)]
-                for orders in self.layouts.values():
+                for orders in self._all_order_maps():
                     if base in orders:
                         return base
         return param_name
@@ -415,8 +516,10 @@ class SceneSpec:
                 record(token)
         return shape, used
 
-    def build_tensor_shape(self, layout: str, param_name: str, axis_values: Dict[str, int]):
-        orders = self.layouts[layout]
+    def build_tensor_shape(self, layout: str, param_name: str,
+                           axis_values: Dict[str, int],
+                           variant: Optional[ShapeVariant] = None):
+        orders = self.tensor_orders_for(layout, variant)
         key = self.layout_tensor_key(param_name)
         if key not in orders:
             raise DimAxesError(
@@ -455,7 +558,8 @@ class SceneSpec:
             self._base_axes(dep, sink)
 
     def enforce_element_limit(self, layout: str, values: Dict[str, int],
-                              limit: int = ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT
+                              limit: int = ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT,
+                              variant: Optional[ShapeVariant] = None
                               ) -> Dict[str, int]:
         """校验每个张量元素总数 < limit，超限直接报错。
 
@@ -465,7 +569,7 @@ class SceneSpec:
         """
         worst_tensor = None
         worst_product = 0
-        for param_name, tokens in self.layouts[layout].items():
+        for param_name, tokens in self.tensor_orders_for(layout, variant).items():
             product = 1
             for token in tokens:
                 product *= int(token) if _is_int(token) else int(values[token])
@@ -759,7 +863,8 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
     if not isinstance(scene_raw, dict):
         errors.append(f"{where}: scene 必须是对象")
         return None
-    allowed = {"layout_param", "layout_params", "layout_pick", "axis_pick", "axes", "layouts", "asserts", "csv_attr_axes"}
+    allowed = {"layout_param", "layout_params", "layout_pick", "axis_pick", "axes",
+               "layouts", "asserts", "csv_attr_axes", "shape_key_params", "shape_variants"}
     unknown = set(scene_raw) - allowed
     if unknown:
         errors.append(f"{where}: scene 含未知字段 {sorted(unknown)}")
@@ -844,6 +949,64 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
                 else:
                     csv_attr_axes.append(item.strip())
 
+    shape_key_params_raw = scene_raw.get("shape_key_params", [])
+    shape_key_params: List[str] = []
+    if shape_key_params_raw:
+        if (not isinstance(shape_key_params_raw, list)
+                or any(not isinstance(item, str) or not item.strip()
+                       for item in shape_key_params_raw)):
+            errors.append(f"{where}.shape_key_params 必须是非空字符串列表")
+        else:
+            shape_key_params = [item.strip() for item in shape_key_params_raw]
+
+    shape_variants_raw = scene_raw.get("shape_variants", [])
+    shape_variants: List[ShapeVariant] = []
+    if shape_variants_raw:
+        if not isinstance(shape_variants_raw, list):
+            errors.append(f"{where}.shape_variants 必须是列表")
+        else:
+            defined_axes = set(axes.keys())
+            for idx, variant_raw in enumerate(shape_variants_raw):
+                vwhere = f"{where}.shape_variants[{idx}]"
+                if not isinstance(variant_raw, dict):
+                    errors.append(f"{vwhere}: 变体必须是对象")
+                    continue
+                unknown = set(variant_raw) - {"when", "tensors"}
+                if unknown:
+                    errors.append(f"{vwhere}: 含未知字段 {sorted(unknown)}")
+                    continue
+                when_raw = variant_raw.get("when", {})
+                if not isinstance(when_raw, dict):
+                    errors.append(f"{vwhere}.when 必须是对象")
+                    when_raw = {}
+                when: Dict[str, Any] = {}
+                for key, expected in when_raw.items():
+                    if not isinstance(key, str) or not key.strip():
+                        errors.append(f"{vwhere}.when: 参数名必须是非空字符串")
+                        continue
+                    if isinstance(expected, (dict, set)):
+                        errors.append(f"{vwhere}.when[{key}]: 取值只能是标量/列表/'*'")
+                        continue
+                    when[key.strip()] = expected
+                tensors_raw = variant_raw.get("tensors")
+                if not isinstance(tensors_raw, dict) or not tensors_raw:
+                    errors.append(f"{vwhere}.tensors 必须是非空对象")
+                    continue
+                tensors: Dict[str, List[Any]] = {}
+                for tensor_name, tokens_raw in tensors_raw.items():
+                    if not isinstance(tensor_name, str) or not tensor_name.strip():
+                        errors.append(f"{vwhere}.tensors: 张量名必须是非空字符串")
+                        continue
+                    tokens = _as_token_list(
+                        tokens_raw, f"{vwhere}.tensors[{tensor_name}]", errors)
+                    for token in tokens:
+                        if isinstance(token, str) and token not in defined_axes:
+                            errors.append(
+                                f"{vwhere}.tensors[{tensor_name}]: 引用未定义轴 {token!r}")
+                    tensors[tensor_name] = tokens
+                if tensors:
+                    shape_variants.append(ShapeVariant(when=when, tensors=tensors))
+
     layouts_raw = scene_raw.get("layouts")
     if not isinstance(layouts_raw, dict) or not layouts_raw:
         errors.append(f"{where}.layouts 必须是非空对象")
@@ -895,13 +1058,15 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
         layout_params=layout_params,
         asserts=asserts,
         csv_attr_axes=csv_attr_axes,
+        shape_key_params=shape_key_params,
+        shape_variants=shape_variants,
     )
 
 
 def validate_config(config: DimAxesConfig) -> List[str]:
     errors: List[str] = list(config.errors)
-    if config.version != 7:
-        errors.append(f"version 必须为 7，当前 {config.version!r}")
+    if config.version not in (7, 8):
+        errors.append(f"version 必须为 7 或 8，当前 {config.version!r}")
     if not config.profiles:
         errors.append("profiles 不能为空")
     seen_ids: set[str] = set()

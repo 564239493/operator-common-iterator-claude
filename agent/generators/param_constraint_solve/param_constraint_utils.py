@@ -20,7 +20,7 @@ from agent.generators.common_utils.common_dispatcher import CommonDispatcher
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.common_utils.logger_util import LazyLogger
-from agent.generators.data_definition.constants import ParamModelConfig, DataMatchMap
+from agent.generators.data_definition.constants import GlobalConfig, ParamModelConfig, DataMatchMap
 from agent.generators.data_definition.param_models_def import ParameterPropertyData, ParamRangeValueType, \
     ParamShapeRoleRules
 from agent.generators.operator_param_combine.combination_result_generator.constraint.remover import \
@@ -1509,6 +1509,10 @@ class ParamConstraintUtils(CommonDispatcher):
         每个 tensor 只写一条 all(...)、不按维拆开：按维拆开在高维算子上条件数太多，会明显拖慢求解。
         """
         cap = ParamModelConfig.TENSOR_SHAPE_MAX_VALUE
+        if GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+            # dim_axes 命中算子：张量维由场景决定，可合法超过 65535（如 Q_T=B*Q_S）。
+            # 跳过每维 65535 兜底，避免与场景固定维（perm_domain）冲突导致 unsat。
+            return
         constraint_exprs.extend(
             f"all(d <= {cap} for d in {name}.shape)"
             for name, var in builder.var_map.items()
@@ -1954,7 +1958,7 @@ class ParamConstraintUtils(CommonDispatcher):
                     f"Post-check tensor elements skipped (fail-open), param name : '{param_name}', "
                     f"shape : {case_param_shape}, err msg : '{str(e)}'")
                 continue
-            if product > element_limit:
+            if not GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT and product > element_limit:
                 logger.error(
                     f"Post-check tensor elements exceeded limit, operator name : '{self.operator_name}', "
                     f"param name : '{param_name}', shape : {case_param_shape}, "

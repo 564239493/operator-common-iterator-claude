@@ -1864,8 +1864,14 @@ def _main() -> int:
         ttk_output = output_dir / "cases_ttk.csv"
         tensor_order = _ordered_input_tensor_names(constraints)
         ttk_temporary = ttk_output.with_name(f".{ttk_output.name}.tmp")
+        attr_axes = _dim_axes_attr_axes(
+            str(constraints.get("operator_name", "")),
+            dim_axes_scenes,
+            args.dim_axes_config,
+        )
         conversion = convert_file(
             cases_json_path, ttk_temporary, selected_platform, tensor_order,
+            attr_axes=attr_axes,
         )
         conversion_failures = [
             entry for entry in conversion["audit"] if entry["issues"]
