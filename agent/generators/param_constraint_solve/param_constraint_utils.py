@@ -2191,4 +2191,9 @@ class ParamConstraintUtils(CommonDispatcher):
                     f"Post-check relation violated, operator name : "
                     f"'{self.operator_name}', expr : '{relation.expr}', err : '{err}'")
                 return False
+            if ok is None:
+                # 求值失败的约束这条复核没有查到，留一行日志便于事后追查
+                logger.warning(
+                    f"Post-check relation eval skipped (fail-open), operator name : "
+                    f"'{self.operator_name}', expr : '{relation.expr}', err : '{err}'")
         return True
