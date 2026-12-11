@@ -20,6 +20,8 @@ from agent.generators.operator_param_combine.generate_combination_input.combinat
 
 logger = LazyLogger()
 
+_NO_DEFAULT = object()
+
 
 class CombinationInputDataModel(BaseModel):
     dtype: List[str]
@@ -32,12 +34,15 @@ class CombinationInputDataModel(BaseModel):
 
 
 class CombinationInputGenerate:
-    def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, json_save_path: str = None):
+    def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, json_save_path: str = None,
+                 dim_axes_profile=None, dim_axes_scene=None):
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
         self.choose_dtype_map_combination = None
         self.choose_format_map_combination = None
         self.json_save_path = json_save_path
+        self.dim_axes_profile = dim_axes_profile
+        self.dim_axes_scene = dim_axes_scene
         self.constraint_generate = CombinationConstraintGenerate(operator_rule_data)
 
     @staticmethod
@@ -115,7 +120,9 @@ class CombinationInputGenerate:
         length_value, _ = DataHandleUtil.get_relevant_attribute_value(param_name, param_attribute.array_length,
                                                                       "array_length")
         if length_value is None:
-            return None
+            logger.warning(f"param '{param_name}' array_length empty, use default length "
+                           f"'{ParamModelConfig.DEFAULT_LIST_LENGTH}'")
+            return [ParamModelConfig.DEFAULT_LIST_LENGTH]
         length_valid_data = set()
         for length in length_value:
             if isinstance(length, list) and len(length) < 2:
@@ -131,7 +138,7 @@ class CombinationInputGenerate:
             else:
                 logger.warning(f"Array length data invalid, length should be list or int : '{length}'")
         length_valid_data = list(length_valid_data)
-        if length_valid_data is None:
+        if length_valid_data is None or len(length_valid_data) == 0:
             logger.warning(
                 f"Generate parameter length, param name : '{param_name}', length value is None, "
                 f"use default length: '{ParamModelConfig.DEFAULT_LIST_LENGTH}'")
@@ -172,7 +179,10 @@ class CombinationInputGenerate:
         logger.debug(
             f"Start generate parameter shape property, "
             f"operator name : '{self.operator_rule_data.operator_name}', param name : '{param_name}'")
-        shape_value_profile = ParamModelConfig.DIM_VALUE_PROFILE_LIST
+        if self.dim_axes_profile is not None and self.dim_axes_scene is not None:
+            shape_value_profile = ["Profile"]
+        else:
+            shape_value_profile = ParamModelConfig.DIM_VALUE_PROFILE_LIST
         logger.debug(
             f"End generate parameter shape property, operator name : '{self.operator_rule_data.operator_name}', "
             f"param name : '{param_name}', shape property : '{shape_value_profile}'")
@@ -408,6 +418,22 @@ class CombinationInputGenerate:
             f"param name : '{param_name}', is optional : '{is_optional_set}', is present set : '{is_present_set}'")
         return is_present_set
 
+    def _resolve_scalar_default(self, param_name, input_attribute, range_value_profile):
+        """解析可选标量默认值：优先 constraints.default_value 字段，其次 allowed_range 单值回退。"""
+        raw = getattr(input_attribute, "default_value", None)
+        if raw is not None:
+            try:
+                val, _ = DataHandleUtil.get_relevant_attribute_value(param_name, raw, "default_value")
+            except Exception:
+                val = None
+            if not (val is None or val == "" or val == "N/A" or val == [] or val == {}):
+                return val
+        if isinstance(range_value_profile, list) and len(range_value_profile) == 1:
+            only = range_value_profile[0]
+            if only is not None:
+                return only
+        return _NO_DEFAULT
+
     def generate_combination_input_data(self):
         """
         获取组合覆盖算法需要输入数据
@@ -430,6 +456,34 @@ class CombinationInputGenerate:
             param_type_dict[param_name] = param_type
             range_value_profile = self.generate_range_value_property(param_name, param_type, param_dtype)
 
+            if (self.dim_axes_scene is not None
+                    and self.dim_axes_scene.layout_param
+                    and param_name == self.dim_axes_scene.layout_param):
+                allowed_layouts = [
+                    value for value in (range_value_profile or [])
+                    if value in self.dim_axes_scene.layouts
+                ]
+                if not allowed_layouts:
+                    allowed_layouts = list(self.dim_axes_scene.layouts.keys())
+                range_value_profile = allowed_layouts
+
+            # 可选标量默认值：即使选择"不传"也强制以默认值写入用例（避免下游把缺席当 None）。
+            is_optional_val, _ = DataHandleUtil.get_relevant_attribute_value(
+                param_name, input_attribute.is_optional, "is_optional")
+            is_scalar_param = param_type not in ParamModelConfig.TENSOR_ATK_TYPE
+            default_value = self._resolve_scalar_default(param_name, input_attribute, range_value_profile)
+            force_default_present = False
+            if bool(is_optional_val) and is_scalar_param and default_value is not _NO_DEFAULT:
+                dtype_head = param_dtype[0] if isinstance(param_dtype, list) and param_dtype else param_dtype
+                dtype_norm = DataHandleUtil.data_dtype_map(param_type, dtype_head) if dtype_head else None
+                if dtype_norm not in ParamModelConfig.STRING_DTYPE:
+                    range_value_profile = [default_value]
+                    force_default_present = True
+            # layout/格式等结构性 string 参数必须始终携带（否则用例缺 layout、shape/约束对不上），
+            # 仅强制 present、不改其取值域。
+            force_structure_present = is_scalar_param and ("layout" in param_name.lower())
+            force_present = force_default_present or force_structure_present
+
             is_range_value_all_none = len(range_value_profile) > 0 and all(x is None for x in range_value_profile)
 
             # 如果某个参数可取值范围只有None，则该参数不参与组合以及后续用例生成，即生成的用例中没有该参数
@@ -439,7 +493,7 @@ class CombinationInputGenerate:
                     f"param : '{param_name}', range value only has None")
                 continue
 
-            is_present = self.generate_is_present_property(param_name)
+            is_present = [True] if force_present else self.generate_is_present_property(param_name)
             if is_present is None:
                 continue
             input_data = CombinationInputDataModel(dtype=param_dtype, range_value=range_value_profile,
@@ -451,7 +505,11 @@ class CombinationInputGenerate:
             if range_value_expr is not None:
                 valid_expr_list.append(range_value_expr)
             if param_type in ParamModelConfig.TENSOR_ATK_TYPE:
-                dimension = self.generate_dimension_property(param_name)
+                if self.dim_axes_scene is not None:
+                    rank_options = self.dim_axes_scene.rank_options(param_name)
+                    dimension = rank_options or self.generate_dimension_property(param_name)
+                else:
+                    dimension = self.generate_dimension_property(param_name)
                 if dimension is not None:
                     input_data.dimension = dimension
                 shape_property = self.generate_shape_property(param_name)
@@ -471,13 +529,13 @@ class CombinationInputGenerate:
             self.constraint_generate.check_constraint_expr(parameters=parameters, param_type_dict=param_type_dict))
         dtype_support_constraint, dtype_relation_param = self.constraint_generate.solve_dtype_support_description()
         format_support_constraint, format_relation_param = self.constraint_generate.solve_format_support_map()
-        if dtype_support_constraint is not None:
+        if dtype_support_constraint:
             valid_expr_list.append(dtype_support_constraint)
             dtype_constraint_in_param = InterParamConstraint(expr_type=InterConstraintsRuleType.TYPE_DEPENDENCY.value,
                                                              expr=dtype_support_constraint,
                                                              relation_params=dtype_relation_param)
             self.operator_rule_data.constraints_in_parameters.append(dtype_constraint_in_param)
-        if format_support_constraint is not None:
+        if format_support_constraint:
             valid_expr_list.append(format_support_constraint)
             format_constraint_in_param = InterParamConstraint(expr_type=InterConstraintsRuleType.FORMAT_EQUALITY.value,
                                                               expr=format_support_constraint,

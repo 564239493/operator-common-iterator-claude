@@ -179,19 +179,36 @@ python scripts/validate_artifacts.py constraints <constraints.json>
 | `array_length` | 是 | `ValueWithSrcText` 或 `str "N/A"` | 数组参数：单一区间用 `value=[min, max]` / `[len, len]`；多个可选区间用 `value=[[min1,max1],[min2,max2]]`；标量或无明确长度约束用 `value=[]` |
 | `array_length.type` | 否 | `str` 或 `null` | 固定长度 → `"range"`；离散枚举 → `"enum"`；不适用 → `null` |
 | `array_length.src_text` | 是 | `str` | 摘录原文（如 `"长度为2"`） |
+| `array_length_expr` | 否 | `ValueWithSrcText` 或 `"N/A"` | 文档用符号/关系表达容器长度、静态 `array_length` 表达不出来时填写：`value` 为候选列表（整数、场景轴表达式如 `"B"`/`">B"`/`"B + 1"`，或参数锚点如 `"query.shape[0]"`/`">query.shape[0]"`）；`src_text` 摘录原文；`type="enum"`。此时 `array_length.value` 仍写 `[]` |
 
 `array_length.value` 的强制规则：
 
 - `array_length` 必须始终为对象，禁止写 `"N/A"` 或 JSON `null`。
 - `value` **禁止为 JSON `null`**；标量、不适用或没有明确长度约束时必须写 `[]`。
 - 原文给出由“或 / 或者 / 或是”连接的多个闭区间时，必须逐区间保留，禁止合并成覆盖范围。
-- 例如原文 `"tensorList长度支持[1, 128]或者[1, 1024]"` 必须提取为：
+-   例如原文 `"tensorList长度支持[1, 128]或者[1, 1024]"` 必须提取为：
   `{"value": [[1, 128], [1, 1024]], "src_text": "tensorList长度支持[1, 128]或者[1, 1024]", "type": "range"}`；
   禁止错误合并为 `[1, 1024]`。
+
+**`array_length_expr`（条件长度）**：长度列/正文写成 `（1）或（B）或（>B）`、
+`[B, >B]` 这类无法用静态整数/区间表达的候选时：
+
+- 每个候选转 token：`1` → `1`，`B` → `"B"`，`>B` → `">B"`（严格大于取 B+1 代表值）。
+- 场景指令 / `dim_axes` 给出轴名时用轴名（如 `"B"`、`"B + 1"`）；没有场景轴时用
+  参数锚点（如 `"query.shape[0]"`、`">query.shape[0]"`），锚点参数必须在该文档
+  `inputs` 中存在且语义就是 batch 等目标维。
+- `array_length.value` 保持 `[]`，避免静态默认 1 覆盖条件候选；两者都填时以
+  `array_length` 静态值为准。
+- 本字段只是生成期长度偏好，不是求解表达式；`expr` 中仍禁止写 `.array_length`。
 | `dtype.value` | 是 | `List[str]` | 支持的 dtype 字符串（见 `knowledge/aclnn/common/platform_dtype.md` §dtype）；标量参数允许填写其自身类型字符串（如 `"bool"`、`"char"`、`"int"`）；不适用 → `[]` |
 | `dtype.src_text` | 是 | `str` | 摘录原文 |
 | `dimensions.value` | 是 | `List[int]` 或 `[]` | **合法 rank 的显式枚举**：列表中的每个整数都是一个真实可选 rank，不表示区间；如 `[1, 2, 3]` 表示支持 1～3 维，`[1, 3]` 表示只支持 1 维或 3 维；固定 3 维写 `[3]`；不适用 → `[]` |
 | `dimensions.src_text` | 是 | `str` | 摘录原文（如 `"2-3"`、`"2维"`） |
+| `shape_axes` | 否 | `ValueWithSrcText` 或 `"N/A"` | 仅当场景指令要求为**未在 dim_axes 布局中列出**的 Tensor 指定轴序时填写：`value` 为按物理轴序排列的 token 列表（字符串=场景轴名，如 `B`/`S`/`S_k`/`N`/`D`/`ROPE_D`；整数=常量维）；不适用 → `"N/A"` |
+
+**`shape_axes`（dim_axes 未列张量的轴序）**：当场景指令给出 dim_axes 场景轴名与"已由 layouts 覆盖的张量"清单时，对文档给出 shape 轴但未被覆盖的 Tensor（如 `learnableSink=(Q_N)`、`pseShift`、左padding、公共前缀），必须额外填写 `shape_axes.value`：用场景轴名/整数常量按物理轴序表达（`learnableSink`→`["N"]`、`queryPaddingSize`→`[1]`、`pseShift`→`["B","N","S","S_k"]`）。`dimensions` 仍按 rank 枚举填写；不得为这些张量改 dim_axes 布局，也不得一律强制置空。
+
+**dim_axes 优先与只收窄**：当场景指令声明了 dim_axes 场景（给出轴名/覆盖张量）时，以 dim_axes 定义的张量形状为权威。文档约束与之冲突时：①不得删除或放宽文档约束；②不得新增文档不存在的约束；③只允许把相关**离散参数取值域**收窄为与 dim_axes 固定形状可满足的子集（例：本场景 attenMask 固定 2048×2048，则 `sparseMode` 去掉需要完整 S×S mask 的 0/1 模式）。若文档约束比 dim_axes 更严（如需某张量维度为常量），应从 dim_axes 侧收窄轴值/布局，不得放宽文档；仍不可满足则明确报告冲突，禁止臆造或扩大。
 
 **rank 只给下界时的补齐规则**（防 range() 量词无上界导致求解变慢/超时）：
 
@@ -286,6 +303,7 @@ python scripts/validate_artifacts.py constraints <constraints.json>
 - 与 Tensor 参数同规则：文档"数据类型"列给出该数组参数的元素 dtype 时，**逐字**提取写入 `dtype.value`，`src_text` 摘录该列原文。例：列写 `INT64` → `dtype.value=["INT64"]`；列写 `INT32` → `dtype.value=["INT32"]`；列写多个候选（如 `INT32/INT64`）→ `dtype.value=["INT32","INT64"]`。**不得**再一律改写成 `["int"]`，也不得做数值宽度换算（`INT64` 不得写成 `int` / `int64`）。
 - 列值形态照抄，不做语义改写：即使该列给的是张量 dtype 候选（如 `FLOAT16`/`BFLOAT16`），也按列原文提取，不在提取期替文档做"这是关联张量 dtype"的判断。仅在该列**缺失、为空、为 `-` / `N/A`，或列值仅为容器类型名**（`aclIntArray` / `aclIntArray*` 等，未给出元素数据类型）时，才按上方"类型回填规则"回落：`aclIntArray` → `["INT64"]`、`aclFloatArray` → `["float"]`、`aclBoolArray` → `["bool"]`；回落不伪造 `dtype.src_text`（例外：aclIntArray 可摘示例中 `aclCreateIntArray` 构造行，见回填规则）。
 - 列值只用于 `dtype.value`，**不**写进 `allowed_range_value`（`aclIntArray` 的取值域是数组值本身，如 `[-2,-1]`，见 `knowledge/aclnn/common/allowed_range.md` §aclIntArray特殊取值）。
+- **非张量参数的建议取值范围**：非张量参数（`aclScalar` / `aclIntArray` / 整型 / 浮点）在文档里没给取值范围（或只给单边不等式）时，如果必载清单含 `non_tensor_fallback_range`，就按 `knowledge/aclnn/reference/non_tensor_fallback_range.md` 判断它属于哪一类（看「描述」「使用说明」，不拘泥参数名），对上了就写 `{"value": [[lo, hi]], "type": "range", "src_text": "fallback_range:<类id> <类名>"}`。以下情况不写：文档已有上下限、枚举或固定值；上界依赖其他参数；文档建议传入 2147483647 这类值表示“不限制”的参数；由多个值拼接组成的参数；由框架传入的参数。`src_text` 必须以 `fallback_range:` 开头，不要写成文档摘录的样子。
 - 典型场景一：`aclnnNsaCompressAttention` 的 `actualSeqQLenOptional`（`aclIntArray`，文档"数据类型"列 `INT64`）→ `dtype.value=["INT64"]`、`src_text="INT64"`。典型场景二：`aclnnCalculateMatmulWeightSize` 的 `tensorShape`（`aclIntArray`，文档"数据类型"列 `FLOAT16`/`BFLOAT16`）→ 按列原文 `dtype.value=["FLOAT16","BFLOAT16"]`。仅当该列没有内容（或只写容器类型名）时才回落到 `["INT64"]`。
 
 **类型前置规则（必须先于下表执行）**：
@@ -978,9 +996,9 @@ A 的 stride 表达会丢失 shape 重排；语义 A 误套 B 的 `transpose_id`
        `type_dependency`，不得为 `type_equality`。
 **聚合表达式求解器兼容性补充检查**：遍历所有 `expr`：
     a. 逐元素计算后再聚合写 `sum(生成器)`（或 `sum([...])` 列表推导）：被求和项须为
-       数值表达式；只支持**单个** `for` 子句与默认的 1 步长，禁止 `zip(...)` 生成器、
-       多 `for` 子句、`range(a, b, step)` 的非 1 步长；整段求和仍可直接写
-       `sum(param.range_value)`；
+       数值表达式；只支持**单个** `for` 子句，`range(a, b, step)` 的步长须为非零整数常量，
+       禁止 `zip(...)` 生成器、多 `for` 子句、步长为 0 或变量的 `range(a, b, step)`；
+       整段求和仍可直接写 `sum(param.range_value)`；
     b. 迭代窗口必须能静态确定：`range(...)` 的界须由整数常量、`len(p.shape)` 的维度个数
        范围、或 `len(p)` 的长度上界推出（可再做 `+ - * // 常量` 等整数运算）；用 `len(p)`
        当循环上界时，必须另有 `len(p) <= N` 或 `len(p) == N` 约束给出上界，或参数卡

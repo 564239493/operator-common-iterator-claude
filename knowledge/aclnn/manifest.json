@@ -22,8 +22,10 @@
     {"id":"type_conversion","scope":"feature","path":"features/type_conversion.md","priority":66},
     {"id":"quantization","scope":"feature","path":"features/quantization.md","priority":66},
     {"id":"sparse_mode","scope":"feature","path":"features/sparse_mode.md","priority":66},
+    {"id":"dim_axes","scope":"feature","path":"features/dim_axes.md","priority":66},
     {"id":"transpose_shape","scope":"feature","path":"features/transpose_shape.md","priority":65},
     {"id":"acl_format_enum","scope":"reference","path":"reference/acl_format_enum.md","priority":50},
+    {"id":"non_tensor_fallback_range","scope":"reference","path":"reference/non_tensor_fallback_range.md","default_load":false,"priority":55},
     {"id":"bitfield_pack","scope":"reference","path":"reference/bitfield_pack.md","priority":50},
     {"id":"source_analysis_grouped_matmul_v5","scope":"source_analysis","path":"source_analysis/grouped_matmul_v5.md","default_load":false,"priority":89},
     {"id":"grouped_matmul_v5","scope":"operator","path":"operators/grouped_matmul_v5.md","priority":85},
@@ -34,6 +36,8 @@
     {"id":"ffn_v3","scope":"operator","path":"operators/ffn_v3.md","priority":85},
     {"id":"swin_transformer_ln_qkv_quant","scope":"operator","path":"operators/swin_transformer_ln_qkv_quant.md","priority":85},
     {"id":"scatter_pa_kv_cache","scope":"operator","path":"operators/scatter_pa_kv_cache.md","priority":85},
-    {"id":"nsa_compress_attention_infer","scope":"operator","path":"operators/nsa_compress_attention_infer.md","priority":85}
+    {"id":"nsa_compress_attention_infer","scope":"operator","path":"operators/nsa_compress_attention_infer.md","priority":85},
+    {"id":"fused_infer_attention_score_v5","scope":"operator","path":"operators/fused_infer_attention_score_v5.md","priority":85},
+    {"id":"quant_sparse_flash_mla","scope":"operator","path":"operators/quant_sparse_flash_mla.md","priority":85}
   ]
 }

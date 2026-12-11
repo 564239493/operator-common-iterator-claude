@@ -20,6 +20,10 @@ class GlobalConfig:
     OPTIONAL_PARAM_PROBABILITY = 0.5
     # 每个用例使用Z3求解次数的上限，如果每个算子使用Z3求解次数的次数超出该上限，则终止求解过程，输出已有用例，并通知工作人员查看是否约束冲突导致无解
     Z3_SOLVE_TIME_LIMIT = 500
+    # 确定性预检摘除是否开启
+    STATIC_PREFILTER_ENABLED = True
+    # 确定性预检修复优先是否开启
+    STATIC_PREFILTER_REPAIR = True
     # 不区分平台时，代码通用平台的关键字
     COMMON_PLATFORM = "common"
 
@@ -41,7 +45,13 @@ class ParamModelConfig:
     # tensor shape中的每一维可以取到的最小值
     TENSOR_SHAPE_MIN_VALUE = 1
     # tensor中所有元素个数上限，即shape中所有元素的乘积
-    TENSOR_TENSOR_ELEMENT_LIMIT = 100_000_000
+    TENSOR_TENSOR_ELEMENT_LIMIT = 2_147_483_648
+    # 由 dim_axes.json 匹配到场景的算子，shape 乘积不再受上限限制；其它算子照常受限。
+    DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
+    # tensorList元素总数上限 = 单个tensor的shape乘积 × 张量个数
+    TENSOR_LIST_TOTAL_ELEMENT_LIMIT = 2_500_000_000
+    # 不被 TENSOR_SHAPE_MAX_VALUE 单维限制的 shape 候选池
+    SHAPE_DIM_CAP_EXEMPT_POOLS = ["vocab_size"]
     # tensor shape数据模型中用于区分高维和低维的边界，小于此值为低维矩阵，对应shape建模配置文件中的small_integers，
     # 否则为高维矩阵，对应配置文件中的high_dimensional_shape
     TENSOR_HIGH_DIMENSION_BOUNDARY = 4
@@ -154,7 +164,11 @@ class DataMatchMap:
                                      "ACL_FLOAT6_E3M2": "float6_e3m2", "FLOAT6_E2M3": "float6_e2m3",
                                      "ACL_FLOAT6_E2M3": "float6_e2m3", "FLOAT4_E2M1": "float4_e2m1",
                                      "ACL_FLOAT4_E2M1": "float4_e2m1", "FLOAT4_E1M2": "float4_e1m2",
-                                     "ACL_FLOAT4_E1M2": "float4_e1m2"}
+                                     "ACL_FLOAT4_E1M2": "float4_e1m2",
+                                     "float8_e4m3fn": "float8_e4m3fn", "float8_e5m2": "float8_e5m2",
+                                     "float8_e8m0": "float8_e8m0", "hifloat8": "hifloat8",
+                                     "float6_e3m2": "float6_e3m2", "float6_e2m3": "float6_e2m3",
+                                     "float4_e2m1": "float4_e2m1", "float4_e1m2": "float4_e1m2"}
 
     # 在case_config中只生成数据生成方法字段，不生成实际数据时使用，用于适配ATK框架
     ACL_DTYPE_TRANSFER_SCALAR_MAP = {"INT4": "int4", "int4": "int4", "INT8": "int8", "int8": "int8", "int8_t": "int8",
@@ -179,7 +193,11 @@ class DataMatchMap:
                                      "ACL_FLOAT6_E3M2": "float6_e3m2", "FLOAT6_E2M3": "float6_e2m3",
                                      "ACL_FLOAT6_E2M3": "float6_e2m3", "FLOAT4_E2M1": "float4_e2m1",
                                      "ACL_FLOAT4_E2M1": "float4_e2m1", "FLOAT4_E1M2": "float4_e1m2",
-                                     "ACL_FLOAT4_E1M2": "float4_e1m2"}
+                                     "ACL_FLOAT4_E1M2": "float4_e1m2",
+                                     "float8_e4m3fn": "float8_e4m3fn", "float8_e5m2": "float8_e5m2",
+                                     "float8_e8m0": "float8_e8m0", "hifloat8": "hifloat8",
+                                     "float6_e3m2": "float6_e3m2", "float6_e2m3": "float6_e2m3",
+                                     "float4_e2m1": "float4_e2m1", "float4_e1m2": "float4_e1m2"}
 
 
 

@@ -389,6 +389,251 @@ def _scene_platform_preference(output_dir: Path) -> str | None:
     return None
 
 
+def _read_run_scene(output_dir: Path) -> dict | None:
+    """Return ``run_state.json``'s ``scene`` payload, or None when unavailable."""
+    run_state_path = output_dir.parent / "run_state.json"
+    try:
+        payload = json.loads(run_state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    scene = payload.get("scene") if isinstance(payload, dict) else None
+    return scene if isinstance(scene, dict) else None
+
+
+def _collect_selected_scene_names(scene: dict | None) -> set[str]:
+    """Collect every non-empty scene template name chosen in ``scene.selection``."""
+    if not isinstance(scene, dict):
+        return set()
+    selection = scene.get("selection")
+    if not isinstance(selection, dict):
+        return set()
+    names: set[str] = set()
+    for device_selection in selection.values():
+        if not isinstance(device_selection, dict):
+            continue
+        for name in device_selection:
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return names
+
+
+def _resolve_dim_axes_scenes(
+    output_dir: Path, operator_name: str, config_path: str | None,
+) -> tuple[list[str] | None, str]:
+    """Resolve the dim_axes scene(s) from ``run_state.scene.selection``.
+
+    Single scene entry point: users only ever choose scenes through ``--scenes`` /
+    ``selection.json`` (persisted to ``run_state.scene.selection``). This maps that
+    choice onto the operator's dim_axes profile — there is deliberately no separate
+    ``--dim-axes-scene`` option, so the two can never disagree.
+
+    Multi-select is supported: every selected name that belongs to the matched
+    profile's scenes is returned (sorted). Generation then splits ``--case-count``
+    across those scenes per platform.
+
+    Fail-closed: inside an enabled scene-scoped run, an operator that matches a
+    dim_axes profile MUST resolve to at least one of that profile's scenes. If the
+    user's selection names none of them (e.g. only a device, or a doc-derived
+    scene name), raise ``DimAxesError`` instead of silently falling back to legacy
+    shape generation. Ad-hoc invocations outside a run (no run_state/scene) keep
+    legacy.
+
+    Returns ``(scene_names_or_None, reason)``.
+    """
+    from agent.generators.operator_param_models.dim_axes import (
+        DimAxesError, load_dim_axes,
+    )
+
+    scene = _read_run_scene(output_dir)
+    selected = _collect_selected_scene_names(scene)
+    in_run_subset = bool(
+        isinstance(scene, dict)
+        and scene.get("enabled")
+        and scene.get("scope") == "subset"
+    )
+
+    try:
+        config = load_dim_axes(config_path, strict=True)
+    except Exception as exc:  # malformed config must not be silently ignored in-run
+        if in_run_subset:
+            raise DimAxesError(f"dim_axes 配置加载失败: {exc}") from exc
+        return None, f"config_error:{exc}"
+    if config is None:
+        return None, "no_config"
+
+    profile = config.resolve_profile(operator_name)
+    if profile is None:
+        return None, "no_profile"
+
+    candidates = list(profile.scenes.keys())
+    matched = sorted(selected & set(candidates))
+    if matched:
+        return matched, "from_selection"
+    if in_run_subset:
+        raise DimAxesError(
+            f"DIM_AXES_SCENE_UNRESOLVED: 算子 {operator_name} 命中 dim_axes profile "
+            f"{profile.id}，但 run_state.scene.selection={sorted(selected)} 未命中任何 "
+            f"可用场景；请在场景收集阶段从 dim_axes.json 的这些场景中选择: {candidates}"
+        )
+    return None, "no_selection"
+
+
+def _dim_axes_layout_param(
+    operator_name: str, scene_names: list[str] | None, config_path: str | None,
+) -> str | None:
+    """Return the single dim_axes layout param name shared by the scenes, if any."""
+    if not scene_names:
+        return None
+    try:
+        from agent.generators.operator_param_models.dim_axes import load_dim_axes
+
+        config = load_dim_axes(config_path, strict=True)
+    except Exception:
+        return None
+    if config is None:
+        return None
+    profile = config.resolve_profile(operator_name)
+    if profile is None:
+        return None
+    params = {
+        profile.scenes[name].layout_param
+        for name in scene_names
+        if name in profile.scenes and profile.scenes[name].layout_param
+    }
+    return next(iter(params)) if len(params) == 1 else None
+
+
+def _dim_axes_attr_axes(
+    operator_name: str, scene_names: list[str] | None, config_path: str | None,
+) -> list[str] | None:
+    """Union of ``csv_attr_axes`` declared by the selected dim_axes scenes.
+
+    These scene-derived axes (e.g. ``qSmax``/``oriKvSmax``/``cmpKvSmax``) are
+    promoted into the TTK CSV ``attributes`` so an external csv-plugin can build
+    non-uniform ``cu_seqlens`` / ``seqused`` bounded by the real per-batch max.
+    """
+    if not scene_names:
+        return None
+    try:
+        from agent.generators.operator_param_models.dim_axes import load_dim_axes
+
+        config = load_dim_axes(config_path, strict=True)
+    except Exception:
+        return None
+    if config is None:
+        return None
+    profile = config.resolve_profile(operator_name)
+    if profile is None:
+        return None
+    axes: list[str] = []
+    for name in scene_names:
+        scene = profile.scenes.get(name)
+        if scene is None:
+            continue
+        for axis in scene.csv_attr_axes:
+            if axis not in axes:
+                axes.append(axis)
+    return axes or None
+
+
+def _sync_layout_param(payload: list, layout_param: str) -> int:
+    """Force each case's ``layout_param`` attr to its tensors' actual dim_axes layout.
+
+    dim_axes plans tensor shapes/axis order, but the combination/solve stage may write
+    a different ``inputLayout`` attr value. Declaring a layout that disagrees with the
+    actual tensor order is invalid, so normalize the attr to the per-case tensor layout.
+    Returns the number of case attrs changed.
+    """
+    changed = 0
+    for case in payload:
+        if not isinstance(case, dict):
+            continue
+        inputs = case.get("inputs") or []
+        chosen = None
+        for item in inputs:
+            if isinstance(item, dict) and item.get("layout"):
+                chosen = item["layout"]
+                break
+        if not chosen:
+            continue
+        for item in inputs:
+            if (
+                isinstance(item, dict)
+                and item.get("name") == layout_param
+                and item.get("range_values") != chosen
+            ):
+                item["range_values"] = chosen
+                changed += 1
+    return changed
+
+
+def _dim_axes_coverage(cases_path: Path, operator_name: str, scene_names: list[str] | None,
+                       config_path: str | None) -> dict | None:
+    """Advisory dim_axes coverage report for one or more selected scenes."""
+    if not scene_names:
+        return None
+    try:
+        from agent.generators.operator_param_models.dim_axes import (
+            load_dim_axes, resolve_scene,
+        )
+
+        config = load_dim_axes(config_path, strict=True)
+        cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"error": str(exc), "scenes": list(scene_names)}
+
+    observed_layouts: set[str] = set()
+    by_axis: dict[str, dict[str, int]] = {}
+    for case in cases or []:
+        for item in case.get("inputs") or []:
+            if not isinstance(item, dict):
+                continue
+            layout = item.get("layout")
+            if layout:
+                observed_layouts.add(layout)
+            axis_values = item.get("axis_values")
+            if not isinstance(axis_values, dict):
+                continue
+            for axis, value in axis_values.items():
+                bucket = by_axis.setdefault(axis, {})
+                key = str(value)
+                bucket[key] = bucket.get(key, 0) + 1
+
+    scenes_report: list[dict] = []
+    profile_id: str | None = None
+    for name in scene_names:
+        profile, scene, _ = resolve_scene(config, operator_name, name)
+        if profile is not None:
+            profile_id = profile.id
+        if scene is None:
+            scenes_report.append({"scene": name, "error": "scene_not_found"})
+            continue
+        missing: list[str] = []
+        for axis_name, axis in scene.axes.items():
+            if axis.is_expr:
+                continue
+            observed = {
+                int(value)
+                for value in by_axis.get(axis_name, {})
+                if str(value).lstrip("-").isdigit()
+            }
+            for required in axis.coverage_schedule():
+                if required not in observed:
+                    missing.append(f"{axis_name}={required}")
+        scenes_report.append({
+            "scene": name,
+            "layouts_total": len(scene.layouts),
+            "layouts_present": sorted(observed_layouts & set(scene.layouts)),
+            "missing": missing,
+        })
+
+    return {
+        "profile": profile_id,
+        "scenes": scenes_report,
+        "by_axis": by_axis,
+    }
+
+
 def _select_execution_platform(
     per_platform_paths: dict[str, Path],
     requested_platform: str | None,
@@ -476,15 +721,35 @@ def _select_execution_platform(
 
 
 def generate_platform_outputs(
-    generator: Any,
+    scene_generators: list[tuple[str | None, Any]],
     count: int,
     jsonl_save_path: Path,
     output_dir: Path,
+    layout_param: str | None = None,
 ) -> tuple[dict[str, Path], dict[str, int], dict[str, Path]]:
-    """逐平台生成 JSONL，并在该平台结束时立即转换为正式 JSON 产物。"""
+    """逐平台生成 JSONL，并在该平台结束时立即转换为正式 JSON 产物。
+
+    ``scene_generators`` 形如 ``[(scene_name|None, generator), ...]``：
+
+    - 单元素（legacy 或单个 dim_axes 场景）→ 保持原逐平台行为；
+    - 多元素（dim_axes 多场景）→ 每平台把 ``count`` 均分到各场景，各自生成后
+      合并为 ``cases_<platform>.json`` 并重新编号 ``id``（保证全局唯一）。
+    """
     from agent.generators.data_definition.param_models_def import RunPlatform
 
-    platforms = generator.supported_platforms or [RunPlatform.DEFAULT_PLATFORM.value]
+    if not scene_generators:
+        raise ValueError("scene_generators must not be empty")
+    base_generator = scene_generators[0][1]
+    n_scenes = len(scene_generators)
+    if n_scenes > count:
+        raise RuntimeError(
+            f"MULTI_SCENE_COUNT_TOO_SMALL: count={count} < 场景数 {n_scenes}；"
+            "请增大 --case-count 或减少 dim_axes 场景选择"
+        )
+    base, rem = divmod(count, n_scenes)
+    per_scene_counts = [base + (1 if i < rem else 0) for i in range(n_scenes)]
+
+    platforms = base_generator.supported_platforms or [RunPlatform.DEFAULT_PLATFORM.value]
     per_platform_paths: dict[str, Path] = {}
     per_platform_counts: dict[str, int] = {}
     checkpoint_paths: dict[str, Path] = {}
@@ -493,32 +758,76 @@ def generate_platform_outputs(
     for platform in platforms:
         sanitized = platform.replace("/", "_")
         checkpoint_dir = jsonl_save_path / sanitized
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)  # 新增
-        checkpoint_file = checkpoint_dir / f"{generator.operator_name}.jsonl"
-        converted_source = output_dir / f"{generator.operator_name}.json"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_file = checkpoint_dir / f"{base_generator.operator_name}.jsonl"
         target = output_dir / f"cases_{sanitized}.json"
         checkpoint_paths[platform] = checkpoint_file
         target.unlink(missing_ok=True)
-        converted_source.unlink(missing_ok=True)
 
-        try:
-            generator.generate_for_platform(
-                platform,
-                count,
-                jsonl_save_path=str(checkpoint_dir),
-                json_save_path=str(output_dir),
+        if n_scenes == 1:
+            scene_name, generator = scene_generators[0]
+            converted_source = output_dir / f"{generator.operator_name}.json"
+            converted_source.unlink(missing_ok=True)
+            try:
+                generator.generate_for_platform(
+                    platform,
+                    per_scene_counts[0],
+                    jsonl_save_path=str(checkpoint_dir),
+                    json_save_path=str(output_dir),
+                )
+            finally:
+                # facade 按 DataHandleUtil 的既有约定生成 <operator>.json；
+                # 这里立即重命名为平台正式产物，且中断时也保留已转换结果。
+                if converted_source.exists():
+                    converted_source.replace(target)
+            payload = (
+                json.loads(target.read_text(encoding="utf-8"))
+                if target.exists() else []
             )
-        finally:
-            # facade 按 DataHandleUtil 的既有约定生成 <operator>.json；
-            # 这里立即重命名为平台正式产物，且中断时也保留已转换结果。
-            if converted_source.exists():
-                converted_source.replace(target)
+        else:
+            payload = []
+            for index, (scene_name, generator) in enumerate(scene_generators):
+                scene_count = per_scene_counts[index]
+                if scene_count <= 0:
+                    continue
+                scene_dir = checkpoint_dir / f"scene_{index:02d}"
+                scene_dir.mkdir(parents=True, exist_ok=True)
+                generator.generate_for_platform(
+                    platform,
+                    scene_count,
+                    jsonl_save_path=str(scene_dir),
+                    json_save_path=str(scene_dir),
+                )
+                scene_json = scene_dir / f"{generator.operator_name}.json"
+                if not scene_json.exists():
+                    raise RuntimeError(
+                        f"Final case JSON was not produced for platform={platform}, "
+                        f"scene={scene_name!r}, operator={generator.operator_name}"
+                    )
+                scene_payload = json.loads(scene_json.read_text(encoding="utf-8"))
+                if not isinstance(scene_payload, list):
+                    raise ValueError(f"Converted case payload is not a list: {scene_json}")
+                payload.extend(scene_payload)
+            for new_id, case in enumerate(payload):
+                if isinstance(case, dict):
+                    case["id"] = new_id
+            _atomic_write_text(
+                target, json.dumps(payload, ensure_ascii=False, indent=4)
+            )
+
+        if layout_param:
+            # dim_axes planned the tensor shapes/axis order; make the declared
+            # layout attr agree with the actual per-case tensor layout.
+            _sync_layout_param(payload, layout_param)
+            _atomic_write_text(
+                target, json.dumps(payload, ensure_ascii=False, indent=4)
+            )
+
         if not target.exists():
             raise RuntimeError(
                 f"Final case JSON was not produced for platform={platform}, "
-                f"operator={generator.operator_name}"
+                f"operator={base_generator.operator_name}"
             )
-        payload = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(payload, list):
             raise ValueError(f"Converted case payload is not a list: {target}")
         per_platform_paths[platform] = target
@@ -526,7 +835,7 @@ def generate_platform_outputs(
         if not payload:
             raise RuntimeError(
                 f"ZERO_CASES_GENERATED: platform={platform}, "
-                f"operator={generator.operator_name}; inspect generation.log"
+                f"operator={base_generator.operator_name}; inspect generation.log"
             )
 
     return per_platform_paths, per_platform_counts, checkpoint_paths
@@ -724,6 +1033,21 @@ def _main() -> int:
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--combination-strategy",
+        choices=("constructive", "backtrack"),
+        default="constructive",
+        help="参数组合生成策略：constructive（默认，从合法簇元组出发填充）/ backtrack（旧回溯行为）",
+    )
+    parser.add_argument(
+        "--disable-pict",
+        action="store_true",
+        help="跳过真实 PICT，直接用 in_process 生成（用于单独度量 in_process 路径）")
+
+    parser.add_argument("--dim-axes-config",
+        default=None,
+        help="维度轴取值配置路径；缺省使用 agent/generators/configs/dim_axes.json（存在时）。",
+    )
+    parser.add_argument(
         "--test-framework", choices=("atk", "ttk"), default="atk",
         help=(
             "测试框架；ttk 会按算子名分流：aclnn* 输出 TTK ACLNN CSV，"
@@ -856,9 +1180,67 @@ def _main() -> int:
     # ``single_operator_handle`` for each platform.
     from agent.generators.facade import TestCaseGenerator
 
-    generator = TestCaseGenerator(constraints, seed=args.seed)
+    generator = TestCaseGenerator(
+        constraints,
+        seed=args.seed,
+        combination_strategy=getattr(args, "combination_strategy", "constructive"),
+        pict_enabled=not getattr(args, "disable_pict", False),
+    )
     output_dir = output_path.parent
     generation_status_path = output_dir / "generation_status.json"
+    # Single scene source: map the user's --scenes choice (run_state.scene.selection)
+    # onto the operator's dim_axes profile. Multi-select is supported (one generator
+    # per selected scene; --case-count is split across them per platform). Fail-closed
+    # when a dim_axes operator is in an enabled scene-scoped run but the selection
+    # names none of its scenes — never silently fall back to legacy shapes.
+    try:
+        dim_axes_scenes, dim_axes_reason = _resolve_dim_axes_scenes(
+            output_dir,
+            str(constraints.get("operator_name", "")),
+            args.dim_axes_config,
+        )
+    except Exception as dim_axes_exc:
+        if args.test_framework == "ttk":
+            _atomic_write_json(generation_status_path, {
+                "state": "failed",
+                "code": "DIM_AXES_SCENE_UNRESOLVED",
+                "message": str(dim_axes_exc),
+            })
+        logger.error("dim_axes scene resolution failed: %s", dim_axes_exc)
+        raise
+    logger.info(
+        "dim_axes scenes resolved from run_state.scene.selection: scenes=%s reason=%s",
+        dim_axes_scenes, dim_axes_reason,
+    )
+    if dim_axes_scenes:
+        scene_generators = [
+            (
+                scene,
+                TestCaseGenerator(
+                    constraints,
+                    seed=args.seed,
+                    dim_axes_config_path=args.dim_axes_config,
+                    dim_axes_scene=scene,
+                ),
+            )
+            for scene in dim_axes_scenes
+        ]
+    else:
+        scene_generators = [(
+            None,
+            TestCaseGenerator(
+                constraints,
+                seed=args.seed,
+                dim_axes_config_path=args.dim_axes_config,
+                dim_axes_scene=None,
+            ),
+        )]
+    generator = scene_generators[0][1]
+    layout_param = _dim_axes_layout_param(
+        str(constraints.get("operator_name", "")),
+        dim_axes_scenes,
+        args.dim_axes_config,
+    )
     if args.test_framework == "ttk":
         _atomic_write_json(generation_status_path, {
             "state": "in_progress",
@@ -893,11 +1275,13 @@ def _main() -> int:
             )
         else:
             per_platform_paths, per_platform_counts, checkpoint_paths = generate_platform_outputs(
-                generator, args.count, jsonl_save_path, output_dir
+                scene_generators, args.count, jsonl_save_path, output_dir,
+                layout_param=layout_param,
             )
     else:
         per_platform_paths, per_platform_counts, checkpoint_paths = generate_platform_outputs(
-            generator, args.count, jsonl_save_path, output_dir
+            scene_generators, args.count, jsonl_save_path, output_dir,
+            layout_param=layout_param,
         )
 
     # ── Execution platform selection (unified for atk and ttk) ──────────
@@ -926,7 +1310,7 @@ def _main() -> int:
 
     if args.test_framework == "ttk":
         selected_materialized_source: Path | None = None
-        if operator_name == "aclnnScatterPaKvCache":
+        if csv_plugin_path is None and operator_name == "aclnnScatterPaKvCache":
             from scripts.atk_to_ttk_aclnn import (
                 materialize_scatter_pa_kv_cache_cases,
             )
@@ -970,7 +1354,7 @@ def _main() -> int:
                 ),
                 encoding="utf-8",
             )
-        if operator_name == "torch_npu.npu_mla_prolog_v3":
+        if csv_plugin_path is None and operator_name == "torch_npu.npu_mla_prolog_v3":
             from scripts.atc_to_ttk import materialize_mla_prolog_v3_ttk_cases
 
             per_platform_materialization: dict[str, Any] = {}
@@ -1013,7 +1397,7 @@ def _main() -> int:
                 ),
                 encoding="utf-8",
             )
-        if operator_name == "torch_npu.npu_sparse_flash_attention":
+        if csv_plugin_path is None and operator_name == "torch_npu.npu_sparse_flash_attention":
             from scripts.atc_to_ttk import materialize_sparse_attention_ttk_cases
 
             per_platform_materialization: dict[str, Any] = {}
@@ -1037,7 +1421,7 @@ def _main() -> int:
                 json.dumps(materialization_report, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-        if operator_name == "torch_npu.npu_quant_lightning_indexer":
+        if csv_plugin_path is None and operator_name == "torch_npu.npu_quant_lightning_indexer":
             from scripts.atc_to_ttk import (
                 materialize_quant_lightning_indexer_ttk_cases,
             )
@@ -1100,13 +1484,12 @@ def _main() -> int:
         from scripts.operator_aux_params import inject_aux_params_into_file
 
         if csv_plugin_path is not None:
-            # ``--csv-plugin`` owns the document-driven auxiliary-parameter
-            # construction. Keep only the ttk_plugin value contract
-            # (plugin_requirements.json + value_constraints.json); do not run
-            # doc/knowledge detection or write inputs/aux_params.json.
-            from scripts.operator_aux_params import detect_plugin_value_specs
-
-            specs = detect_plugin_value_specs(output_dir.parent, constraints)
+            # ``--csv-plugin`` owns ALL serialized-tensor content. Skip the
+            # plugin value-contract detection/injection entirely: no
+            # ``*_values`` are generated or injected into cases; the external
+            # script writes them into the final CSV. Only the structural CSV
+            # (shapes/dtypes/formats/attributes skeleton) is produced here.
+            specs = []
         else:
             from scripts.operator_aux_params import ensure_run_aux_specs
 
@@ -1185,6 +1568,7 @@ def _main() -> int:
 
     if (
         args.test_framework == "ttk"
+        and csv_plugin_path is None
         and any(
             spec.get("value_kind") == "tensor_values" for spec in specs
         )
@@ -1213,13 +1597,32 @@ def _main() -> int:
                 if spec.get("target_param")
                 and spec.get("value_kind") == "tensor_values"
             }
+            if csv_plugin_path is not None:
+                # Values come from the external plugin, but the *shape* of the
+                # value-carrying tensors must stay concrete so the plugin can
+                # derive lengths/totals from ``tensor_view_shapes``. Keep them
+                # out of the ``plugin_always`` sentinel set by reading target
+                # params straight from the static plugin requirements (if any).
+                from scripts.operator_aux_params import (
+                    plugin_value_target_params,
+                )
+
+                plugin_value_params |= plugin_value_target_params(
+                    output_dir.parent
+                )
+            attr_axes = _dim_axes_attr_axes(
+                str(constraints.get("operator_name", "")),
+                dim_axes_scenes,
+                args.dim_axes_config,
+            )
             conversion = convert_file(
                 cases_json_path, ttk_temporary, constraints=constraints,
                 plugin_value_params=plugin_value_params,
+                attr_axes=attr_axes,
             )
             aux_materializations: list[dict[str, Any]] = []
             group_list_report = None
-            if aux_report.get("updated_params"):
+            if csv_plugin_path is None and aux_report.get("updated_params"):
                 from scripts.materialize_group_list_data import materialize_csv
 
                 for spec in specs:
@@ -1331,6 +1734,14 @@ def _main() -> int:
                 "output": str(ttk_output),
                 "adapter": "scripts.atk_to_ttk_aclnn.convert_file",
                 "csv_plugin": _csv_plugin_summary(csv_plugin_report),
+                "serialized_tensor_generation": {
+                    "mode": (
+                        "external_csv_plugin"
+                        if csv_plugin_path is not None else "builtin"
+                    ),
+                    "builtin_skipped": csv_plugin_path is not None,
+                    "value_params": sorted(plugin_value_params),
+                },
                 "aux_params": aux_report,
                 "aux_params_report": (
                     str(output_dir / "aux_params_report.json")
@@ -1453,8 +1864,14 @@ def _main() -> int:
         ttk_output = output_dir / "cases_ttk.csv"
         tensor_order = _ordered_input_tensor_names(constraints)
         ttk_temporary = ttk_output.with_name(f".{ttk_output.name}.tmp")
+        attr_axes = _dim_axes_attr_axes(
+            str(constraints.get("operator_name", "")),
+            dim_axes_scenes,
+            args.dim_axes_config,
+        )
         conversion = convert_file(
             cases_json_path, ttk_temporary, selected_platform, tensor_order,
+            attr_axes=attr_axes,
         )
         conversion_failures = [
             entry for entry in conversion["audit"] if entry["issues"]
@@ -1566,6 +1983,11 @@ def _main() -> int:
         ),
         "id_format": "platform 内 0 基整数 (per-platform 0,1,2,...)",
     }
+    dim_axes_coverage = _dim_axes_coverage(
+        cases_json_path, operator_name, dim_axes_scenes, args.dim_axes_config,
+    )
+    if dim_axes_coverage is not None:
+        summary["dim_axes"] = dim_axes_coverage
     summary["artifact_hashes"] = {
         "selected_execution_file": _sha256(selected_source),
         "cases_json": _sha256(cases_json_path),

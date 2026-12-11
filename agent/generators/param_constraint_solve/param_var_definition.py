@@ -14,7 +14,7 @@ from z3 import FPSort
 
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.logger_util import LazyLogger
-from agent.generators.data_definition.constants import DataMatchMap, ParamModelConfig
+from agent.generators.data_definition.constants import DataMatchMap, GlobalConfig, ParamModelConfig
 
 logger = LazyLogger()
 
@@ -726,7 +726,8 @@ class TensorVar(BaseVar):
         prod_func_name = f"__prod_shape_{self.name}_{_next_prod_fn_id()}"
         SeqIntSort = z3.SeqSort(z3.IntSort())
         ProdShape = _get_or_register_prod_shape(prod_func_name, SeqIntSort)
-        self.solver.add(ProdShape(self.shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
+        if not GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+            self.solver.add(ProdShape(self.shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
 
         # 3. 添加约束
         self._add_dtype_constraints(allowed_dtypes)
@@ -865,7 +866,11 @@ class TensorListVar(BaseVar):
         prod_func_name = f"__prod_shape_{self.name}_{_next_prod_fn_id()}"
         SeqIntSort = z3.SeqSort(z3.IntSort())
         ProdShape = _get_or_register_prod_shape(prod_func_name, SeqIntSort)
-        self.solver.add(ProdShape(self.elem_shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
+        if not GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+            self.solver.add(ProdShape(self.elem_shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
+            # tensorList 总量 = 单张乘积 × 张数
+            self.solver.add(
+                ProdShape(self.elem_shape) * self.length < ParamModelConfig.TENSOR_LIST_TOTAL_ELEMENT_LIMIT)
 
         self._add_dtype_constraints(dtype, allowed_dtypes)
         self._add_format_constraints(allowed_formats)

@@ -94,6 +94,11 @@ def build_constraint(constraints: tuple[str, ...],
             #               "param": str | None, "attr": str | None, "cause": str}}
             self.skipped_exprs: dict[str, dict] = {}
 
+        # 说明：曾尝试「依赖未绑定就整条跳过」的预检查以省掉异常开销，实测**不可靠**：
+        # Kleene 三值逻辑下，即使部分依赖未绑定，已绑定子式仍可把整条约束判为 False
+        # （如 A and B，A 已绑且为假）。整条跳过会把非法行放进来——实测用例数 0（改前 34）。
+        # 因此这里保持「照常求值 + 捕获绑定异常」的原语义，不做预检查。
+
         def evaluate(self, context, skip_expressions=None) -> bool:
             # skip_expressions：PICT 收敛时松弛过的原始约束集合——后过滤
             # 需与 PICT 用同一约束集，被松弛的约束不参与求值（M7 约束集一致性）。
@@ -108,6 +113,7 @@ def build_constraint(constraints: tuple[str, ...],
                 except Exception as e:
                     self._record_skip(constraint_compile.expression, e)
             return True
+
 
         def _record_skip(self, expression: str, error: Exception) -> None:
             """记录一次“求值异常导致该约束本次未生效”。

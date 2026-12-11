@@ -151,7 +151,8 @@ def _has_unsupported_sum_comprehension(node: ast.AST) -> bool:
     """Detect aggregate forms that the Z3 expression converter cannot lower.
 
     ``sum(param.range_value)``、``sum(表达式 for i in ...)`` 与 ``sum([表达式 for ...])``
-    都支持；仍不支持的是：多个 ``for`` 子句、``zip(...)`` 迭代、``set`` 推导，以及非 1 步长的 ``range(a, b, step)``。
+    都支持；仍不支持的是：多个 ``for`` 子句、``zip(...)`` 迭代、``set`` 推导，以及步长不是非零整数常量的
+    ``range(a, b, step)``。
     """
     for item in ast.walk(node):
         if not isinstance(item, ast.Call):
@@ -172,8 +173,12 @@ def _has_unsupported_sum_comprehension(node: ast.AST) -> bool:
             if iter_node.func.id == "zip":
                 return True
             if iter_node.func.id == "range" and len(iter_node.args) == 3:
+                # 生成器按静态窗口展开：步长须为非零整数常量（可以带负号）；0 或变量步长仍不支持
                 step = iter_node.args[2]
-                if not (isinstance(step, ast.Constant) and step.value == 1):
+                if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
+                    step = step.operand
+                if not (isinstance(step, ast.Constant) and isinstance(step.value, int)
+                        and not isinstance(step.value, bool) and step.value != 0):
                     return True
     return False
 
@@ -301,8 +306,9 @@ def validate_constraint_semantics(value) -> list[str]:
             errors.append(
                 f"constraints_in_parameters[{platform}][{index}].expr uses "
                 "sum() with an unsupported comprehension shape (multiple for "
-                "clauses, zip() iteration, set comprehension, or non-unit "
-                "range step); single-for sum(表达式 for i in ...) is supported, "
+                "clauses, zip() iteration, set comprehension, or a range step "
+                "that is not a non-zero integer constant); single-for "
+                "sum(表达式 for i in ...) is supported, "
                 "and linear reductions can be rewritten as "
                 "sum(A.range_value) - sum(B.range_value)"
             )
@@ -795,6 +801,57 @@ def _validate_array_lengths(value) -> list[str]:
     return errors
 
 
+def _validate_array_length_exprs(value) -> list[str]:
+    """校验条件长度候选 ``array_length_expr.value`` 的结构。"""
+    errors: list[str] = []
+    for section, param, platform, attributes in _iter_param_attributes(value):
+        field = attributes.get("array_length_expr")
+        if not isinstance(field, dict):
+            continue
+        tokens = field.get("value")
+        path = f"{section}.{param}[{platform}].array_length_expr.value"
+        if not isinstance(tokens, list) or not tokens:
+            errors.append(
+                f"{path} must be a non-empty list of int/axis expressions")
+            continue
+        for idx, token in enumerate(tokens):
+            if isinstance(token, bool) or not isinstance(token, (int, str)):
+                errors.append(
+                    f"{path}[{idx}] must be int or string, got {token!r}")
+            elif isinstance(token, str) and not token.strip():
+                errors.append(f"{path}[{idx}] must not be an empty string")
+    return errors
+
+
+def _validate_value_exprs(value) -> list[str]:
+    """校验通用标量派生字段 ``value_expr`` 的表达式语法。"""
+    errors: list[str] = []
+    _allowed_calls = {"sqrt", "abs"}
+    for section, param, platform, attributes in _iter_param_attributes(value):
+        field = attributes.get("value_expr")
+        if not field or (isinstance(field, str) and field.strip().upper() == "N/A"):
+            continue
+        path = f"{section}.{param}[{platform}].value_expr"
+        expr = field.get("value") if isinstance(field, dict) else field
+        if not isinstance(expr, str) or not expr.strip():
+            errors.append(f"{path} must be a non-empty string expression")
+            continue
+        try:
+            tree = ast.parse(expr, mode="eval")
+        except SyntaxError as exc:
+            errors.append(f"{path} invalid expression: {exc}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if not isinstance(func, ast.Name) or func.id not in _allowed_calls:
+                    errors.append(
+                        f"{path} uses disallowed call in {expr!r}; only "
+                        f"{sorted(_allowed_calls)} are allowed")
+                    break
+    return errors
+
+
 _DYNAMIC_VALUE_RELATION_RE = re.compile(
     r"(?:小于|大于|不超过|不小于|等于|相同|一致|依赖|根据)"
 )
@@ -1070,6 +1127,8 @@ def validate_constraints(value) -> list[str]:
             _validate_product_support_text(value)
             + validate_constraint_semantics(value)
             + array_length_errors
+            + _validate_array_length_exprs(value)
+            + _validate_value_exprs(value)
             + _validate_tensor_format_values(value)
             + _validate_support_descriptions(value)
             + _validate_conditional_shape_constraints(value)
@@ -2428,6 +2487,7 @@ VALUE_CONSTRAINT_GENERATORS = frozenset({
     "within_prefix",
     "lt_scalar",
     "non_negative_monotonic",
+    "capacity_seq",
 })
 
 

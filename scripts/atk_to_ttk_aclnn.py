@@ -686,6 +686,7 @@ def convert_case(
     plugin_filled: set[str] | None = None,
     plugin_defaults: dict[str, tuple[str, str]] | None = None,
     plugin_always: set[str] | None = None,
+    attr_axes: list[str] | None = None,
 ) -> dict[str, str]:
     """Convert one ATK compact case to a TTK ACLNN CSV row dict."""
     api_name = case.get("name") or case.get(
@@ -703,6 +704,27 @@ def convert_case(
             name = ""
         if name:
             by_name[name] = item
+
+    def _block_index_upper(kv_name: str) -> int | None:
+        """Valid upper bound for block-table indices = the KV block count."""
+        kv = by_name.get(kv_name)
+        if isinstance(kv, dict):
+            axis_values = kv.get("axis_values") or {}
+            if isinstance(axis_values, dict):
+                bound = axis_values.get("oriKvBlockNums") or axis_values.get(
+                    "cmpKvBlockNums"
+                )
+                if isinstance(bound, int) and bound > 0:
+                    return bound
+        return None
+
+    # Block tables hold block indices, so their data range must be positive and
+    # bounded by the KV block count (the generator otherwise emits a raw dtype
+    # range such as int32 min..max / negatives).
+    block_index_upper = {
+        "oriblocktableoptional": _block_index_upper("oriKvOptional"),
+        "cmpblocktableoptional": _block_index_upper("cmpKvOptional"),
+    }
 
     shapes_parts: list[str] = []
     dtypes_parts: list[str] = []
@@ -759,7 +781,12 @@ def convert_case(
                 storage_parts.append("None")
             else:
                 storage_parts.append(_format_tensor_list_shapes(sub_storages))
-            data_ranges.append(_merge_sub_ranges(item))
+            # Outputs must not carry an input_data_range: TTK compares outputs
+            # against the reference result, so a stray range only gets flagged
+            # as an inconsistent write. Keep it None for output slots.
+            data_ranges.append(
+                (None, None) if is_output else _merge_sub_ranges(item)
+            )
             if is_output:
                 output_indexes.append(idx)
             continue
@@ -854,7 +881,17 @@ def convert_case(
             dtypes_parts.append(f"'{dtype_ttk}'")
             formats_parts.append(f"'{format_ttk}'")
             storage_parts.append(storage_spec)
-            data_ranges.append(_tensor_data_range(item))
+            if is_output:
+                # Outputs carry no input_data_range (see TensorList branch).
+                data_ranges.append((None, None))
+            else:
+                key = str(name).casefold()
+                if key in block_index_upper and block_index_upper[key]:
+                    # Block-table entries are block indices: keep them positive
+                    # and bounded by the KV block count.
+                    data_ranges.append((1, int(block_index_upper[key])))
+                else:
+                    data_ranges.append(_tensor_data_range(item))
 
         if is_output:
             output_indexes.append(idx)
@@ -867,6 +904,22 @@ def convert_case(
     tensor_storage_shapes = _outer_tuple(storage_parts)
 
     attrs = _format_attrs(case, attr_specs)
+    # dim_axes 场景声明的 ``csv_attr_axes``：把场景派生轴（如 qSmax/oriKvSmax/
+    # cmpKvSmax）从 tensor 的 axis_values 提升为 CSV attributes，供 csv-plugin
+    # 生成非等分 cu_seqlens / seqused 时消费。已有签名属性不覆盖。
+    if attr_axes:
+        for tensor_item in by_name.values():
+            if not isinstance(tensor_item, dict):
+                continue
+            axis_values = tensor_item.get("axis_values")
+            if not isinstance(axis_values, dict):
+                continue
+            for axis_name in attr_axes:
+                if axis_name in attrs:
+                    continue
+                value = axis_values.get(axis_name)
+                if isinstance(value, bool) or isinstance(value, (int, float)):
+                    attrs[axis_name] = value
     # A8W4 with offset=null is interpreted by CANN as count mode regardless
     # of the incoming attribute.  Keep this compatibility rule narrowly bound
     # to the logical INT8 x + INT4 weight signature: A8W8 must preserve an
@@ -1020,6 +1073,7 @@ def convert_file(
     constraints: dict[str, Any] | None = None,
     plugin_filled: set[str] | None = None,
     plugin_value_params: set[str] | None = None,
+    attr_axes: list[str] | None = None,
 ) -> dict[str, Any]:
     cases = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(cases, list) or not cases:
@@ -1046,6 +1100,7 @@ def convert_file(
             plugin_filled=plugin_filled,
             plugin_defaults=plugin_defaults,
             plugin_always=plugin_always,
+            attr_axes=attr_axes,
         )
         for i, case in enumerate(cases)
     ]
@@ -1096,6 +1151,10 @@ def main() -> None:
     parser.add_argument("source", type=Path, help="ATK compact JSON (e.g. aclnnGroupedMatmulV5.json)")
     parser.add_argument("destination", type=Path, help="Output TTK ACLNN CSV")
     parser.add_argument("--constraints", type=Path, help="constraints.json for generic ACLNN signature order")
+    parser.add_argument(
+        "--attr-axes", default="",
+        help="Comma-separated dim_axes axis names to promote from axis_values into CSV attributes",
+    )
     parser.add_argument("--audit-output", type=Path, help="Optional JSON audit report")
     args = parser.parse_args()
 
@@ -1103,7 +1162,11 @@ def main() -> None:
         json.loads(args.constraints.read_text(encoding="utf-8"))
         if args.constraints else None
     )
-    result = convert_file(args.source, args.destination, constraints=constraints)
+    attr_axes = [item.strip() for item in args.attr_axes.split(",") if item.strip()]
+    result = convert_file(
+        args.source, args.destination, constraints=constraints,
+        attr_axes=attr_axes or None,
+    )
     if args.audit_output:
         args.audit_output.parent.mkdir(parents=True, exist_ok=True)
         args.audit_output.write_text(

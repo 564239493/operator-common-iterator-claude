@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import platform
 import re
@@ -46,6 +47,7 @@ from agent.generators.operator_param_combine.combination_result_generator.constr
     CAUSE_LABELS
 from agent.generators.operator_param_combine.combination_result_generator.constraint.interfaces import \
     ConstraintProtocol
+from agent.generators.operator_param_combine.combination_result_generator.constraint import ConstraintEvaluator
 from agent.generators.operator_param_combine.combination_result_generator.coverage import PairUniverse, CoverageTracker
 from agent.generators.operator_param_combine.combination_result_generator.coverage.pair_builder import PairBuilder
 from agent.generators.operator_param_combine.combination_result_generator.coverage.parameter import Factor
@@ -142,11 +144,16 @@ class PICTGenerator(BaseGenerator):
             candidate_generator=candidate_generator,
             pair_builder=pair_builder,
             candidate_pool_size=candidate_pool_size,
+            parameters=(domain_data or {}).get("parameters") if isinstance(domain_data, dict) else None,
+            constraint_expressions=(domain_data or {}).get("constraints") if isinstance(domain_data, dict) else None,
         )
         self._pict_report: Optional[PictRunReport] = None
         self._pict_model: Optional[PictModel] = None
         self._pict_col_map: Dict[str, Tuple[str, str]] = {}
         self._pict_used = False
+        # 组合期无法保证的约束（表达式 -> 原因），以及引擎选择的依据
+        self._unenforced_origins: Dict[str, str] = {}
+        self._engine_decision: Dict[str, Any] = {}
 
     def initialize(self) -> None:
         """初始化：重置内部回退生成器状态与 PICT 记录。"""
@@ -155,6 +162,8 @@ class PICTGenerator(BaseGenerator):
         self._pict_model = None
         self._pict_col_map = {}
         self._pict_used = False
+        self._unenforced_origins = {}
+        self._engine_decision = {}
 
     @track("PICTGenerator.build")
     def build(self) -> GenerationResult:
@@ -168,7 +177,15 @@ class PICTGenerator(BaseGenerator):
             if result is not None:
                 return result
             logger.info("PICTGenerator fell back to in-process generator")
-        return self._inner.build()
+        result = self._inner.build()
+        # 回退结果同样要带出「组合期哪些约束没保证」「为什么回退」，
+        # 否则产物只能看到 engine=in_process_fallback，看不出原因。
+        result.combination_unenforced = tuple(sorted(self._unenforced_origins.items()))
+        result.engine_decision = dict(self._engine_decision or {
+            "engine": "in_process_fallback",
+            "reason": "pict_disabled",
+        })
+        return result
 
     def finalize(self) -> None:
         """清理。"""
@@ -193,6 +210,11 @@ class PICTGenerator(BaseGenerator):
                 "diagnostics=%s suggestions=%s",
                 self._operator_name, env.failure_category, env.platform, env.diagnostics, env.suggestions,
             )
+            self._engine_decision = {
+                "engine": "in_process_fallback",
+                "reason": "pict_unavailable",
+                "signals": {"category": env.failure_category, "platform": env.platform},
+            }
             return None
 
         # 功能点3：构建 PICT 模型（domain_data.json -> model.txt）
@@ -231,36 +253,54 @@ class PICTGenerator(BaseGenerator):
                 "rounds=%d removed_constraints=%s",
                 self._operator_name, report.failure_category, len(report.rounds), report.removed_constraints,
             )
+            self._engine_decision = {
+                "engine": "in_process_fallback",
+                "reason": "pict_{}".format(report.failure_category or "failed"),
+                "signals": {"rounds": len(report.rounds),
+                            "removed_lines": len(report.removed_constraints or ())},
+            }
             return None
 
         cases, headers = _parse_tsv(report.success_stdout or "")
         if not cases:
             logger.warning("operator=%s real PICT returned no rows, fall back to in-process generator",
                            self._operator_name)
+            self._engine_decision = {"engine": "in_process_fallback", "reason": "pict_no_rows"}
             return None
 
-        # M7 约束集一致性：PICT 收敛时若松弛过约束（removed_constraints 非空），
-        # 后过滤必须用与 PICT 相同的约束集——否则按全量约束过滤会把 PICT 按
-        # 松弛后约束集生成的行再用全量判死（实证 149 行全灭）。
-        # 注意：必须在 _pict_rows_to_suite 之前设置——全灭早退路径也需要生效。
+        # 约束集一致性：后过滤只判「模型承诺过的约束」。
+        # 两类不判：被 PICT 松弛的（含部分松弛，见 collect_unenforced_origins 注释）与
+        # 翻译期丢弃的（PICT 根本无法表达）。它们由 Z3 侧保证：
+        # correct_case -> correct_operator_param -> solve_z3_constraints 拿全量约束求解，失败即丢弃 case。
+        # 必须在 _pict_rows_to_suite 之前设置——全灭早退路径也需要生效。
         removed_lines = set(report.removed_constraints or [])
-        if removed_lines and self._pict_model is not None:
-            dropped_origins = {
-                origin for origin, lines in (self._pict_model.constraint_map or {}).items()
-                if any(line in removed_lines for line in lines)
-            }
-            if dropped_origins:
-                self._removed_constraint_origins = dropped_origins
-                logger.warning(
-                    "operator=%s post-filter aligned with PICT: %d origin constraint(s) relaxed "
-                    "by PICT will also be skipped in filtering",
-                    self._operator_name, len(dropped_origins))
+        self._unenforced_origins = collect_unenforced_origins(self._pict_model, removed_lines)
+        # 无条件覆盖：旧写法只在「本次有松弛」时才赋值，于是上一次运行留下的跳过集合会残留
+        # （initialize 也不重置它），导致本次本应判定的约束被静默豁免。
+        self._removed_constraint_origins = set(self._unenforced_origins)
+        if self._unenforced_origins:
+            relaxed = sorted(e for e, r in self._unenforced_origins.items() if r == "relaxed")
+            dropped = sorted(e for e, r in self._unenforced_origins.items()
+                             if r == "translation_dropped")
+            logger.warning(
+                "operator=%s post-filter will NOT judge %d constraint(s) the PICT model never "
+                "committed (relaxed=%d, translation_dropped=%d); they are enforced by Z3. "
+                "relaxed=%s dropped=%s",
+                self._operator_name, len(self._unenforced_origins), len(relaxed), len(dropped),
+                relaxed, [e[:80] for e in dropped])
 
         self._pict_used = True
         suite = self._pict_rows_to_suite(cases)
         if suite.size() == 0:
-            logger.warning("operator=%s PICT rows all filtered by constraint; fall back to in-process generator",
-                           self._operator_name)
+            logger.warning("operator=%s PICT rows all filtered by committed constraints; "
+                           "fall back to in-process generator (unenforced=%d)",
+                           self._operator_name, len(self._unenforced_origins))
+            self._engine_decision = {
+                "engine": "in_process_fallback",
+                "reason": "committed_constraints_violated",
+                "signals": {"post_filter_in": len(cases),
+                            "unenforced": len(self._unenforced_origins)},
+            }
             return None
         return GenerationResult(
             suite=suite,
@@ -268,6 +308,14 @@ class PICTGenerator(BaseGenerator):
             iterations=len(suite.cases),
             elapsed_time=time.time() - start_time,
             engine="real_pict",
+            combination_unenforced=tuple(sorted(self._unenforced_origins.items())),
+            engine_decision={
+                "engine": "real_pict",
+                "reason": "pict_converged",
+                "signals": {"post_filter_in": len(cases),
+                            "post_filter_kept": suite.size(),
+                            "unenforced": len(self._unenforced_origins)},
+            },
         )
 
     @track("PictGenerator._build_pict_model")
@@ -599,12 +647,16 @@ class PictModel:
     constraints: List[str] = field(default_factory=list)
     pict_constraints: List[str] = field(default_factory=list)
     dropped_constraints: List[str] = field(default_factory=list)
+    # 翻译得出来但 PICT 搜索命中不了的稀疏大析取（不进模型，交 Z3 保证）
+    unsolvable_constraints: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     operator_name: str = ""
     # 非标量值 token 映射：{列名: {token: 原值}}，行解析后反解还原。
     # 默认空 dict：无 token 时行为与历史版本完全一致（回滚安全）。
     token_map: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     constraint_map: Dict[str, List[str]] = field(default_factory=dict)
+    # 不改写算术时的约束行；PICT 第一次超时会换成它们重试
+    lines_without_arithmetic: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1314,6 +1366,36 @@ def _translate_operand(node: ast.AST, columns: set, warnings: List[str]) -> Opti
     return None
 
 
+# PICT 判断一列是不是数值列
+_NUMERIC_PICT_TOKEN = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _pict_column_kind(values: List[Any]) -> str:
+    """判断一列在 PICT 里是数值列（取值全是数字）还是文本列；取值为空或含 None 时返回 ""。"""
+    if not values or any(v is None for v in values):
+        return ""
+    tokens = [_format_pict_value(v) for v in values]
+    if any(token is None for token in tokens):
+        return "text"
+    return "num" if all(_NUMERIC_PICT_TOKEN.fullmatch(token) for token in tokens) else "text"
+
+
+def _native_cross_comparison(left_col: str, op: ast.cmpop, right_col: str, columns: set,
+                             parameters: Optional[Dict[str, List[Any]]]) -> Optional[str]:
+    """两列比较写成 PICT 自带的 ``[left] op [right]``；不能这样写时返回 None。"""
+    op_sym = _PICT_CMP.get(type(op))
+    if op_sym is None:
+        return None
+    if left_col == right_col or left_col not in columns or right_col not in columns:
+        return None
+    parameters = parameters or {}
+    left_kind = _pict_column_kind(parameters.get(left_col, []))
+    right_kind = _pict_column_kind(parameters.get(right_col, []))
+    if not left_kind or left_kind != right_kind:
+        return None
+    return "[{}] {} [{}]".format(left_col, op_sym, right_col)
+
+
 def _translate_compare(node: ast.Compare, columns: set, warnings: List[str],
                        parameters: Optional[Dict[str, List[Any]]] = None) -> Optional[str]:
     """翻译单个（或链式）比较为 PICT。
@@ -1321,8 +1403,8 @@ def _translate_compare(node: ast.Compare, columns: set, warnings: List[str],
     PICT 要求列引用在比较符左侧（`0 <= [a]` 会被当作参数声明解析失败），
     因此常量为左的操作数会被交换并反转比较符（`0 <= [a]` -> `[a] >= 0`）。
     链式比较 `a <= x <= b` 展开为 `([x] >= a) AND ([x] <= b)`。
-    两个操作数都是列引用（跨参数比较，如 `x.dtype == weight.dtype`）无法用
-    PICT 表达（PICT 只支持 `[param] op value`），直接判为不可翻译。
+    两个操作数都是列引用（跨参数比较，如 `x.dimension <= y.dimension`）时，
+    写成 PICT 自带的两列比较 `[x_dimension] <= [y_dimension]`；不能这样写时判为不可翻译。
     """
     parameters = parameters or {}
     if len(node.ops) > 1:
@@ -1353,8 +1435,11 @@ def _translate_compare(node: ast.Compare, columns: set, warnings: List[str],
     right_node = node.comparators[0]
     left_col = _operand_column(left_node)
     right_col = _operand_column(right_node)
-    # 跨参数比较：两边都是列引用，PICT 不支持，剔除
+    # 跨参数比较：两边都是列引用，能写就写成 PICT 自带的两列比较
     if left_col is not None and right_col is not None:
+        native = _native_cross_comparison(left_col, op, right_col, columns, parameters)
+        if native is not None:
+            return native
         warnings.append(
             "cross-parameter comparison '[{}] {} [{}]' not expressible in PICT".format(left_col, op_sym, right_col))
         return None
@@ -1391,7 +1476,7 @@ def _expand_cross_equality(left_col: str, right_col: str,
                            warnings: List[str]) -> Optional[List[str]]:
     """把跨参数相等 `[left_col] == [right_col]` 展开为值枚举的 IF-THEN 约束。
 
-    PICT 只支持 `[param] op value`，无法表达 `[a] = [b]`，因此对两列取值交集中的
+    不能直接写成 PICT 自带的 `[a] = [b]` 时使用：对两列取值交集中的
     每个公共值 v 生成 `IF [a]=v THEN [b]=v;`（单向）。当值域一致时单向枚举即可
     完全表达相等（a 取任意值都被强制等于 b）；值域不对称或链式比较的传递性缺口，
     由后续约束二次过滤兜底。
@@ -1502,9 +1587,8 @@ def _collect_ternary(node: ast.AST, guard_terms: List[str], columns: set,
         if right is None:
             return None
         return left + right
-    # 叶子为跨参数相等（如 input.dtype == output.dtype）时，
-    # _translate_relation -> _translate_compare 会因两边都是列而返回 None。
-    # 改为按两列公共值枚举展开：`IF [guard] AND [left]=v THEN [right]=v;`
+    # 叶子为跨参数相等（如 input.dtype == output.dtype）：有守卫时写成 `IF guard THEN ([left] = [right]);`，
+    # 不能直接写两列比较时退回按公共值展开
     if isinstance(node, ast.Constant) and node.value is True:
         return []
     if isinstance(node, ast.Constant) and node.value is False:
@@ -1514,11 +1598,15 @@ def _collect_ternary(node: ast.AST, guard_terms: List[str], columns: set,
         left_col = _operand_column(node.left)
         right_col = _operand_column(node.comparators[0])
         if left_col is not None and right_col is not None:
+            if not guard_terms:
+                # 没有守卫时就是一条普通比较
+                return _translate_compare_expr(node, columns, warnings, parameters)
+            native = _native_cross_comparison(left_col, node.ops[0], right_col, columns, parameters)
+            if native is not None:
+                return ["IF {} THEN ({});".format(" AND ".join(guard_terms), native)]
             eq_lines = _expand_cross_equality(left_col, right_col, parameters or {}, warnings)
             if eq_lines is None:
                 return None
-            if not guard_terms:
-                return eq_lines
             guard_str = " AND ".join(guard_terms)
             out: List[str] = []
             for ln in eq_lines:
@@ -1576,8 +1664,9 @@ def _translate_or_base(node: ast.BoolOp, columns: set, warnings: List[str],
     """把顶层 `... or ...` 翻译为 PICT。
 
     - 不含跨参数相等：`(a) OR (b)`，或含单个 `not A` 时转蕴含 `IF (A) THEN (rest);`；
-    - 含跨参数相等：转蕴含并把跨参相等按公共值枚举展开进 THEN，
-      例如 `(A == False) or (x.length == weight.length)` ->
+    - 含跨参数相等：转蕴含，相等写成 PICT 自带的两列比较，例如 `(A == False) or (x.length == weight.length)` ->
+      `IF (NOT ([A] = "false")) THEN [x_length] = [weight_length];`；
+      不能这样写时改按公共值枚举展开进 THEN ->
       `IF NOT ([A] = "false") AND [x_length] = v THEN [weight_length] = v;`（双向）。
     """
     parameters = parameters or {}
@@ -1681,22 +1770,30 @@ def _translate_or_base(node: ast.BoolOp, columns: set, warnings: List[str],
         warnings.append(
             "cross-parameter equality OR with 'in' guard is too expensive for PICT; dropped")
         return None
+    guard_str = " AND ".join(guards)
+
+    lines: List[str] = []
+    # 不能直接写两列比较、要按公共值展开的列对
+    pairs_to_expand: List[Tuple[str, str]] = []
+    for left_col, right_col in cross_eqs:
+        native = _native_cross_comparison(left_col, ast.Eq(), right_col, columns, parameters)
+        if native is not None:
+            lines.append("IF {} THEN {};".format(guard_str, native))
+        else:
+            pairs_to_expand.append((left_col, right_col))
     # 共享左列的多个跨参相等（如 bias.dtype==input.dtype and
     # bias.dtype==weight.dtype）按展开规模设上限：
     # 预计生成行数 = sum(各 pair 公共值数)，超限才拒绝（仍交二次过滤兜底）。
-    left_cols = [lc for lc, _ in cross_eqs]
+    left_cols = [lc for lc, _ in pairs_to_expand]
     if len(left_cols) != len(set(left_cols)):
         est_lines = 0
-        for left_col, right_col in cross_eqs:
+        for left_col, right_col in pairs_to_expand:
             est_lines += len(_common_values(left_col, right_col, parameters))
         if est_lines > _CROSS_EQ_SHARED_LEFT_MAX_LINES:
             warnings.append(
                 "cross-parameter equality OR with shared left column is too expensive for PICT; dropped")
             return None
-    guard_str = " AND ".join(guards)
-
-    lines: List[str] = []
-    for left_col, right_col in cross_eqs:
+    for left_col, right_col in pairs_to_expand:
         common = _common_values(left_col, right_col, parameters)
         if not common:
             warnings.append(
@@ -2184,8 +2281,11 @@ def _translate_compare_expr(node: ast.Compare, columns: set, warnings: List[str]
     op = node.ops[0]
     left_col = _operand_column(node.left)
     right_col = _operand_column(node.comparators[0])
-    # 跨参数比较：两边都是列引用
+    # 跨参数比较：两边都是列引用，能写就写成 PICT 自带的两列比较
     if left_col is not None and right_col is not None:
+        native = _native_cross_comparison(left_col, op, right_col, columns, parameters)
+        if native is not None:
+            return ["({});".format(native)]
         if isinstance(op, ast.Eq):
             return _expand_cross_equality(left_col, right_col, parameters, warnings)
         warnings.append(
@@ -2296,11 +2396,315 @@ def _translate_expr(node: ast.AST, columns: set, warnings: List[str],
     return None
 
 
+# ---- max()/min() 的比较、带算术的比较 ----------------------------------------- #
+
+# 直接参与比较的「参数.属性」最多 3 个（4 个 PICT 会崩溃），其余参数按取值算成常数；
+_MAX_MIN_COL_ARGS = 3
+# 按取值展开的组合数上限如下，键是直接参与比较的「参数.属性」个数
+_MAX_MIN_COMBOS = {3: 1, 2: 8, 1: 64, 0: 512}
+
+
+def _max_min_func(node: ast.AST) -> Optional[str]:
+    """node 是 max(...)/min(...) 调用时返回函数名。"""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args and not node.keywords \
+            and node.func.id in ("max", "min"):
+        return node.func.id
+    return None
+
+
+def _has_arith(node: ast.AST) -> bool:
+    """式中是否有加减乘除、取模，或对式子取负号（负数常数不算）。"""
+    return any(isinstance(s, ast.BinOp) or (isinstance(s, ast.UnaryOp) and isinstance(s.op, (ast.USub, ast.UAdd))
+                                             and not isinstance(s.operand, ast.Constant))
+               for s in ast.walk(node))
+
+
+def _wrap_arith(node: ast.AST) -> ast.AST:
+    """把比较里带算术、又不是 max()/min() 的一边包成 max(n)，让它按 max()/min() 的比较改写。"""
+
+    class Wrap(ast.NodeTransformer):
+        def visit_Compare(self, compare: ast.Compare) -> ast.AST:
+            if not any(type(op) in _PICT_CMP for op in compare.ops):
+                return compare
+            # 只包这一层比较的两边，不进入两边的内部
+            operands = [n if _max_min_func(n) is not None or not _has_arith(n)
+                        else ast.Call(func=ast.Name(id="max"), args=[n], keywords=[])
+                        for n in [compare.left] + list(compare.comparators)]
+            return ast.Compare(left=operands[0], ops=compare.ops, comparators=operands[1:])
+
+    return ast.fix_missing_locations(Wrap().visit(node))
+
+
+def _is_max_min_compare(node: ast.AST) -> bool:
+    """是否为含 max()/min() 的比较（比较符限 = != < <= > >=）。"""
+    if not isinstance(node, ast.Compare):
+        return False
+    operands = [node.left] + list(node.comparators)
+    return any(type(op) in _PICT_CMP and (_max_min_func(a) or _max_min_func(b))
+               for a, op, b in zip(operands, node.ops, operands[1:]))
+
+
+def _has_max_min_compare(node: ast.AST) -> bool:
+    """表达式里是否有 max()/min() 的比较。"""
+    return any(_is_max_min_compare(sub) for sub in ast.walk(node))
+
+
+def _is_bool(node: ast.AST, value: bool) -> bool:
+    return isinstance(node, ast.Constant) and node.value is value
+
+
+def _bool_node(items: List[ast.AST], is_and: bool = True) -> ast.AST:
+    """合成「全部成立」或「至少一个成立」(is_and=False)；不影响结果的常数项去掉，只剩一项时直接返回它。"""
+    items = [item for item in items if not _is_bool(item, is_and)]
+    if len(items) == 1:
+        return items[0]
+    if not items or any(isinstance(item, ast.Constant) for item in items):
+        return ast.Constant(value=not is_and if items else is_and)
+    return ast.BoolOp(op=ast.And() if is_and else ast.Or(), values=items)
+
+
+def _require_if(cond: ast.AST, items: List[ast.AST]) -> List[ast.AST]:
+    """「cond 成立时这些式子都要成立」拆成若干项；其中有恒假项时只留一条：cond 不能成立。"""
+    items = [item for item in items if not _is_bool(item, True)]
+    false = any(_is_bool(item, False) for item in items)
+    if isinstance(cond, ast.Constant):          # 没有条件：直接要求；条件恒假：什么都不用要求
+        return [] if false or not cond.value else items
+    if false:
+        return [cond.operand if isinstance(cond, ast.UnaryOp) else ast.UnaryOp(op=ast.Not(), operand=cond)]
+    return [ast.IfExp(test=cond, body=item, orelse=ast.Constant(value=True)) for item in items]
+
+
+def _expand_max_min(node: ast.Compare, parameters: Optional[Dict[str, List[Any]]],
+                    conds: List[ast.AST]) -> Optional[List[ast.AST]]:
+    """把「某项与 max()/min() 相比」改写成等价的若干项（全部成立）；超出 PICT 承受能力时返回 None。
+
+    常数和「参数.属性」直接参与比较；其余的式子（算术、三元、嵌套的 max()/min()）按它引用的列的候选值
+    逐个组合算成常数，每个组合带条件 ``[列] = 值``。conds 是外层条件，和它一起放进 IF。
+    """
+    parameters = parameters or {}
+    op, left, call = type(node.ops[0]), node.left, node.comparators[0]
+    if _max_min_func(left) and not _max_min_func(call):
+        left, call, op = call, left, _PICT_CMP_INVERT[op]        # max()/min() 在左边：两边对调，比较符反向
+    func = _max_min_func(call)
+
+    def is_plain(n: ast.AST) -> bool:
+        return isinstance(n, ast.Constant) or _operand_column(n) is not None
+
+    # 算术、三元等式子里的列要按候选值逐个取值才能算成常数
+    enum_cols = list(dict.fromkeys(
+        _operand_column(sub) for n in [left] + list(call.args) if not is_plain(n)
+        for sub in ast.walk(n) if _operand_column(sub)))
+    # 直接参与比较的「参数.属性」只留前 3 个，多出来的也按候选值取值
+    kept = [col for col in dict.fromkeys(_operand_column(n) for n in call.args if isinstance(n, ast.Attribute))
+            if col not in enum_cols]
+    enum_cols += kept[_MAX_MIN_COL_ARGS:]
+    domains = [parameters.get(col) or [] for col in enum_cols]
+    if any(not values for values in domains) or math.prod(len(values) for values in domains) > \
+            _MAX_MIN_COMBOS[min(len(kept), _MAX_MIN_COL_ARGS)]:
+        return None
+    node_of = {_operand_column(sub): sub for sub in ast.walk(node) if _operand_column(sub)}
+    evaluator = ConstraintEvaluator()      # 项目的约束求值器，和出表后的逐行检查是同一个
+
+    def compare(op: type, a: ast.AST, b: ast.AST) -> ast.AST:
+        """两项比较；两边都是常数或同一列时，结果与取值无关，直接算出来。"""
+        if isinstance(a, ast.Attribute) and _operand_column(a) == _operand_column(b):
+            a = b = ast.Constant(value=1)
+        if isinstance(a, ast.Constant) and isinstance(b, ast.Constant):
+            return ast.Constant(value=evaluator.compare(op(), a.value, b.value))
+        return ast.Compare(left=a, ops=[op()], comparators=[b])
+
+    def resolved(n: ast.AST) -> ast.AST:
+        """常数和没被取值的「参数.属性」原样保留，其余用当前取值算成常数。"""
+        if is_plain(n) and _operand_column(n) not in enum_cols:
+            return n
+        if _max_min_func(n) and len(n.args) == 1:          # 只有一个参数的 max()/min() 就是这个参数本身
+            n = n.args[0]
+        value = evaluator.visit(n)
+        if not isinstance(value, (bool, int, float, str)):
+            raise ValueError("not a constant: {!r}".format(value))
+        return ast.Constant(value=value)
+
+    def decide(x: ast.AST, items: List[ast.AST]) -> List[ast.AST]:
+        """取值代进去以后，这个比较写成若干项。"""
+        # 常数只留一个（max 留最大的，min 留最小的）；同一个「参数.属性」写了两遍也只留一个
+        constants = [item.value for item in items if isinstance(item, ast.Constant)]
+        items = list({_operand_column(item): item for item in items if isinstance(item, ast.Attribute)}.values())
+        if constants:
+            items.append(ast.Constant(value=(max if func == "max" else min)(constants)))
+
+        if op in (ast.Eq, ast.NotEq):
+            def pick(i: int) -> List[ast.AST]:
+                """X == max(A, B, ...)：A 不小于其余时就是 X == A，否则在其余参数里接着挑最大的。"""
+                head, rest = compare(op, x, items[i]), items[i + 1:]
+                if not rest:
+                    return [head]
+                cond = _bool_node([compare(ast.GtE if func == "max" else ast.LtE, items[i], other) for other in rest])
+                return _require_if(cond, [head]) + _require_if(ast.UnaryOp(op=ast.Not(), operand=cond), pick(i + 1))
+            return pick(0)
+        if (func == "max") == (op in (ast.Gt, ast.GtE)):
+            return [compare(op, x, item) for item in items]             # X >= max(A, B) 即 X >= A 且 X >= B
+        return [_bool_node([compare(op, x, item) for item in items], is_and=False)]   # X < max(A, B) 即 X < A 或 X < B
+
+    terms: List[ast.AST] = []
+    undecided = 0
+    for values in _product(*domains):
+        evaluator.context = {}                 # 取值上下文：{参数: {属性: 取值}}
+        for col, value in zip(enum_cols, values):
+            evaluator.context.setdefault(node_of[col].value.id, {})[node_of[col].attr] = value
+        try:
+            x = resolved(left)
+            new = decide(x, [resolved(arg) for arg in call.args])
+        except Exception:
+            undecided += 1       # 这个组合算不出来（例如除数为 0、取值是 None）：不写行，留给出表后的逐行检查
+            continue
+        here = conds + [ast.Compare(left=node_of[col], ops=[ast.Eq()], comparators=[ast.Constant(value=v)])
+                        for col, v in zip(enum_cols, values)]
+        if not here and any(_is_bool(item, False) for item in new):
+            return None           # 整条恒假：没法写进 PICT
+        terms += _require_if(_bool_node(here), new)    # 某个组合下恒假时，这里变成「这些条件不能同时成立」
+    # 每个组合都算不出来：没法改写
+    return None if undecided == math.prod(len(values) for values in domains) else terms
+
+
+def _max_min_terms(node: ast.AST, parameters: Optional[Dict[str, List[Any]]],
+                   conds: List[ast.AST]) -> Optional[List[ast.AST]]:
+    """把表达式改写成若干项（全部成立）；没有可改写的 max()/min() 或算术比较时返回 None。
+
+    conds 是外层条件（所在三元的条件成立、所在 or 的其余分支不成立）：改写出来的项只在
+    这些条件都成立时才要求。
+    """
+    if isinstance(node, ast.Compare):
+        if len(node.ops) == 1:
+            return _expand_max_min(node, parameters, conds) if _is_max_min_compare(node) else None
+        operands = [node.left] + list(node.comparators)          # 链式比较：拆成两两比较，按「全部成立」处理
+        node = ast.BoolOp(op=ast.And(), values=[ast.Compare(left=a, ops=[op], comparators=[b])
+                                                for a, op, b in zip(operands, node.ops, operands[1:])])
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        negated = _negate(node.operand)        # 先取反再改写，例如 not (X == max(a, b)) -> X != max(a, b)
+        return None if negated is None else _max_min_terms(negated, parameters, conds)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        # and：带比较的项各自改写；其余项在顶层照常翻译，在三元、or 里面则作为条件带上
+        plain = [value for value in node.values if not _has_max_min_compare(value)]
+        if len(plain) == len(node.values):
+            return None
+        terms = []
+        for value in node.values:
+            if value in plain:
+                terms += _require_if(_bool_node(conds), [value])
+                continue
+            part = _max_min_terms(value, parameters, conds + [_bool_node(plain)] if plain and conds else conds)
+            # 改写不了的项照常翻译，翻译不了就丢掉，不影响其他项
+            terms += part if part else _require_if(_bool_node(conds), [value])
+        return terms
+    # or：其余分支都不成立时，这一支才必须成立；三元：条件成立时要求一个分支，不成立时要求另一个分支
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        branches = [(value, [v for j, v in enumerate(node.values) if j != i]) for i, value in enumerate(node.values)]
+    elif isinstance(node, ast.IfExp):
+        branches = [(node.body, [ast.UnaryOp(op=ast.Not(), operand=node.test)]), (node.orelse, [node.test])]
+    else:
+        return None
+    terms = []
+    for branch, others in branches:
+        if not _has_max_min_compare(branch) and not isinstance(node, ast.IfExp):
+            continue                      # or 的这一支不要求成立
+        rest = _negate(others[0] if len(others) == 1 else ast.BoolOp(op=ast.Or(), values=others))
+        if rest is None or any(_has_max_min_compare(o) for o in others):    # 其余分支里也有 max()/min() 的比较，没法取反
+            return None
+        # 三元里不含 max()/min() 比较的分支，在其余条件下也必须成立
+        part = _max_min_terms(branch, parameters, conds + [rest]) if _has_max_min_compare(branch) \
+            else _require_if(_bool_node(conds + [rest]), [branch])
+        if part is None:
+            return None
+        terms += part
+    return terms or None
+
+
+# ---- 稀疏析取判定（origin/main: 81023a5）------------------------------------------- #
+_SPARSE_MIN_BRANCHES = 20            # 只有支数 >= 20 的析取才进入候选池
+_SPARSE_DENSITY_THRESHOLD = 1e-4     # 主判据：允许密度低于该值 -> PICT 基本命中不了
+_SPARSE_FALLBACK_MIN_COLUMNS = 10    # 备用判据（拿不到值域时）：引用列数
+_SPARSE_FALLBACK_MIN_CMP_PER_BRANCH = 8.0  # 备用判据：每支的原子比较数
+
+
+def sparse_disjunction_metrics(expr, domains: Optional[Dict[str, int]] = None):
+    """统计一条约束里「最大析取」的规模指标，用于判定 PICT 是否可能解动。
+
+    标定依据（2026-12-07，13 份 test_data + 24 份 domain_data 全量普查，只有 2 条命中候选池）：
+      A dtype 组合表 : 103 支 / 6 列 / 4.7 比较每支 / 密度 1.43e-2 -> PICT 实测**收敛**
+      B 多列白名单表 :  26 支 / 16 列 / 11.7 比较每支 / 密度 2.09e-6 -> PICT 实测**单条即超时**
+    两者密度相差约 6,800 倍，阈值 1e-4 位于其间（距 A 143 倍、距 B 48 倍余量）。
+
+    :param expr: 约束表达式文本
+    :param domains: {列名: 取值数}，用于精确密度；缺列时密度为 None
+    :return: dict(branches, columns, comparisons, cmp_per_branch, density) 或 None（不是大 Or）
+    """
+    try:
+        body = ExpressionPreprocessor.parse_expression(expr)
+    except SyntaxError:
+        return None
+    best = None
+    for node in ast.walk(body):
+        if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
+            continue
+        branches = len(node.values)
+        if branches < _SPARSE_MIN_BRANCHES:
+            continue
+        columns: List[str] = []
+        comparisons = 0
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Compare):
+                continue
+            comparisons += 1
+            left = getattr(sub, "left", None)
+            if isinstance(left, ast.Attribute) and isinstance(left.value, ast.Name):
+                column = left.value.id + "_" + left.attr
+                if column not in columns:
+                    columns.append(column)
+        product = 1
+        unknown = 0
+        for column in columns:
+            size = (domains or {}).get(column)
+            if size:
+                product *= size
+            else:
+                unknown += 1
+        density = None
+        if unknown == 0 and product > 1:
+            density = branches / product
+        candidate = {
+            "branches": branches,
+            "columns": len(columns),
+            "comparisons": comparisons,
+            "cmp_per_branch": comparisons / branches,
+            "density": density,
+        }
+        if best is None or candidate["branches"] > best["branches"]:
+            best = candidate
+    return best
+
+
+def pict_unsolvable_reason(expr, domains: Optional[Dict[str, int]] = None) -> Optional[str]:
+    """该约束是否「PICT 表达/求解不了」；命中时返回原因字符串（用于日志与记账）。"""
+    metrics = sparse_disjunction_metrics(expr, domains)
+    if metrics is None:
+        return None
+    if metrics["density"] is not None and metrics["density"] < _SPARSE_DENSITY_THRESHOLD:
+        return "sparse_disjunction(density={:.2e},branches={},columns={})".format(
+            metrics["density"], metrics["branches"], metrics["columns"])
+    if (metrics["columns"] >= _SPARSE_FALLBACK_MIN_COLUMNS
+            and metrics["cmp_per_branch"] >= _SPARSE_FALLBACK_MIN_CMP_PER_BRANCH):
+        return "sparse_disjunction(fallback:columns={},cmp_per_branch={:.1f},branches={})".format(
+            metrics["columns"], metrics["cmp_per_branch"], metrics["branches"])
+    return None
+
+
+
 def _translate_constraint(expr: str, columns: set,
                           parameters: Optional[Dict[str, List[Any]]] = None,
-                          param_names=None) -> Tuple[Optional[str], List[str]]:
+                          param_names=None, rewrite_arithmetic: bool = True) -> Tuple[Optional[str], List[str]]:
     """翻译单条约束；返回 (pict_text 或 None, warnings)。None 表示应剔除。
 
+    ``rewrite_arithmetic`` 为假时，带算术的比较不做改写。
     ``param_names`` 为真实参数名清单：若参数名是 Python 关键字（如 ``from``），
     先在文本层转义为 ``from_`` 通过 ast.parse，再还原 AST 名称，下游列名仍按
     真实参数名（``from_range_value``）生成。
@@ -2312,7 +2716,24 @@ def _translate_constraint(expr: str, columns: set,
         tree = ExpressionPreprocessor.parse_expression(expr, param_names)
     except SyntaxError as exc:
         return None, ["python syntax error: {}".format(exc)]
-    lines = _translate_expr(tree.body, columns, warnings, parameters)
+    original, node = tree.body, tree.body
+    if rewrite_arithmetic and _has_arith(node):
+        # 比较的一方带算术：包成只有一个参数的 max()，和 max()/min() 的比较用同一个办法改写
+        node = _wrap_arith(node)
+    lines = None
+    if _has_max_min_compare(node):
+        # 有 max()/min() 的比较：先改写成只用两列比较的若干项，逐项翻译（翻译不了的项按 and 的原规则丢掉）
+        terms = _max_min_terms(node, parameters, [])
+        if terms is not None:
+            parts = [_translate_expr(term, columns, warnings, parameters) for term in terms]
+            if not terms or any(part is not None for part in parts):
+                lines = [line for part in parts if part for line in part]
+        if lines is None:
+            # 超出 PICT 承受能力，或这个位置没法改写：按原表达式处理
+            warnings.append("comparison with max()/min() or arithmetic not rewritten: "
+                            "too large for PICT or not expressible")
+    if lines is None:
+        lines = _translate_expr(original, columns, warnings, parameters)
     if lines is None:
         return None, warnings
     if not lines:
@@ -2385,11 +2806,30 @@ def convert_domain_json_to_pict_model(operator_name: str,
 
     pict_constraints: List[str] = []
     dropped_constraints: List[str] = []
+    unsolvable_constraints: List[str] = []
     constraint_map: Dict[str, List[str]] = {}
+    lines_without_arithmetic: List[str] = []
     col_set = set(columns)
+    param_names = list(raw_parameters.keys())
+    # 列名 -> 取值数：密度判据用（parameters 是展平后的 {列: token 列表}）
+    column_domain_sizes = {
+        name: len(values) for name, values in (parameters or {}).items() if isinstance(values, list)
+    }
     for c in constraints:
-        translated, ws = _translate_constraint(
-            c, col_set, typed_domains, list(raw_parameters.keys()))
+        # 稀疏大析取：PICT 表达得出来但搜索命中不了（实测 26 支 / 16 列 / 密度 2e-6 -> 30 s 超时）。
+        # 这类约束不进模型，改由 Z3 逐 case 保证（Z3 拿的是全量 constraints_in_parameters）。
+        unsolvable_reason = pict_unsolvable_reason(c, column_domain_sizes)
+        if unsolvable_reason:
+            unsolvable_constraints.append(c)
+            warnings.append(
+                "pict-unsolvable constraint excluded from model ({}): {}".format(
+                    unsolvable_reason, c[:80]))
+            logger.warning(
+                "operator=%s PICT cannot solve this constraint reliably, excluded from model "
+                "(enforced by Z3 instead): %r | %s",
+                operator_name, c[:120], unsolvable_reason)
+            continue
+        translated, ws = _translate_constraint(c, col_set, typed_domains, param_names)
         if translated is None:
             dropped_constraints.append(c)
             warnings.extend(ws or ["untranslatable constraint dropped: {}".format(c[:80])])
@@ -2403,6 +2843,8 @@ def convert_domain_json_to_pict_model(operator_name: str,
             pict_lines = [line for line in translated.splitlines() if line.strip()]
             constraint_map[c] = pict_lines
             pict_constraints.extend(pict_lines)
+            without_arith, _ = _translate_constraint(c, col_set, typed_domains, param_names, False)
+            lines_without_arithmetic += (without_arith or "").splitlines()
             logger.info("[pict-translate] MAPPED  : %s || -> %d pict line(s)", c, len(pict_lines))
             for line in pict_lines:
                 logger.info("[pict-translate]    ->   : %s", line)
@@ -2431,10 +2873,12 @@ def convert_domain_json_to_pict_model(operator_name: str,
         constraints=constraints,
         pict_constraints=pict_constraints,
         dropped_constraints=dropped_constraints,
+        unsolvable_constraints=unsolvable_constraints,
         warnings=warnings,
         operator_name=operator_name,
         token_map=token_map,
-        constraint_map=constraint_map
+        constraint_map=constraint_map,
+        lines_without_arithmetic=lines_without_arithmetic,
     )
 
 
@@ -2505,6 +2949,40 @@ def _coerce_value(v: str) -> Any:
     except ValueError:
         return v
 
+
+def collect_unenforced_origins(model, removed_lines) -> Dict[str, str]:
+    """返回「组合期无法保证」的表达式 -> 原因。
+
+    后过滤的判定集 = 全部约束 - 本函数返回的键集合。
+
+    不入集合的三类：
+      relaxed            : 该表达式的任一 PICT 行被松弛移除。**部分松弛也算整条**——
+                           残留行语义已弱于原文，用原文判会大面积误杀（实测 149/149 全灭）。
+      translation_dropped: PICT 无法表达，从未进入模型。
+      （恒真：翻译结果为 0 行，永远成立，没有语义可丢，故不记录。）
+
+    这些约束改由 Z3 保证：correct_case -> correct_operator_param -> solve_z3_constraints
+    拿到的是全量 constraints_in_parameters，失败即丢弃该 case。
+
+    :param model: PictModel（可为 None，表示模型未建立）
+    :param removed_lines: execute_pict 报告的 removed_constraints（PICT 行级）
+    :return: {原始表达式: "relaxed" | "translation_dropped"}
+    """
+    unenforced: Dict[str, str] = {}
+    if model is None:
+        return unenforced
+    removed = set(removed_lines or ())
+    for origin, lines in (getattr(model, "constraint_map", None) or {}).items():
+        if not lines:
+            continue  # 恒真（VACUOUS）：0 行，不判也永远成立
+        if removed and any(line in removed for line in lines):
+            unenforced[origin] = "relaxed"
+    for expr in (getattr(model, "dropped_constraints", None) or ()):
+        unenforced[expr] = "translation_dropped"
+    # 翻译得出来、但 PICT 搜索命中不了的稀疏大析取：不进模型，同样不参与组合期判定
+    for expr in (getattr(model, "unsolvable_constraints", None) or ()):
+        unenforced.setdefault(expr, "pict_unsolvable")
+    return unenforced
 
 def _parse_tsv(text: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     """解析 PICT TSV 输出（跳过 Constraints Warning / Input Error 等非表格行）。"""
@@ -2593,6 +3071,9 @@ def execute_pict(
 
         param_lines, cons_lines = _split_model(model_text)
         remaining = list(cons_lines)
+        # 不改写算术时的约束行；模型里有按算术改写的行时，第一次超时就换成它们重试
+        plain = list(getattr(model, "lines_without_arithmetic", None) or [])
+        plain = [] if plain == remaining else plain
         rounds: List[PictRoundResult] = []
         removed: List[str] = []
         final_category = PictFailureCategory.MODEL_SYNTAX_ERROR
@@ -2612,6 +3093,16 @@ def execute_pict(
                     failure_category=PictFailureCategory.TIMEOUT, returncode=None,
                     stderr="timeout after {}s".format(timeout), stdout="")
                 rounds.append(round_result)
+                if plain:
+                    # 按算术改写的行有时会让 PICT 超时：第一次超时先换成不改写算术时的约束行再重试。
+                    # 这些约束仍由出表后的逐行检查生效，所以不记入 removed
+                    kept = [line for line in plain if line not in removed]
+                    logger.warning("pict round %d timed out; dropped the lines rewritten from arithmetic "
+                                   "(%d -> %d constraint lines) and will retry", round_idx, len(remaining), len(kept))
+                    remaining[:] = kept
+                    plain = []
+                    final_category = PictFailureCategory.TIMEOUT
+                    continue
                 # M1-2：超时批量松弛。依据（2026-11-17 实测）：PICT 对这类模型呈
                 # 双峰分布——可解时 1s 出结果，不可解时 600s 也无进展；且瓶颈是
                 # 模型级耦合总量而非单行复杂度（移除组与保留组的单行复杂度区间
@@ -2646,6 +3137,14 @@ def execute_pict(
                 failure_category=category, returncode=res.returncode,
                 stderr=cleaned_err, stdout=cleaned_out)
             rounds.append(round_result)
+            if category == PictFailureCategory.TIMEOUT and plain:     # 同上：换成不改写算术时的约束行
+                kept = [line for line in plain if line not in removed]
+                logger.warning("pict round %d timed out (exit); dropped the lines rewritten from arithmetic "
+                               "(%d -> %d constraint lines) and will retry", round_idx, len(remaining), len(kept))
+                remaining[:] = kept
+                plain = []
+                final_category = PictFailureCategory.TIMEOUT
+                continue
 
             if write_artifacts:
                 _write_json("{}_round_{:02d}_stderr.txt".format(base, round_idx),

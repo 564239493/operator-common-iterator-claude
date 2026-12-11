@@ -7,6 +7,7 @@
 """
 import ast
 import json
+import math
 import os
 import random
 from typing import Dict, List
@@ -27,8 +28,16 @@ logger = LazyLogger()
 
 
 class CaseGenerate:
-    def __init__(self, operator_name, params_role: Dict[str, str], global_role_definitions: Dict = None):
+    def __init__(self, operator_name, params_role: Dict[str, str], global_role_definitions: Dict = None,
+                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42):
         self.operator_name = operator_name
+        self.dim_axes_profile = dim_axes_profile
+        self.dim_axes_scene = dim_axes_scene
+        self.axis_resolver = None
+        if dim_axes_profile is not None and dim_axes_scene is not None:
+            from agent.generators.operator_param_models.axis_resolver import AxisShapeResolver
+
+            self.axis_resolver = AxisShapeResolver(dim_axes_scene, seed=dim_axes_seed)
         # 参数的角色，确定每个参数的角色，示例：
         # {
         #   "x1": "role_data_generic",
@@ -121,7 +130,7 @@ class CaseGenerate:
         return choose_rule
 
     def generate_case(self, param_combination: Dict[str, ParameterPropertyData],
-                      case_config_template: CaseConfig = None):
+                      case_config_template: CaseConfig = None, case_index: int = 0):
         """
         根据输入的参数取值，生成case data，格式为CaseConfig
         :param param_combination: 一组参数组合数据，参数组合后生成的每一组参数用例取值，用dict表示，第一层key为param_name,
@@ -137,7 +146,29 @@ class CaseGenerate:
         case_config.name = self.operator_name
         case_config.aclnn_name = self.operator_name
         input_case_list = []
+        resolver = self.axis_resolver
+        if resolver is not None:
+            row_layout = None
+            layout_params = resolver.scene.effective_layout_params
+            if layout_params:
+                parts = []
+                for lp in layout_params:
+                    layout_property = param_combination.get(lp)
+                    if layout_property is not None:
+                        parts.append(layout_property.range_value_profile or "")
+                    else:
+                        parts.append("")
+                row_layout = "_".join(parts) if len(parts) > 1 else parts[0]
+            case_params = {
+                name: getattr(prop, "range_value_profile", None)
+                for name, prop in param_combination.items()
+            }
+            resolver.begin_case(case_index, row_layout, case_params=case_params)
         for param_name, param_attributes in param_combination.items():
+            if getattr(param_attributes, "is_present", True) is False:
+                logger.debug(
+                    f"Skip absent optional param '{param_name}', operator : '{self.operator_name}'")
+                continue
             param_type = param_attributes.param_type
             param_dtype = self.generate_param_dtype(param_name, param_type, param_attributes.dtype)
             param_length = param_attributes.length
@@ -164,14 +195,65 @@ class CaseGenerate:
                     f"In generate case, operator : '{self.operator_name}', param : '{param_name}', range value ori is None")
                 # 如果某个可选参数可取值范围为None，则该参数不参与用例生成，即生成的用例中没有该参数
                 continue
+            if resolver is not None and param_name in resolver.scene.effective_layout_params:
+                # 多 layout 参数时，resolver.layout 是组合名（如 "BSND_PABBND"）；
+                # 按 layout_params 声明顺序切分组合名，把每段回填给对应参数，
+                # 下游 Z3 看到的是各参数自己的值（如 layoutQ="BSND", layoutKv="PA_BBND"）。
+                # 切分时按 layout_params 数量固定段数：前 n-1 段各取一个 _ 分隔的 token，
+                # 剩余部分整体作为最后一段（兼容 PA_BBND 这种含 _ 的取值）。
+                layout_params_list = resolver.scene.effective_layout_params
+                n = len(layout_params_list)
+                if n > 1:
+                    segments = resolver.layout.split("_")
+                    # 前 n-1 段各取一个 token，剩余整体作为最后一段
+                    head = segments[:n-1]
+                    tail = "_".join(segments[n-1:])
+                    split_segments = head + [tail]
+                    idx = layout_params_list.index(param_name)
+                    segment = split_segments[idx] if idx < len(split_segments) else ""
+                else:
+                    segment = resolver.layout
+                param_attributes = param_attributes.model_copy(
+                    update={"range_value_profile": segment})
             if param_type in ParamModelConfig.TENSOR_ATK_TYPE:
                 param_shape = self.generate_param_shape(param_name, param_attributes.shape_property.dim_count,
                                                         param_attributes.shape_property.dim_value_profile)
+                if param_type == "tensors" and isinstance(param_length, int) and param_length > 1:
+                    # tensorList 元素总数 = 单张乘积 × 张数，不能超过 TENSOR_LIST_TOTAL_ELEMENT_LIMIT。
+                    # 初值阶段就把张数压下来，否则初值和 Z3 里的总量限制冲突，求解时要逐个丢弃初值重检
+                    param_length = min(param_length, max(
+                        1, ParamModelConfig.TENSOR_LIST_TOTAL_ELEMENT_LIMIT // math.prod(param_shape)))
+                axis_values = None
+                layout_name = None
+                if resolver is not None:
+                    if resolver.managed_tensor(param_name):
+                        param_shape, axis_values, layout_name = resolver.resolve(param_name)
+                    else:
+                        # 未在 dim_axes layouts 声明的张量（如 learnableSink/pseShift/
+                        # 左padding/公共前缀）：优先用文档识别出的轴序列 shape_axes，
+                        # 复用当前场景 dim_axes 的轴取值范围组装 shape；没有轴序列时
+                        # 回退文档/角色 shape，不再 fail-closed。
+                        shape_axes = getattr(param_attributes, "shape_axes", None)
+                        if isinstance(shape_axes, list) and shape_axes:
+                            param_shape, axis_values, layout_name = resolver.resolve_with_axes(
+                                param_name, shape_axes)
+                        else:
+                            logger.debug(
+                                "dim_axes uncovered tensor %s (scene=%s) has no shape_axes; "
+                                "fallback to document/role shape", param_name, resolver.scene.name)
+                            param_shape = self.generate_param_shape(
+                                param_name, param_attributes.shape_property.dim_count,
+                                param_attributes.shape_property.dim_value_profile)
+                else:
+                    param_shape = self.generate_param_shape(
+                        param_name, param_attributes.shape_property.dim_count,
+                        param_attributes.shape_property.dim_value_profile)
                 param_range = self.generate_param_range(param_name, param_attributes.range_value_profile, param_dtype,
                                                         param_shape)
                 input_case_config = InputCaseConfig(name=param_name, type=param_type, dtype=param_dtype,
                                                     shape=param_shape, range_values=param_range,
-                                                    format=param_attributes.format, length=param_length)
+                                                    format=param_attributes.format, length=param_length,
+                                                    axis_values=axis_values, layout=layout_name)
             else:
                 param_range = self.generate_param_range(param_name, param_attributes.range_value_profile,
                                                         param_dtype)
@@ -421,3 +503,70 @@ def eval_storage_layout(axes, shape, param_name, transposed=None):
         result.append(value)
     return result
 
+
+# ==================== value_expr 安全求值（标量派生通用通道） ====================
+
+_VALUE_EVAL_BINOPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.Pow: lambda a, b: a ** b,
+}
+_VALUE_EVAL_FUNCS = {"sqrt": math.sqrt, "abs": abs}
+
+
+def _eval_value_node(node, env):
+    """value_expr 白名单求值：数值常量/标量名/tensor.axis/tensor.shape[i]/
+    算术/sqrt()，其余一律 ValueError，绝不执行任意代码。"""
+    if isinstance(node, ast.Expression):
+        return _eval_value_node(node.body, env)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            raise ValueError(f"constant {node.value!r} not numeric")
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"unknown variable '{node.id}'")
+        return env[node.id]
+    if isinstance(node, ast.Attribute):
+        if not isinstance(node.value, ast.Name) or node.value.id not in env:
+            raise ValueError("attribute base must be a known tensor")
+        obj = env[node.value.id]
+        if not isinstance(obj, dict):
+            raise ValueError(f"'{node.value.id}' is not a tensor")
+        if node.attr == "shape":
+            return list(obj.get("shape") or [])
+        axes = obj.get("axis") or {}
+        if node.attr not in axes:
+            raise ValueError(f"tensor '{node.value.id}' has no axis '{node.attr}'")
+        return axes[node.attr]
+    if isinstance(node, ast.Subscript):
+        base = _eval_value_node(node.value, env)
+        idx = _eval_value_node(node.slice, env)
+        if not isinstance(base, list):
+            raise ValueError("subscript requires a list (tensor.shape[i])")
+        return base[int(idx)]
+    if isinstance(node, ast.BinOp) and type(node.op) in _VALUE_EVAL_BINOPS:
+        return _VALUE_EVAL_BINOPS[type(node.op)](
+            _eval_value_node(node.left, env), _eval_value_node(node.right, env))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _eval_value_node(node.operand, env)
+        return -val if isinstance(node.op, ast.USub) else val
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = _VALUE_EVAL_FUNCS.get(node.func.id)
+        if fn is None or len(node.args) != 1:
+            raise ValueError(f"function '{node.func.id}' not allowed")
+        return fn(_eval_value_node(node.args[0], env))
+    raise ValueError(f"node {type(node).__name__} not allowed in value_expr")
+
+
+def eval_value_expr(expr, env):
+    """标量派生通用求值（白名单 AST）。
+
+    env: ``tensor名 -> {"axis": {轴名: 值}, "shape": [..]}``，标量名 -> 数值。
+    非白名单节点/求值错误抛 ValueError，由调用方捕获后放弃（不写入）。
+    """
+    if not isinstance(expr, str) or not expr.strip():
+        raise ValueError("value_expr must be a non-empty string")
+    return _eval_value_node(ast.parse(expr, mode="eval"), env)

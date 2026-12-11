@@ -811,6 +811,11 @@ class CombinationConstraintGenerate:
                 relation_param.append(param_name)
             dtype_constraint_str = " and ".join(dtype_constraint)
             dtype_support_constraints.append(dtype_constraint_str)
+        if not dtype_support_constraints:
+            # 空列表时必须返回 None 而不是空串：空串会被调用方注入约束列表，
+            # 在 engine 编译期报 [C2001] Constraint expression cannot be empty 后被丢弃，
+            # 把「支持表缺席」伪装成生成器缺陷。「无支持表」等价于「无附加约束」。
+            return None, None
         dtype_support_constraints_str = " or ".join(f"({item})" for item in dtype_support_constraints)
         return dtype_support_constraints_str, relation_param
 
@@ -830,5 +835,8 @@ class CombinationConstraintGenerate:
                 relation_param.append(param_name)
             format_constraint_str = " and ".join(format_constraint)
             format_support_constraints.append(format_constraint_str)
+        if not format_support_constraints:
+            # 同 solve_dtype_support_description：空列表返回 None，避免空串约束。
+            return None, None
         format_support_constraints_str = " or ".join(f"({item})" for item in format_support_constraints)
         return format_support_constraints_str, relation_param

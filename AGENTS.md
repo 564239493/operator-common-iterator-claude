@@ -39,7 +39,13 @@ opencode 是顶层运行时；Python 只承担确定性业务（校验、用例�
 > EXTRACT 前强制场景收集（**设备优先三段式，唯一路径**）：场景信息来自
 > `--scenes "<场景描述>"` 预填文本或交互输入。固定顺序：① 先从文档"产品支持情况"
 > **支持（√）的设备中让用户选择设备类型**（硬性必要项；`--scenes` 也只先做设备
-> 对齐）；② 设备确定后再读文档识别**该设备下**的量化场景并让用户选择——场景=具体
+> 对齐）；② 设备确定后确定**该设备下**的量化场景并让用户选择——**算子命中
+> `dim_axes.json` 时直接取其 profile 的 `scenes` 让用户选择（**可多选**）**（生成阶段据此
+> 解析，不引入额外场景参数；多选时 case-count 每平台总数按场景数均分；命中但所选不在
+> profile 场景内会 fail-closed）；渲染 directive 时自动把场景 `layout_param`（如 inputLayout）
+> 收窄为场景 `layouts` 清单，约束格式取值只来自 dim_axes 场景、不再取文档更大枚举
+> （组合格式 `A_B`=输入 A/输出 B，见 `platform_dtype` §format）；未命中才读文档
+> 识别——场景=具体
 > 量化模板（非量化/伪量化/全量化-A8W8/K-C量化（A4W4）…，分类词不算场景；其它设备
 > 专属场景不得出现；该设备无任何量化场景→无场景维度，落盘 `null`，不得用"非量化"
 > 代替）；③ 可选参数取值（等值→fix、枚举→expand、大白话闭区间→展开整数序列）。
@@ -54,7 +60,8 @@ opencode 是顶层运行时；Python 只承担确定性业务（校验、用例�
 > 同样强制：认领前先在批次级确认**设备**（`servers.json` 与批次文档设备并集 + 逐文档
 > 支持矩阵），再由 `scripts/batch_scene.py resolve` 校验并提示不支持/未列出的文档；
 > 明确不支持/未列出的文档提示用户后跳过或继续。确认后的设备随 claim 以 `--scenes`
-> 传入每个单算子 run，**每个 run 再按自己的文档识别该设备下的量化场景并征询用户**
+> 传入每个单算子 run，**每个 run 再确定该设备下的量化场景（命中 `dim_axes.json` 取其
+> `scenes` 多选，否则按文档识别）并征询用户**
 > （批次原文已含唯一匹配场景时只回显确认）。legacy 全量场景扫描管线（scene-scanner
 > Agent + `scan-scenes` Skill + `check_scene_conflicts.py`）**已下线删除，禁止调用**
 > （原实现仅存 git 历史）。
@@ -84,7 +91,7 @@ opencode 是顶层运行时；Python 只承担确定性业务（校验、用例�
 /iterate-operator operator_docs/aclnnFoo.md --test-framework ttk --ttk-plugin /path/to/tests/assets  # 目录连同父目录/同级内容打包上传，解压后以目录传给 ttk --plugin
 /iterate-operator operator_docs/aclnnFoo.md --test-framework ttk --csv-plugin /path/to/fill_group_list_data.py  # 生成 cases_ttk.csv 后调用脚本填序列化 tensor，输出新的最终 CSV
 /iterate-directory operator_docs --max-iterations 3  # 串行执行目录中全部算子；未传 --scenes 时先列出设备并征询
-/iterate-directory operator_docs --scenes "A2非量化"  # 批次确认设备后逐文档透传；量化场景每个 run 内按文档再选
+/iterate-directory operator_docs --scenes "A2非量化"  # 批次确认设备后逐文档透传；量化场景每个 run 内确定（命中 dim_axes 取其 scenes 多选）
 /iterate-directory --batch-dir runs/batches/<batch-id>  # 恢复中断的批次
 /show-workforce  # 查看可用技能、子智能体和调度拓扑
 ```
@@ -204,6 +211,14 @@ opencode  # 启动 opencode
   `range()` 的上界能由 `len(p.shape) in dimensions`这类维度个数断言与常数推出时，改写成带 guard 的 `Implies` 合取。
   推不出或超限则回退 `ForAll`/`Exists`，求解失败仍 fail-closed；
   日志 `[Unroll]` / `[Unroll-Range]` 只表示发生展开，不是报错。
+- `param_constraint_solve/static_prefilter.py` → 确定性预检（默认开启）：进 Z3 冲突消解（`choice_no_conflicts_expr_core`）之前， 
+  用 Python 把文档约束在采样值上逐条求值，按固定顺序处理必然冲突的软静态；能就地修复的先修复（回代 / 就近重采样，值写回采样值），修不好才摘。
+  整 shape 修成不同维度数时，该参数原来的维度数意图（`len(x.shape) == N`）一并摘掉，撤销时恢复。
+  只动软静态、不改文档约束；dtype/format 不摘；Python 判不了的一律不碰，仍由 Z3 兜底；预检自身出错原样放行（fail-open）。
+  摘谁不再取决于 Z3 每轮返回的冲突核。
+  开关 `GlobalConfig.STATIC_PREFILTER_ENABLED` / `STATIC_PREFILTER_REPAIR`，
+  环境变量`STATIC_PREFILTER=0`、`STATIC_PREFILTER_REPAIR=0` 可临时关闭；
+  摘过东西时每次求解打一行 `[prefilter] operator '…': … dropped N (…), repaired M | kept K`。
 
 **executer/** — 执行适配层（SSH + ATK 上传运行）：
 
@@ -221,7 +236,7 @@ opencode  # 启动 opencode
 - `batch_state.py` — 批次状态迁移；场景未确认时 claim 返回 `needs_scene`
 - `batch_scene.py` — 批次设备清单（并集 + 逐文档支持矩阵）与场景确认；`resolve` 写入 `batch_state.scene`，可 `--skip-unsupported` 跳过不支持该设备的文档
 - `flow_control.py` — **阶段迁移唯一通道**：迭代流程的阶段推进（EXTRACT→GENERATE→EXECUTE→GATE→…）必须用 `python scripts/flow_control.py advance`，由其按状态机条件表裁决去向与迭代轮次递增；`run_state.py set-state` 仅限人工调试场景，流程中禁止用它做阶段迁移（iterate-operator 技能同款硬守卫）
-- `generate_cases.py` — 调 facade 生成用例；TTK 时自动扫描算子知识目录的 `aux_params.json`，向 cases.json 注入辅助参数（如 `groupListData`），并在 CSV 转换后调用 `materialize_group_list_data.py`；传入 `--csv-plugin` 时跳过上述文档驱动流程，改为用外部脚本对基础 CSV 做后处理（基础文件保留为 `cases_ttk.pre_plugin.csv`，插件输出写最终 `cases_ttk.csv`）
+- `generate_cases.py` — 调 facade 生成用例；TTK 时自动扫描算子知识目录的 `aux_params.json`，向 cases.json 注入辅助参数（如 `groupListData`），并在 CSV 转换后调用 `materialize_group_list_data.py`；传入 `--csv-plugin` 时跳过**全部内置序列化 tensor 流程**（插件值契约分析、`*_values` 生成与注入、`apply_plugin_case_contract`、groupListData materialize、算子专属 materialize），只产出结构 CSV（shapes/dtypes/formats/attributes 骨架），再用外部脚本对基础 CSV 做后处理（基础文件保留为 `cases_ttk.pre_plugin.csv`，插件输出写最终 `cases_ttk.csv`）；`ttk_plugin` 仍只用于 EXECUTE 的前置 metadata
 - `execute_cases.py` — 调 executer 执行用例；TTK ACLNN 检测到 `group_list_data_report.json` 时自动加载算子 `__input__` 插件（`golden_resolution=input_plugin`）
 - `operator_aux_params.py` — 从算子文档/知识目录识别值语义辅助参数，写 **run-local** `<run>/inputs/aux_params.json`（不写项目知识目录），供 generate_cases 注入 cases.json；`detect` 子命令可单独重跑识别
 - `materialize_group_list_data.py` — 从 CSV 指定辅助属性（`--attr-name`，默认 groupListData）取显式序列（支持 JSON 字符串），按 `--validator`（group_list_data / non_negative_monotonic）校验并写回 list，可选清空目标 tensor 的 `input_data_ranges`；供 generation 自动调用
