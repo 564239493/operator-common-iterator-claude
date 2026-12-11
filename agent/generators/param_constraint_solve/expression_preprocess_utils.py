@@ -262,29 +262,23 @@ class ASTtoZ3Converter(ast.NodeVisitor):
     def visit_IfExp(self, node):
         return z3.If(self.visit(node.test), self.visit(node.body), self.visit(node.orelse))
 
-    def _is_pure_guard(self, node):
-        """检查 AST 节点是否完全由 is None / is not None 检查组成（守卫条件）"""
-        if isinstance(node, ast.Compare):
-            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
-                if len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value is None:
-                    return True
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
-            return all(self._is_pure_guard(v) for v in node.values)
-        return False
-
     def visit_BoolOp(self, node):
-        if isinstance(node.op, ast.And):
-            guards = [v for v in node.values if self._is_pure_guard(v)]
-            rests = [v for v in node.values if not self._is_pure_guard(v)]
-            if guards and rests:
-                guard_exprs = [self.visit(g) for g in guards]
-                rest_exprs = [self.visit(r) for r in rests]
-                return z3.Implies(z3.And(*guard_exprs), z3.And(*rest_exprs))
-            vals = [self.visit(v) for v in node.values]
-            return z3.And(*vals)
-        elif isinstance(node.op, ast.Or):
-            vals = [self.visit(v) for v in node.values]
+        """And/Or 直接映射为 z3.And / z3.Or，不再做守卫提升。
+
+        历史缺陷（2026-12-09 定位）：曾按 _is_pure_guard 判定，把
+        `A(纯 presence 检查) and B(其余)` 译成 `Implies(A, B)`。它不等价于 `A and B`
+        （正确形式是 `A and (A -> B)`，等价于 `A and B`），漏掉 A 本身后，
+        A 为假的赋值会让整支恒真。后果：C-022（场景×dtype 白名单，10456 字符/26 支）
+        被译成 26 个 `Implies(presence, dtype组合)` 的析取，任意行都至少让 25 支
+        前提为假 -> 整条恒真（verify_relation_exprs 判 tautology），实测
+        `x.dtype = fp8_e4m3fn and weight.dtype = int8` 也能通过。
+        可选参数的属性在 Z3 中是普通自由变量，不需要守卫保护。
+        """
+        vals = [self.visit(v) for v in node.values]
+        if isinstance(node.op, ast.Or):
             return z3.Or(*vals)
+        # And 以及其它布尔连接按合取处理（fail-closed：宁严勿松）
+        return z3.And(*vals)
 
     def visit_UnaryOp(self, node):
         op = self.visit(node.operand)
