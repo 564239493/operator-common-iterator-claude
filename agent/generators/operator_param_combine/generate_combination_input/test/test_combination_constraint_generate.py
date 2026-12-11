@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import List
 
 import pytest
 
+import agent.generators.operator_param_combine.generate_combination_input.combination_constraint_generate as ccg
 from agent.generators.operator_param_combine.generate_combination_input.combination_constraint_generate import (
     CombinationConstraintGenerate,
 )
@@ -266,6 +268,84 @@ class TestPruneInvalidSubclauses:
         """
         expr = f"({DIM_INDEX_CLAUSE} and x1.shape[2] == x2.shape[1]) or {RANK_CLAUSE}"
         assert CombinationConstraintGenerate._prune_invalid_subclauses(expr, _reject_dim_index) is None
+
+
+class TestCheckConstraintExprLogging:
+    """
+    check_constraint_expr 丢弃 / 降级约束时必须留痕（原先收集了 dropped_records 却没有任何日志）。
+    """
+
+    @staticmethod
+    def _rule(exprs: List[str], expr_type: str = "shape_value_dependency"):
+        """
+        构造只含约束列表的最小 operator_rule_data。
+
+        :param exprs: 约束表达式原文
+        :param expr_type: 约束类型（默认用非白名单类型，才会走完整判定）
+        :return: SimpleNamespace，可直接喂给 CombinationConstraintGenerate
+        """
+        constraints = [SimpleNamespace(expr=expr, expr_type=expr_type) for expr in exprs]
+        return SimpleNamespace(operator_name="unit_test_op", inputs={}, outputs={},
+                               constraints_in_parameters=constraints)
+
+    @staticmethod
+    def _collect(monkeypatch) -> List[str]:
+        """
+        换成假 logger 收集告警：不写文件，也不依赖全局 logger 是否初始化。
+
+        :param monkeypatch: pytest monkeypatch fixture
+        :return: 收集到的消息列表（按调用顺序追加）
+        """
+        messages: List[str] = []
+
+        class FakeLogger:
+            """只收集 warning 的 logger。"""
+
+            def warning(self, message, *args):
+                messages.append(message % args)
+
+        monkeypatch.setattr(ccg, "logger", FakeLogger())
+        return messages
+
+    def test_dropped_constraint_is_logged(self, monkeypatch) -> None:
+        """
+        整条不可表达（维下标）：返回空列表，并打一条含原文、原因标签和汇总的告警。
+        """
+        messages = self._collect(monkeypatch)
+        kept = CombinationConstraintGenerate(self._rule([DIM_INDEX_CLAUSE])).check_constraint_expr({})
+        assert kept == []
+        dropped = [m for m in messages if "DROPPED" in m]
+        assert len(dropped) == 1
+        assert DIM_INDEX_CLAUSE in dropped[0]
+        assert "why=unknown_name" in dropped[0]
+        assert "dim_refs=x1,x2" in dropped[0]
+        assert any("1 dropped, 0 pruned, 0 kept (of 1)" in m for m in messages)
+
+    def test_pruned_constraint_is_logged(self, monkeypatch) -> None:
+        """
+        子句级降级（摘掉维下标合取项、保留 dtype 合取项）：返回降级后的表达式，并打一条含前后对比的告警。
+        """
+        messages = self._collect(monkeypatch)
+        expr = f"{DTYPE_CLAUSE} and {DIM_INDEX_CLAUSE}"
+        kept = CombinationConstraintGenerate(self._rule([expr])).check_constraint_expr({})
+        assert kept == [f"({DTYPE_CLAUSE})"]
+        pruned = [m for m in messages if "PRUNED" in m]
+        assert len(pruned) == 1
+        assert expr in pruned[0] and DTYPE_CLAUSE in pruned[0]
+        assert not any("DROPPED" in m for m in messages)
+        assert any("0 dropped, 1 pruned, 1 kept (of 1)" in m for m in messages)
+
+    def test_intact_and_whitelisted_constraints_are_not_reported(self, monkeypatch) -> None:
+        """
+        全部可表达、或属于白名单类型：不丢不降级，不打任何告警（避免正常路径刷屏）。
+        """
+        messages = self._collect(monkeypatch)
+        kept = CombinationConstraintGenerate(self._rule([DTYPE_CLAUSE])).check_constraint_expr({})
+        assert kept == [DTYPE_CLAUSE]
+        # 白名单类型直接放行，即使含维下标也不算丢弃/降级
+        rule = self._rule([DIM_INDEX_CLAUSE], expr_type="shape_equality")
+        assert CombinationConstraintGenerate(rule).check_constraint_expr({}) == [DIM_INDEX_CLAUSE]
+        assert messages == []
 
 
 if __name__ == "__main__":

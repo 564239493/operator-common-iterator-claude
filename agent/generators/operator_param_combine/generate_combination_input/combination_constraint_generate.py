@@ -13,6 +13,9 @@ from agent.generators.operator_param_combine.combination_result_generator.constr
 if TYPE_CHECKING:
     from agent.generators import OperatorRule
 from agent.generators.data_definition.constants import ParamModelConfig, DataMatchMap
+from agent.generators.common_utils.logger_util import LazyLogger
+
+logger = LazyLogger()
 
 
 @dataclass(frozen=True)
@@ -499,6 +502,8 @@ class CombinationConstraintGenerate:
         valid_expr_list = []
         dropped_records: List[DroppedRecord] = []
         valid_factor_refs: Set[str] = set()
+        operator_name = getattr(self.operator_rule_data, "operator_name", "") or ""
+        pruned_count = 0
         if parameters:
             for param_name, attrs in parameters.items():
                 for attr_name, values in attrs.items():
@@ -518,40 +523,57 @@ class CombinationConstraintGenerate:
                     CombinationConstraintGenerate.replace_shape_len_to_dimension(expr=raw_expr))
                 continue
 
+            # 整条不过 -> 子句级降级：摘除不可表达原子子句，保留其余；降不下来就整条丢弃
             if self.is_valid_combinatorial_constraint(raw_expr):
                 candidate = raw_expr
             else:
-                # 整条不过 -> 子句级降级：摘除不可表达原子子句，保留其余
                 candidate = CombinationConstraintGenerate._prune_invalid_subclauses(
                     raw_expr, self.is_valid_combinatorial_constraint)
+            drop, detail = None, ""
             if candidate is None:
                 unknown_names = sorted(
                     _collect_name_ids(raw_expr, self._param_names) - self._ALLOWED_NAMES)
                 dim_refs = CombinationConstraintGenerate.detect_unrepresentable_dim_index(raw_expr)
-                dropped_records.append(DroppedRecord(
-                    expr=constraint.expr,
-                    reason="clause pruned: unknown name / unrepresentable dim index, not safely prunable",
-                    detail=";".join(
-                        part for part in (
-                            f"unknown_names={','.join(unknown_names)}" if unknown_names else "",
-                            f"dim_refs={','.join(dim_refs)}" if dim_refs else "",
-                        ) if part
-                    ),
-                ))
+                drop = "unknown_name"
+                detail = ";".join(
+                    part for part in (
+                        f"unknown_names={','.join(unknown_names[:3])}" if unknown_names else "",
+                        f"dim_refs={','.join(dim_refs[:3])}" if dim_refs else "",
+                    ) if part
+                )
+            else:
+                valid_expr = CombinationConstraintGenerate.replace_shape_len_to_dimension(expr=candidate)
+                if parameters and not self._is_semantically_valid_for_combination(
+                        valid_expr, valid_factor_refs, parameters):
+                    # 整条不合语义 -> 子句级降级，保留合法子句；降不下来就整条丢弃
+                    full_expr = valid_expr
+                    valid_expr = self._prune_semantically_valid(valid_expr, valid_factor_refs, parameters)
+                    if valid_expr is None:
+                        drop = "semantic"
+                else:
+                    full_expr = valid_expr
+            if drop is not None:
+                dropped_records.append(DroppedRecord(expr=constraint.expr, reason=drop, detail=detail))
+                logger.warning(
+                    "operator=%s combination stage DROPPED constraint (enforced by Z3 only): "
+                    "why=%s type=%s detail=%s | expr=%r",
+                    operator_name, drop, constraint.expr_type, detail, constraint.expr,
+                )
                 continue
-
-            valid_expr = CombinationConstraintGenerate.replace_shape_len_to_dimension(expr=candidate)
-            if parameters and not self._is_semantically_valid_for_combination(
-                    valid_expr, valid_factor_refs, parameters):
-                # 整条不合语义 -> 子句级降级，保留合法子句
-                valid_expr = self._prune_semantically_valid(valid_expr, valid_factor_refs, parameters)
-                if valid_expr is None:
-                    dropped_records.append(DroppedRecord(
-                        expr=constraint.expr,
-                        reason="gate2 semantic reject (factor-ref/numeric/literal), not safely prunable",
-                    ))
-                    continue
+            if candidate != raw_expr or valid_expr != full_expr:
+                # 子句级降级：约束被削弱（摘掉了不可表达的子句），PICT 只按削弱后的版本保证
+                pruned_count += 1
+                logger.warning(
+                    "operator=%s combination stage PRUNED constraint: type=%s | before=%r | after=%r",
+                    operator_name, constraint.expr_type, constraint.expr, valid_expr,
+                )
             valid_expr_list.append(valid_expr)
+        if dropped_records or pruned_count:
+            logger.warning(
+                "operator=%s combination stage: %d dropped, %d pruned, %d kept (of %d)",
+                operator_name, len(dropped_records), pruned_count, len(valid_expr_list),
+                len(self.operator_rule_data.constraints_in_parameters),
+            )
         return valid_expr_list
 
     def _is_semantically_valid_for_combination(
