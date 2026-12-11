@@ -434,6 +434,40 @@ class CombinationInputGenerate:
                 return only
         return _NO_DEFAULT
 
+    @staticmethod
+    def _same_scalar(left, right) -> bool:
+        """类型敏感的标量相等（避免 Python ``False == 0`` 把 bool/int 混为一谈）。"""
+        return type(left) is type(right) and left == right
+
+    def _fallback_scalar_default(self, dtype_norm, range_value_profile):
+        """可选标量缺 default_value 时的兜底默认值（保证"不传"也带合法显式值）。
+
+        - 有候选域且 dtype 零值（int→0 / bool→False / float→0.0 / string→""）
+          在域内：取零值；
+        - 有候选域但零值不在域内：取域内第一个标量候选，避免写出非法值；
+        - 无候选域：按 dtype 取零值。
+        """
+        candidates = [
+            value for value in (range_value_profile or [])
+            if not isinstance(value, (list, dict, tuple, set))
+        ]
+        dtype_text = str(dtype_norm or "").lower()
+        if dtype_text in ParamModelConfig.BOOL_DTYPE:
+            zero = False
+        elif dtype_text in ParamModelConfig.INT_DTYPE:
+            zero = 0
+        elif dtype_text in ParamModelConfig.FLOAT_DTYPE:
+            zero = 0.0
+        elif dtype_text in ParamModelConfig.STRING_DTYPE:
+            zero = ""
+        else:
+            zero = 0
+        if not candidates:
+            return zero
+        if any(self._same_scalar(candidate, zero) for candidate in candidates):
+            return zero
+        return candidates[0]
+
     def generate_combination_input_data(self):
         """
         获取组合覆盖算法需要输入数据
@@ -471,14 +505,31 @@ class CombinationInputGenerate:
             is_optional_val, _ = DataHandleUtil.get_relevant_attribute_value(
                 param_name, input_attribute.is_optional, "is_optional")
             is_scalar_param = param_type not in ParamModelConfig.TENSOR_ATK_TYPE
+            # 单个标量（aclScalar/torch 标量 attr）——不含 aclIntArray/aclScalarList 这类列表。
+            is_single_scalar = param_type in ParamModelConfig.SCALAR_ATK_TYPE
+            dtype_head = param_dtype[0] if isinstance(param_dtype, list) and param_dtype else param_dtype
+            dtype_norm = DataHandleUtil.data_dtype_map(param_type, dtype_head) if dtype_head else None
             default_value = self._resolve_scalar_default(param_name, input_attribute, range_value_profile)
+            # 非必传的单个标量不能"缺席"：缺 default_value 时补 dtype 零值兜底，
+            # 保证 cases.json 里一定有该标量且带显式值（下游 TTK 调用不接受 None）。
+            if bool(is_optional_val) and is_single_scalar and default_value is _NO_DEFAULT:
+                default_value = self._fallback_scalar_default(dtype_norm, range_value_profile)
             force_default_present = False
             if bool(is_optional_val) and is_scalar_param and default_value is not _NO_DEFAULT:
-                dtype_head = param_dtype[0] if isinstance(param_dtype, list) and param_dtype else param_dtype
-                dtype_norm = DataHandleUtil.data_dtype_map(param_type, dtype_head) if dtype_head else None
-                if dtype_norm not in ParamModelConfig.STRING_DTYPE:
+                # 有显式 allowed_range（enum/range，多取值）→ 把默认值并入原取值域，
+                # 既保证"不传时带默认值"，又保留其它合法取值（如 mask_mode 的 3、
+                # return_softmax_lse 的 True）的覆盖；无显式域（只有默认值）→ 收成默认值。
+                # 同时剔除 None 候选，确保强制 present 时不会生成"present 但值为 None"的行。
+                allowed_vals, _vt = DataHandleUtil.get_relevant_attribute_value(
+                    param_name, input_attribute.allowed_range_value, "allowed_range_value")
+                if allowed_vals and isinstance(range_value_profile, list):
+                    merged = [value for value in range_value_profile if value is not None]
+                    if not any(self._same_scalar(value, default_value) for value in merged):
+                        merged.append(default_value)
+                    range_value_profile = merged or [default_value]
+                else:
                     range_value_profile = [default_value]
-                    force_default_present = True
+                force_default_present = True
             # layout/格式等结构性 string 参数必须始终携带（否则用例缺 layout、shape/约束对不上），
             # 仅强制 present、不改其取值域。
             force_structure_present = is_scalar_param and ("layout" in param_name.lower())
