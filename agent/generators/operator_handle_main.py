@@ -68,6 +68,7 @@ def _resolve_operator_name(operator_constraint: Union[str, os.PathLike, Mapping]
 def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
                            case_num=1, jsonl_save_path=None, json_file_name=None,
                            combination_strategy="constructive", pict_enabled=True,
+                           row_completion_mode="off", row_completion_target_columns=None,
                            constructive_retry_limit=12, cluster_sample_k=48,dim_axes_config_path=None, dim_axes_scene=None,
                            seed: int = 42) -> tuple[List, str]:
     """
@@ -101,6 +102,8 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
     :param json_file_name: json文件名称，默认为constraints的名字
     :param combination_strategy: 组合生成策略：constructive（默认）/ backtrack（旧行为）
     :param pict_enabled: 是否尝试真实 PICT；False 时直接用 in_process 生成
+    :param row_completion_mode: 稀有行就地成套化：off（默认）/ dry（只统计）/ apply（写回）
+    :param row_completion_target_columns: 要锁定的目标列（如 ["x_dtype"]）；None 时按约束分支自动推导
     :param constructive_retry_limit: 构造式生成的整行重试上限
     :param cluster_sample_k: 构造式生成每行抽样的簇元组个数
     :return: ``List[CaseConfig]``，已通过 inter-parameter 约束求解与修正
@@ -163,6 +166,9 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
         constructive_retry_limit=constructive_retry_limit,
         cluster_sample_k=cluster_sample_k,
         pict_enabled=pict_enabled,
+        row_completion_enabled=row_completion_mode in ("dry", "apply"),
+        row_completion_dry_run=row_completion_mode != "apply",
+        row_completion_target_columns=row_completion_target_columns,
         dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene)
     param_domain_data, param_combination_list = param_combination_generator.get_param_combination_input()
     case_list = operator_case_generate.handle_single_operator(
@@ -185,7 +191,7 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
 
 def batch_operator_handel(operator_constraint_directory, operators: List = None,
                           platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
-                          case_save_path=None, case_num=1):
+                          case_save_path=None, case_num=1, row_completion_mode="off"):
     """
     批量处理算子
     :param operator_constraint_directory: 算子约束文件目录
@@ -193,6 +199,7 @@ def batch_operator_handel(operator_constraint_directory, operators: List = None,
     :param platform: 执行机对应平台
     :param case_save_path: 用例保存路径
     :param case_num: 生成用例的个数
+    :param row_completion_mode: 稀有行就地成套化：off / dry / apply
     :return: None
     """
     init_logger(log_name="main")
@@ -209,23 +216,25 @@ def batch_operator_handel(operator_constraint_directory, operators: List = None,
     logger.info(f"Start handle operator constraint, operator file num : {operator_constraint_num}")
     if case_save_path is None:
         case_save_path = GlobalConfig.CASE_RESULT_SAVE_PATH
-    if not os.path.exists(case_save_path):
-        os.makedirs(case_save_path)
     for index, file in enumerate(operator_constraint_file_list):
         operator_constraint_path = os.path.join(operator_constraint_directory, file)
         logger.info(
             f"Start handle operator, file index : {index + 1}/{operator_constraint_num}, "
             f"operator constraint path : {operator_constraint_path}")
         operator_name, _ = os.path.splitext(file)
+        case_save_file = os.path.join(case_save_path, operator_name)
+        if not os.path.exists(case_save_path):
+            os.makedirs(case_save_path)
         if operators is not None and operator_name not in operators:
             logger.error(f"Operators is not None and {operator_name} not in operators")
             continue
         time_str = time.strftime("%Y%m%d%H%M%S", time.localtime())
         with DocumentLogContext(f"{operator_name}_{time_str}"):
             single_operator_handle(operator_constraint_path, platform=platform,
-                                   case_num=case_num, jsonl_save_path=case_save_path, json_file_name=operator_name)
+                                   case_num=case_num, jsonl_save_path=case_save_file, json_file_name=operator_name,
+                                   row_completion_mode=row_completion_mode)
             data_handle_utils.convert_jsonl_to_json(api_name=operator_name, jsonl_save_path=case_save_path,
-                                                     json_save_path=case_save_path)
+                                                     json_save_path=case_save_file)
 
         logger.info(
             f"End handle operator, file index : {index + 1}/{operator_constraint_num}, "
@@ -248,20 +257,37 @@ def main():
                         help="Name of the operator to be generated")
     parser.add_argument("--case_num", type=int, default=1, required=False,
                         help="Name of the operator to be generated")
+    parser.add_argument("--row_completion_target_columns", type=str, default=None, required=False,
+                        help="逗号分隔的目标列（如 x_dtype）；缺省按约束分支自动推导")
+    parser.add_argument("--row_completion", type=str, default="apply", required=False,
+                        choices=["off", "dry", "apply"],
+                        help="稀有行就地成套化：默认 apply（写回）；dry 只统计；off 关闭")
+    parser.add_argument("--combination_strategy", type=str, default="constructive", required=False,
+                        choices=["constructive", "backtrack"],
+                        help="参数组合生成策略")
+    parser.add_argument("--disable_pict", action="store_true", required=False,
+                        help="跳过真实 PICT，直接用 in_process 生成")
     args = parser.parse_args()
     if args.operator_constraint_directory is None and args.operator_constraint_path is None:
         raise ValueError("operator_constraint_directory and operator_constraint_path cannot be empty at the same time")
     elif args.operator_constraint_directory is not None:
         operators = args.operators.split(",") if args.operators is not None else None
         batch_operator_handel(operator_constraint_directory=args.operator_constraint_directory, operators=operators,
-                              platform=args.platform, case_save_path=args.case_save_path, case_num=args.case_num)
+                              platform=args.platform, case_save_path=args.case_save_path, case_num=args.case_num,
+                              row_completion_mode=args.row_completion)
     else:
         operator_name, _ = os.path.splitext(os.path.basename(args.operator_constraint_path))
         time_str = time.strftime("%Y%m%d%H%M%S", time.localtime())
         init_logger(log_name=operator_name + "_" + time_str)
         single_operator_handle(operator_constraint=args.operator_constraint_path,
                                platform=args.platform, case_num=args.case_num,
-                               jsonl_save_path=args.case_save_path, json_file_name=operator_name)
+                               jsonl_save_path=args.case_save_path, json_file_name=operator_name,
+                               row_completion_mode=args.row_completion,
+                               row_completion_target_columns=(
+                                   args.row_completion_target_columns.split(",")
+                                   if args.row_completion_target_columns else None),
+                               combination_strategy=args.combination_strategy,
+                               pict_enabled=not args.disable_pict)
         DataHandleUtil.convert_jsonl_to_json(api_name=operator_name, jsonl_save_path=args.case_save_path,
                                               json_save_path=args.case_save_path)
 
