@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from agent.generators.atk_common_utils.case_config import CaseConfig
 from agent.generators.common_model_definition import InterParamConstraint, OperatorRule
 from agent.generators.common_utils.common_dispatcher import CommonDispatcher
+from agent.generators.common_utils import dtype_trace
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.common_utils.logger_util import LazyLogger
@@ -2096,6 +2097,9 @@ class ParamConstraintUtils(CommonDispatcher):
                     self.inter_param_constraints, set(self.case_input_map.keys())),
                 param_names=self._expr_param_names,
                 repair=static_prefilter_repair_enabled()).static_exprs
+            dtype_trace.trace("prefilter", logger, case=self.case,
+                              key="case:{}".format(getattr(self.case, "id", "")),
+                              extra="statics_left={}".format(len(all_static)))
 
         if all_static:
             self.choice_no_conflicts_expr_core(builder=builder, param_union_expr=expr_list,
@@ -2187,4 +2191,6 @@ class ParamConstraintUtils(CommonDispatcher):
                     f"Post-check relation violated, operator name : "
                     f"'{self.operator_name}', expr : '{relation.expr}', err : '{err}'")
                 return False
+        dtype_trace.trace("z3_done", logger, case=self.case,
+                          key="case:{}".format(getattr(self.case, "id", "")))
         return True
