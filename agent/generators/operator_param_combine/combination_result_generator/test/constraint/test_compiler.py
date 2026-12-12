@@ -131,3 +131,26 @@ class TestCompiledConstraint:
 
         assert _param_names(result) == frozenset({"x"})
         assert "len" not in _param_names(result)
+
+def test_build_constraint_skips_subscript_without_raising():
+    """下标约束（组合期无 shape 信息）应被跳过而不是让整批编译失败。
+
+    组合期列里没有 shape 之类属性，groupListOptional.shape[0] 属已知降级：
+    该约束不进组合期判定集，由 Z3 侧保证。
+    """
+    from agent.generators.operator_param_combine.combination_result_generator.engine import build_constraint
+
+    constraint = build_constraint(
+        ("groupListOptional.shape[0] == x.length",), ["x", "groupListOptional"])
+    assert constraint is not None
+    assert constraint.evaluate({"x": {"length": 2}, "groupListOptional": {"length": 1}}) is True
+
+
+def test_build_constraint_keeps_other_constraints_when_one_is_untranslatable():
+    """一条约束不可编译时，其余约束仍须生效。"""
+    from agent.generators.operator_param_combine.combination_result_generator.engine import build_constraint
+
+    constraint = build_constraint(
+        ("groupListOptional.shape[0] == x.length", "x.length > 1"), ["x", "groupListOptional"])
+    assert constraint.evaluate({"x": {"length": 0}, "groupListOptional": {"length": 1}}) is False
+    assert constraint.evaluate({"x": {"length": 2}, "groupListOptional": {"length": 1}}) is True

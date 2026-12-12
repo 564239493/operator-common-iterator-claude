@@ -572,7 +572,8 @@ class TestArtifactAccounting:
         path = tmp_path / "combination_data.json"
         PairwiseParamCombinationGenerator.save_result(result, str(path))
         payload = json.loads(path.read_text(encoding="utf-8"))
-        assert payload["combination_unenforced"] == [{"expr": "B", "reason": "translation_dropped"}]
+        assert payload["combination_unenforced"] == [
+            {"expr": "B", "reason": "translation_dropped", "enforced_by": "z3"}]
         assert payload["engine_decision"]["reason"] == "pict_converged"
 
 

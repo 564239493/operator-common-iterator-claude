@@ -24,7 +24,7 @@ from agent.generators.operator_param_combine.combination_result_generator.constr
 from agent.generators.operator_param_combine.combination_result_generator.constraint.evaluator import \
     ConstraintEvaluator
 from agent.generators.operator_param_combine.combination_result_generator.constraint.exceptions import \
-    describe_binding_cause
+    UnsupportedASTNodeError, describe_binding_cause
 
 _PARAMETER_ATTRIBUTE_KEYS = frozenset({
     "dtype", "range_value", "is_present", "length",
@@ -72,6 +72,14 @@ def build_constraint(constraints: tuple[str, ...],
         try:
             cc = compiler.compile(expr)
             compiled.append(cc)
+        except UnsupportedASTNodeError as e:
+            # 组合期列里没有 shape/下标这类信息（如 groupListOptional.shape[0]），
+            # 该约束在组合期无法求值属**已知降级**：不进组合期判定集，交由 Z3 侧保证
+            # （expression_preprocess_utils.visit_Subscript 支持下标）。
+            # 这里必须是 WARNING 而非 ERROR：ERROR 会让每次运行都看起来像失败。
+            logger.warning(
+                f"Constraint not evaluable at combination stage, skipped and enforced by Z3 "
+                f"instead, expr : '{expr}', error : {e}")
         except Exception as e:
             logger.error(f"Failed to compile constraint, expr : '{expr}', error : {e}")
 

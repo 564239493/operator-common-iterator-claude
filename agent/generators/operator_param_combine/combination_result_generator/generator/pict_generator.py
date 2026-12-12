@@ -280,12 +280,16 @@ class PICTGenerator(BaseGenerator):
             relaxed = sorted(e for e, r in self._unenforced_origins.items() if r == "relaxed")
             dropped = sorted(e for e, r in self._unenforced_origins.items()
                              if r == "translation_dropped")
+            unsolvable = sorted(e for e, r in self._unenforced_origins.items()
+                                if r == "pict_unsolvable")
             logger.warning(
                 "operator=%s post-filter will NOT judge %d constraint(s) the PICT model never "
-                "committed (relaxed=%d, translation_dropped=%d); they are enforced by Z3. "
-                "relaxed=%s dropped=%s",
+                "committed (relaxed=%d, translation_dropped=%d, pict_unsolvable=%d); "
+                "all of them are enforced by Z3 instead (enforced_by=z3). "
+                "relaxed=%s dropped=%s unsolvable=%s",
                 self._operator_name, len(self._unenforced_origins), len(relaxed), len(dropped),
-                relaxed, [e[:80] for e in dropped])
+                len(unsolvable), relaxed, [e[:80] for e in dropped],
+                [e[:80] for e in unsolvable])
 
         self._pict_used = True
         suite = self._pict_rows_to_suite(cases)
