@@ -1,0 +1,54 @@
+{
+  "tensor_configs": [
+    {
+      "tensor_index": 0,
+      "scene": "transpose",
+      "transpose_axes": "last_two",
+      "comment": "tensor0使用transpose场景，转置最后两根轴。要求tensor维度>=2，否则跳过该用例"
+    },
+    {
+      "tensor_index": 1,
+      "scene": "slice",
+      "slice_axis": 2,
+      "slice_start": 2,
+      "slice_step": 3,
+      "storage_shape": [100],
+      "comment": "tensor1使用slice场景，在第2轴切片，起始点2，步长为3。要求tensor维度>=3，否则跳过"
+    },
+    {
+      "tensor_index": 2,
+      "scene": "asstrided",
+      "storage_shape": [50, 60],
+      "strides": [5, 2],
+      "comment": "tensor2使用asstrided场景，自定义storage_shape和strides"
+    },
+    {
+      "tensor_index": 3,
+      "scene": "broadcast",
+      "storage_shape": [1],
+      "comment": "tensor3使用broadcast场景，所有元素指向同一位置"
+    }
+  ],
+  
+  "comments": {
+    "purpose": "示例配置文件，展示四种场景的配置方式",
+    "usage": "python scripts/generate_non_contiguous_tensor.py --csv test_cases.csv --operator-name aclnnXXX --tensor-config-file tensor_config_example.json --mode input_only",
+    "notes": [
+      "tensor_index: tensor索引，从0开始",
+      "scene: 场景名称，可选transpose/slice/asstrided/broadcast",
+      "transpose_axes: 转置的轴，支持[0,2]数组或'last_two'字符串",
+      "transpose场景要求tensor维度>=2，否则跳过用例",
+      "slice_axis: 切分的轴，必须在view_shape维度范围内",
+      "slice场景要求tensor维度>=3（如slice_axis=2），否则跳过用例",
+      "storage_shape: 自定义storage形状（可选）",
+      "strides: 自定义strides（可选，仅asstrided场景）",
+      "未配置的tensor会使用随机场景",
+      "不满足配置条件的基础用例会被自动跳过"
+    ],
+    "example_usage": {
+      "transpose_last_two": "转置最后两轴，适用于2维及以上tensor",
+      "slice_axis_2": "在第2轴切片，要求tensor至少3维",
+      "auto_fallback": "随机生成时，如果条件不满足自动选择其他场景"
+    }
+  }
+}
