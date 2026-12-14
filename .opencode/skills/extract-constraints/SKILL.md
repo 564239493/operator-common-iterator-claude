@@ -197,6 +197,20 @@ skill 例外以 constraint-extractor agent 定义为唯一权威，此处不再�
           - 上界不依赖其他参数（依赖的写成表达式）。
        `src_text` 必须以 `fallback_range:` 开头，不要写成文档摘录的样子；必载清单里没有这个模块时，
        不得出现这类条目。`extraction_provenance.json` 的 `modules_applied` 里列出本算子用到的类 id。
+
+   **presence 方向自检（强制，防止“条件必传”写反）**：凡是文档写“当 X 时**必须传入** p”
+   / “当 X 时**不支持传入** p”的 optional 参数，`presence_dependency` 必须用**取反 guard**
+   表达“必须 present”的一半：
+   - 当 X 时必须传入：`(not X) or (p is not None)`；
+   - 当 X 时不支持传入：`(X) or (p is None)`；
+   - 双向（X 必传、非 X 禁传）：`((not X) or (p is not None)) and ((X) or (p is None))`。
+   以下两种是**反了**的形态，禁止写出：`(X) or (p is not None)`（变成“非 X 才要传”）、
+   `(not X) or (p is None)`（变成“X 时必须不传”）。典型：`cu_seqlens_q` 在
+   layout_q∈{TND,NTD} 时必传，应写 `((layout_q != "TND") and (layout_q != "NTD")) or
+   (cu_seqlens_q is not None)`，而不是 `((layout_q == "TND") or (layout_q == "NTD")) or
+   (cu_seqlens_q is not None)`。落盘前对每条 presence 约束口算一次：把 X 取真、p 取
+   present，正确写法应为真；若为假说明方向反了，必须重写。
+
 6. 写入 `<iter-dir>/constraints.json` 与 `<iter-dir>/extraction_provenance.json`
    （provenance 格式见「必载知识协议」）。`constraints_in_parameters` 每平台列表中的
    每条约束条目必须带 `id` 字段：全局唯一、格式 `C-<NNN>`，按条目在文件中的出现

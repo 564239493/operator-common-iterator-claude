@@ -120,7 +120,10 @@ Agent 扫 `scene_scan.json` + `check_scene_conflicts.py` 冲突预判 + `--scan`
 - 用户拒绝提供设备时，向用户确认是否停止任务（不得静默跳过场景步骤继续提取）。
 
 **第 2 段（设备确定后）：识别并选择该设备下的量化场景**
-- **优先 dim_axes 命中（单一场景来源，禁止再引入 `--dim-axes-scene`）**：设备确定后先运行
+- **dim_axes 为 TTK 专属流程**：**仅当 `test_framework=ttk` 时**才判断是否命中 dim_axes；
+  **ATK 不走 dim_axes 逻辑**（不运行 `validate_dim_axes --list-scenes`、不按 dim_axes 产出
+  shape/场景、不执行 dim_axes 的 FA 用例体检），直接跳到下方「文档量化模板识别」。
+- **优先 dim_axes 命中（单一场景来源，禁止再引入 `--dim-axes-scene`，仅 TTK）**：设备确定后先运行
   `python scripts/validate_dim_axes.py --operator <算子名> --list-scenes` 判断是否命中：
   - 若输出 `profile` 非空（算子命中 dim_axes 的某个 profile）→ **候选场景直接取该输出的
     `scenes` 列表**，不再做文档量化模板推演、不得臆造；用 AskUserQuestion 让用户从中选择
@@ -471,6 +474,24 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
           `python scripts/validate_artifacts.py cases <cases 路径>`，通过后运行
           `python scripts/flow_control.py advance --run-dir <run-dir>` 进入 EXECUTE；
           `state=failed` 读 `status` JSON 的 `error` 字段（已有界摘录）报告 `generator_bug`，不自行解析日志。
+       4a. **FA 融合算子用例体检（仅 TTK + dim_axes，EXECUTE 前）**：`validate_artifacts.py cases` 通过后、
+           `flow_control.py advance` 之前，运行
+           `python scripts/fa_case_review.py --run-dir <run-dir>`（**ATK/dim_axes 未启用时该脚本
+           直接输出 applies=false 并跳过**）：
+           - 输出 `applies=false`（非 TTK、算子未命中 dim_axes 或非 FA 家族）→ 直接继续 advance；
+           - `applies=true` → 调度子代理 `fa-case-reviewer`（prompt 指明 iter 目录与
+             `fa_case_review/`，其加载 `review-fa-case-coverage` 技能），由它逐条判读
+             `summary.md` 的「主要缺口/风险」并写 `fa_case_review/fa_case_review_decision.json`；
+           - 随后运行 `python scripts/apply_fa_case_fix.py --run-dir <run-dir>` 落地决策：
+             `cases` → 写 `case_supplement_request.json`；`dim_axes` → 写
+             `fa_dim_axes_patch.json`。**默认不自动改全局 `dim_axes.json`**；若用户要求自动落地，
+             先 `python scripts/run_state.py set-fields --run-dir <run-dir> --set allow_fa_dim_axes_patch=true`
+             再追加 `--apply-dim-axes`（落盘前自动备份）；未开启时用 question 向用户确认后再执行
+             `--apply-dim-axes`。
+           - 全部完成后 `flow_control.py advance` 才会放行（`decide_GENERATE` 已内置
+             `fa_case_review` 门禁：FA 算子缺 decision/apply_result 时 HOLD）。
+           - 判读结论**不合理**（`reasonable=false`）时整条 finding 按 skip 处理，不改 dim_axes/用例。
+           `state=failed` 读 `status` JSON 的 `error` 字段（已有界摘录）报告 `generator_bug`，不自行解析日志。
        5. **绝不在已有 `cases_<plat>.json` 时重跑 `generate_cases.py`**（`generate_platform_outputs:192`
           先 `target.unlink` 删 `cases_<plat>.json` 再生成，重跑=丢弃已完成平台数小时成果）；
           脱离进程被异常中止（部分平台有 cases、部分没有、缺 `generation_summary.json`）时

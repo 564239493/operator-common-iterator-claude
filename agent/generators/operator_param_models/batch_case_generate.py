@@ -12,6 +12,7 @@ from typing import Dict, List, Any
 from pathlib import Path
 
 from agent.generators.atk_common_utils.case_config import CaseConfig
+from agent.generators.common_utils import dtype_trace
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.logger_util import LazyLogger
 from agent.generators.data_definition.constants import GlobalConfig, ParamModelConfig
@@ -334,7 +335,13 @@ class OperatorCaseGenerator:
             t_start = time.time()
             param_combination = param_combination_list[combination_index % len(param_combination_list)]
             param_combination_dict = {each.param_name: each for each in param_combination.parameter_property}
+            dtype_trace.trace("combination", logger, combination=param_combination_dict,
+                              key="case:{}".format(case_index),
+                              extra="case_index={}".format(case_index))
             case_config = case_generate_instance.generate_case(param_combination_dict, case_index=case_index)
+            dtype_trace.trace("case_built", logger, case=case_config,
+                              key="case:{}".format(case_index),
+                              extra="case_index={}".format(case_index))
             if dim_axes_scene is not None and case_config is not None:
                 # dim_axes 的 shape 已确定：把组合阶段的 rank 意图同步为实际秩，
                 # 避免软 rank 约束与轴计划硬断言互斥。
@@ -350,10 +357,15 @@ class OperatorCaseGenerator:
                         shape_property = getattr(param_property, "shape_property", None)
                         if shape_property is not None:
                             shape_property.dim_count = len(entry.shape)
+            # 记录“建 shape 时”的 shape 驱动属性（quant_mode / layout_* 等），
+            # 求解后若被改写即为属性漂移（会把 HIF8 的 descale 形状配成 MxFP8 等），
+            # 必须拒绝该 case，而不是落盘自相矛盾的用例。
+            plan_driver_values = self._snapshot_shape_driver_values(case_config, dim_axes_scene)
             correct_status, correct_case = self.correct_case(case=case_config,
                                                              operator_rule_instance=operator_constraint_data,
                                                              param_combinations=param_combination_dict,
-                                                             param_domain_data=param_domain_data)
+                                                             param_domain_data=param_domain_data,
+                                                             dim_axes_scene=dim_axes_scene)
             t_end = time.time()
             solve_time += 1
             logger.debug(
@@ -366,6 +378,9 @@ class OperatorCaseGenerator:
                 self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
                 correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
                 correct_case.id = case_index
+                dtype_trace.trace("final", logger, case=correct_case,
+                                  key="case:{}".format(case_index),
+                                  extra="case_index={}".format(case_index))
                 final_case_list.append(correct_case)
                 if jsonl_fp is not None:
                     jsonl_fp.write(correct_case.model_dump_json() + "\n")
@@ -375,6 +390,37 @@ class OperatorCaseGenerator:
                 logger.debug(
                     f"###### Operator constraint solve running, correct case index : '{case_index}/{case_num}' "
                     f"| use time : {t_end - t_start}s ######")
+                # dim_axes plan 一致性硬校验：shape 驱动属性不能漂移；tensor.layout
+                # 拆分出的布局属性必须与求解后的标量 layout 属性一致。否则丢弃该 case。
+                drift_errors = self._shape_driver_drift_errors(correct_case, plan_driver_values)
+                layout_errors = self._layout_consistency_errors(correct_case, dim_axes_scene)
+                if drift_errors:
+                    logger.error(
+                        "Reject case %s: dim_axes shape 驱动属性漂移: %s",
+                        case_index, "; ".join(drift_errors),
+                    )
+                elif layout_errors:
+                    logger.error(
+                        "Reject case %s: dim_axes layout 属性与 tensor.layout 不一致: %s",
+                        case_index, "; ".join(layout_errors),
+                    )
+                else:
+                    # Z3 全程按逻辑视图 L 求解；storage_layout 先按 L 求值 storage_shape，
+                    # 再一次性还原物理 shape 并填转置字段
+                    self.apply_storage_shapes(correct_case, operator_constraint_data)
+                    self.apply_derived_scalar_values(correct_case, operator_constraint_data)
+                    self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
+                    correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
+                    correct_case.id = case_index
+                    final_case_list.append(correct_case)
+                    if jsonl_fp is not None:
+                        jsonl_fp.write(correct_case.model_dump_json() + "\n")
+                        jsonl_fp.flush()
+                    case_index += 1
+                    solve_time = 0
+                    logger.debug(
+                        f"###### Operator constraint solve running, correct case index : '{case_index}/{case_num}' "
+                        f"| use time : {t_end - t_start}s ######")
             combination_index += 1
             if solve_time >= GlobalConfig.Z3_SOLVE_TIME_LIMIT:
                 logger.error(
@@ -408,8 +454,122 @@ class OperatorCaseGenerator:
             with open(param_combinations_path, 'w', encoding='utf-8') as f:
                 json.dump(combos_dict, f, ensure_ascii=False, indent=4)
 
+    @staticmethod
+    def _flatten_case_inputs(case: CaseConfig) -> list:
+        entries = []
+        for item in case.inputs:
+            if isinstance(item, (list, tuple)):
+                entries.extend(entry for entry in item if entry is not None)
+            elif item is not None:
+                entries.append(item)
+        return entries
+
+    @staticmethod
+    def _shape_driver_names(dim_axes_scene) -> list:
+        """dim_axes 里决定 shape 的属性名：layout 参数 + shape_key_params + variant 条件键。"""
+        if dim_axes_scene is None:
+            return []
+        names: list = []
+        for name in list(dim_axes_scene.effective_layout_params) + list(
+                dim_axes_scene.shape_key_params):
+            if name not in names:
+                names.append(name)
+        for variant in dim_axes_scene.shape_variants:
+            for name in variant.when:
+                if name not in names:
+                    names.append(name)
+        for name in getattr(dim_axes_scene, "attr_axes", None) or {}:
+            if name not in names:
+                names.append(name)
+        return names
+
+    def _snapshot_shape_driver_values(self, case: CaseConfig, dim_axes_scene) -> dict:
+        names = self._shape_driver_names(dim_axes_scene)
+        if not names:
+            return {}
+        values = {}
+        for entry in self._flatten_case_inputs(case):
+            if entry.name not in names:
+                continue
+            value = getattr(entry, "range_values", None)
+            if isinstance(value, list):
+                value = value[0] if value else None
+            values[entry.name] = value
+        return values
+
+    def _shape_driver_drift_errors(self, case: CaseConfig, plan_values: dict) -> list:
+        if not plan_values:
+            return []
+        current = {}
+        for entry in self._flatten_case_inputs(case):
+            if entry.name not in plan_values:
+                continue
+            value = getattr(entry, "range_values", None)
+            if isinstance(value, list):
+                value = value[0] if value else None
+            current[entry.name] = value
+        errors = []
+        for name, expected in plan_values.items():
+            actual = current.get(name)
+            if str(actual) != str(expected):
+                errors.append(f"{name}: plan={expected!r} -> solved={actual!r}")
+        return errors
+
+    @staticmethod
+    def _split_composite_layout(layout_key: str, param_count: int) -> list:
+        """按 layout_params 数量拆分 dim_axes 复合布局键（与 case_generate 同规则）。"""
+        text = str(layout_key)
+        if param_count <= 1:
+            return [text]
+        segments = text.split("_")
+        head = segments[: param_count - 1]
+        tail = "_".join(segments[param_count - 1:])
+        return head + [tail]
+
+    def _layout_consistency_errors(self, case: CaseConfig, dim_axes_scene) -> list:
+        """校验 tensor.layout 拆分出的布局属性与用例标量属性是否一致。
+
+        dim_axes 的复合布局（如 TND_PA_BBND）是 shape 的权威来源；若求解后标量
+        layout_q/layout_kv（或 quant_mode 驱动的 variant）与 tensor.layout 不再一致，
+        说明 shape 与属性已失配（会导致 KV_N/block_size 错位等），必须拒绝该 case。
+        """
+        if dim_axes_scene is None:
+            return []
+        order = list(dim_axes_scene.effective_layout_params)
+        if not order:
+            return []
+        entries = []
+        for item in case.inputs:
+            if isinstance(item, (list, tuple)):
+                entries.extend(entry for entry in item if entry is not None)
+            elif item is not None:
+                entries.append(item)
+        case_input_map = {entry.name: entry for entry in entries}
+        errors = []
+        for entry in entries:
+            layout_key = getattr(entry, "layout", None)
+            if not layout_key:
+                continue
+            parts = self._split_composite_layout(layout_key, len(order))
+            for index, layout_name in enumerate(order):
+                attr = case_input_map.get(layout_name)
+                if attr is None:
+                    continue
+                actual = getattr(attr, "range_values", None)
+                if isinstance(actual, list):
+                    actual = actual[0] if actual else None
+                expected = parts[index] if index < len(parts) else None
+                if str(actual) != str(expected):
+                    errors.append(
+                        f"tensor {entry.name} layout={layout_key} 期望 "
+                        f"{layout_name}={expected!r}，实际 {actual!r}"
+                    )
+                    break
+        return errors
+
     def correct_case(self, case: CaseConfig, operator_rule_instance: OperatorRule, param_domain_data: Dict[str, Any],
-                     param_combinations: Dict[str, ParameterPropertyData] = None, dump_case: bool = False):
+                     param_combinations: Dict[str, ParameterPropertyData] = None, dump_case: bool = False,
+                     dim_axes_scene=None):
         """
         根据算子参数的约束条件修正参数取值
         self, case: CaseConfig, case_generate_instance: CaseGenerate,
@@ -433,7 +593,8 @@ class OperatorCaseGenerator:
                                                       inter_param_constraints=inter_param_constraints,
                                                       param_combinations=param_combinations,
                                                       param_domain_data=param_domain_data,
-                                                      operator_rule_data=operator_rule_instance)
+                                                      operator_rule_data=operator_rule_instance,
+                                                      dim_axes_scene=dim_axes_scene)
         correct_status = param_constraint_patch.correct_operator_param()
         for input_data in case.inputs:
             input_data_range_value = DataHandleUtil.abnormal_float_transfer(input_data.range_values)

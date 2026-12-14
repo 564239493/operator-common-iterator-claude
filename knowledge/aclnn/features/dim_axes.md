@@ -17,7 +17,12 @@ depends_on: [expression_language]
 ## 1. 模型定位
 
 - **axes**：每个场景一套轴的取值模型（`typical` 典型值 / `ranges` 区间（可多段）/
-  `expr` 派生轴）。它只描述「每个轴可以取什么值」，与具体参数名弱相关。
+  `expr` 派生轴 / 分区轴）。它只描述「每个轴可以取什么值」，与具体参数名弱相关。
+- **分区轴**：轴的取值对象不再写 `typical`/`range`，而是写成
+  `{part1: {typical, range, typical_perc}, part2: ..., ...}`——把整体取值范围拆成多个
+  不重叠的小区间。生成时用例在子区间之间**均分轮转**（`scheduled` 下
+  `part = 序号 % 子区间数`），命中子区间后再按 `typical_perc`（默认 0.6）取该子区间
+  `typical` 中的值，否则在 `range` 内随机取值；`typical` 必须落在本子区间内。
 - **layouts**：只描述**部分**算子张量在该布局下的轴排列顺序（张量名 → 轴 token 序列）。
   不是所有张量都必须在 layouts 中。
 - **axis_pick / layout_pick**：`scheduled` 时按典型值→区间代表值→段内随机推进；
@@ -60,7 +65,8 @@ depends_on: [expression_language]
 ## 5. 覆盖与用例数
 
 - `required_cases = max(布局数, 各轴 coverage_schedule 长度)`，其中 coverage_schedule =
-  典型值 + 每个区间段代表值（段下界）。
+  典型值 + 每个区间段代表值（段下界）；分区轴的 coverage_schedule 为「每个子区间一个
+  代表值」，因此需要至少「子区间数」条用例才能均分覆盖每个小区间。
 - `--case-count` 是每平台总数；多场景时按场景数均分。低于 `required_cases` 时生成会
   fail-closed 报错（`ZERO_CASES_GENERATED`），不得静默少覆盖。
 
