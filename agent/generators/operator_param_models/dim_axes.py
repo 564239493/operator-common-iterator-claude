@@ -27,6 +27,9 @@ logger = LazyLogger()
 DEFAULT_DIM_AXES_PATH = Path(__file__).resolve().parents[1] / "configs" / "dim_axes.json"
 
 _AXIS_MODEL_KEYS = {"typical", "ranges", "range", "sampler", "expr"}
+# 分区轴：axes 值为 {子区间名: {typical, range/ranges, typical_perc}}，
+# 每个子区间独立给出典型值与区间，用例按子区间均分后再按 typical_perc 选典型/随机。
+_PART_KEYS = {"typical", "ranges", "range", "typical_perc"}
 _SEGMENT_KEYS = {"gt", "ge", "lt", "le"}
 _ALLOWED_EXPR_NODES = (
     ast.Expression,
@@ -113,6 +116,24 @@ class Segment:
 
 
 @dataclass
+class AxisPart:
+    """分区轴的一个子区间。
+
+    ``typical`` 为该子区间内的典型值，``segments`` 为该子区间的取值区间，
+    ``typical_perc`` 为命中该子区间时取典型值的概率（其余概率在区间内随机）。
+    """
+
+    name: str
+    typical: List[int] = field(default_factory=list)
+    segments: List[Segment] = field(default_factory=list)
+    typical_perc: float = 0.6
+
+    def as_text(self) -> str:
+        spans = ",".join(segment.as_text() for segment in self.segments)
+        return f"{self.name}{{{spans}}}"
+
+
+@dataclass
 class AxisSpec:
     name: str
     typical: List[int] = field(default_factory=list)
@@ -126,14 +147,32 @@ class AxisSpec:
     # distribution without hand-writing many small segments.
     sampler: str = "ranges"
     plain_range: Optional[Segment] = None
+    # 分区轴：把整体取值范围拆成多个子区间，每个子区间有自己的典型值/区间/
+    # 典型值概率。非空时优先于 typical/segments/sampler。
+    parts: List[AxisPart] = field(default_factory=list)
     _sobol_cache: List[int] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def is_expr(self) -> bool:
         return self.expr is not None
 
+    @property
+    def is_partitioned(self) -> bool:
+        return bool(self.parts)
+
     def span(self) -> Optional[Tuple[int, int]]:
         """Overall ``[lo, hi]`` range used by the Sobol sampler."""
+        if self.parts:
+            lowers: List[int] = []
+            uppers: List[int] = []
+            for part in self.parts:
+                for segment in part.segments:
+                    lowers.append(segment.lo)
+                    uppers.append(segment.hi)
+                lowers.extend(part.typical)
+                uppers.extend(part.typical)
+            if lowers and uppers:
+                return min(lowers), max(uppers)
         if self.plain_range is not None:
             return self.plain_range.lo, self.plain_range.hi
         if self.segments:
@@ -145,11 +184,21 @@ class AxisSpec:
     def coverage_schedule(self) -> List[int]:
         """Coverage representative values.
 
+        - ``parts``: one representative per sub-range (its first typical, else
+          the sub-range low bound), so case count scales with sub-range count.
         - ``ranges``: typical first, then each segment's low bound.
         - ``sobol``: typical first, then the span endpoints (so boundary
           values are still exercised); the rest come from the Sobol sequence.
         """
-        values: List[int] = list(self.typical)
+        if self.parts:
+            values: List[int] = []
+            for part in self.parts:
+                if part.typical:
+                    values.append(part.typical[0])
+                elif part.segments:
+                    values.append(part.segments[0].lo)
+            return list(dict.fromkeys(values))
+        values = list(self.typical)
         if self.sampler == "sobol":
             span = self.span()
             if span is not None:
@@ -188,9 +237,36 @@ class AxisSpec:
             self._sobol_cache = [int(value) for value in points.reshape(-1)]
         return int(self._sobol_cache[position])
 
+    def _value_at_partition(self, index: int, seed: int, axis_pick: str) -> int:
+        """分区轴采样：用例在各子区间之间均分，子区间内按典型值概率取值。
+
+        - ``scheduled``：``part = index % len(parts)``，保证各子区间用例数均分；
+          同一子区间内的第 ``index // len(parts)`` 次命中用于轮转典型值。
+        - ``random``：按确定性 rng 随机选子区间（仍按 ``typical_perc`` 选典型/随机）。
+        """
+        part_count = len(self.parts)
+        if axis_pick == "scheduled":
+            part = self.parts[index % part_count]
+            ordinal = index // part_count
+        else:
+            rng_part = _rng(seed, axis_pick, self.name, index, "part")
+            part = rng_part.choice(self.parts)
+            ordinal = index
+        if not part.segments:
+            raise DimAxesError(
+                f"分区轴 {self.name} 的子区间 {part.name} 缺少区间，无法采样"
+            )
+        rng = _rng(seed, axis_pick, self.name, index, "draw")
+        if part.typical and rng.random() < part.typical_perc:
+            return int(part.typical[ordinal % len(part.typical)])
+        segment = part.segments[0] if len(part.segments) == 1 else rng.choice(part.segments)
+        return rng.randint(segment.lo, segment.hi)
+
     def value_at(self, index: int, seed: int, axis_pick: str) -> int:
         if self.is_expr:
             raise DimAxesError(f"派生轴 {self.name} 不应走采样")
+        if self.parts:
+            return self._value_at_partition(index, seed, axis_pick)
         schedule = self.coverage_schedule()
         if index < len(schedule):
             return schedule[index]
@@ -780,11 +856,115 @@ def _eval_assert_node(node: ast.AST, values: Dict[str, int]) -> bool:
     return bool(_eval_node(node, values))
 
 
+def _looks_like_parts(raw: Any) -> bool:
+    """判断轴模型是否为「分区轴」：键全部是子区间名，值是子区间对象。
+
+    只要出现任一标准轴字段（typical/ranges/range/sampler/expr）就按标准轴处理，
+    避免与旧配置混淆。
+    """
+    if not isinstance(raw, dict) or not raw:
+        return False
+    if set(raw) & _AXIS_MODEL_KEYS:
+        return False
+    return all(isinstance(value, dict) for value in raw.values())
+
+
+def _validate_parts_axis(name: str, raw: Dict[str, Any], where: str,
+                         errors: List[str]) -> Optional[AxisSpec]:
+    parts: List[AxisPart] = []
+    for part_name, part_raw in raw.items():
+        pwhere = f"{where}.{part_name}"
+        if not isinstance(part_name, str) or not part_name.strip():
+            errors.append(f"{pwhere}: 子区间名必须是非空字符串")
+            continue
+        if not isinstance(part_raw, dict):
+            errors.append(f"{pwhere}: 子区间必须是对象")
+            continue
+        unknown = set(part_raw) - _PART_KEYS
+        if unknown:
+            errors.append(f"{pwhere}: 子区间含未知字段 {sorted(unknown)}")
+            continue
+
+        typical_raw = part_raw.get("typical", [])
+        if typical_raw is None:
+            typical_raw = []
+        if not isinstance(typical_raw, list):
+            errors.append(f"{pwhere}.typical 必须是列表")
+            continue
+        typical: List[int] = []
+        for index, value in enumerate(typical_raw):
+            if not _is_int(value) or value < 1:
+                errors.append(f"{pwhere}.typical[{index}] 必须是 >=1 的整数")
+                continue
+            typical.append(value)
+
+        if "range" in part_raw and "ranges" in part_raw:
+            errors.append(f"{pwhere}: range 与 ranges 互斥")
+            continue
+        segments: List[Segment] = []
+        if "range" in part_raw:
+            segment = _normalize_segment(part_raw["range"], f"{pwhere}.range", errors)
+            if segment is None:
+                continue
+            segments.append(segment)
+        elif "ranges" in part_raw:
+            ranges_raw = part_raw["ranges"]
+            if not isinstance(ranges_raw, list) or not ranges_raw:
+                errors.append(f"{pwhere}.ranges 必须是非空列表")
+                continue
+            for index, segment_raw in enumerate(ranges_raw):
+                segment = _normalize_segment(
+                    segment_raw, f"{pwhere}.ranges[{index}]", errors)
+                if segment is not None:
+                    segments.append(segment)
+        if not segments:
+            errors.append(f"{pwhere}: 子区间必须提供 range 或 ranges 取值区间")
+            continue
+        segments.sort(key=lambda item: item.lo)
+        for previous, current in zip(segments, segments[1:]):
+            if current.lo <= previous.hi:
+                errors.append(
+                    f"{pwhere}.ranges 段重叠: {previous.as_text()} 与 {current.as_text()}"
+                )
+
+        typical_perc = part_raw.get("typical_perc", 0.6)
+        if (isinstance(typical_perc, bool)
+                or not isinstance(typical_perc, (int, float))
+                or not 0.0 <= float(typical_perc) <= 1.0):
+            errors.append(f"{pwhere}.typical_perc 必须是 [0,1] 内数值")
+            typical_perc = 0.6
+        for value in typical:
+            if not any(segment.lo <= value <= segment.hi for segment in segments):
+                errors.append(
+                    f"{pwhere}.typical 取值 {value} 不在子区间 "
+                    f"{[segment.as_text() for segment in segments]} 内"
+                )
+        parts.append(AxisPart(
+            name=part_name,
+            typical=list(dict.fromkeys(typical)),
+            segments=segments,
+            typical_perc=float(typical_perc),
+        ))
+
+    if not parts:
+        errors.append(f"{where}: 分区轴至少需要一个有效子区间")
+        return None
+    parts.sort(key=lambda part: part.segments[0].lo)
+    for previous, current in zip(parts, parts[1:]):
+        if current.segments[0].lo <= previous.segments[-1].hi:
+            errors.append(
+                f"{where}: 子区间 {previous.as_text()} 与 {current.as_text()} 重叠"
+            )
+    return AxisSpec(name=name, parts=parts)
+
+
 def _validate_axis_model(name: str, raw: Any, axis_names: set[str], where: str,
                          errors: List[str]) -> Optional[AxisSpec]:
     if not isinstance(raw, dict):
         errors.append(f"{where}: 轴模型必须是对象")
         return None
+    if _looks_like_parts(raw):
+        return _validate_parts_axis(name, raw, where, errors)
     unknown = set(raw) - _AXIS_MODEL_KEYS
     if unknown:
         errors.append(f"{where}: 轴模型含未知字段 {sorted(unknown)}")

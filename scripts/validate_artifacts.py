@@ -1110,6 +1110,68 @@ def _validate_transpose_ids(value) -> list[str]:
     return errors
 
 
+_STRUCTURAL_SCALAR_NAME_MARKERS = ("layout", "format")
+
+
+def _param_type_text(attributes: dict) -> str:
+    raw = _attr_field_value(attributes, "type")
+    if isinstance(raw, (list, tuple)):
+        return " ".join(str(item) for item in raw).lower()
+    if raw is None:
+        return ""
+    return str(raw).lower()
+
+
+def _is_tensor_param(attributes: dict) -> bool:
+    type_text = _param_type_text(attributes)
+    if "tensor" in type_text:
+        return True
+    dimensions = _attr_field_value(attributes, "dimensions")
+    return isinstance(dimensions, list) and bool(dimensions) and "scalar" not in type_text
+
+
+def _is_list_param(attributes: dict) -> bool:
+    type_text = _param_type_text(attributes)
+    if any(marker in type_text for marker in ("array", "list")):
+        return True
+    return attributes.get("array_length") is not None
+
+
+def _validate_optional_scalar_defaults(value) -> list[str]:
+    """非必传的非张量标量必须显式给出默认值。
+
+    标量在函数原型里 ``optional`` 只表示"调用方可不传、API 用默认值"；生成用例时
+    不得缺席（缺席会让下游把参数当 None/缺键）。因此每个 optional 非张量标量都必须
+    有非空 ``default_value``。layout/format 等结构字符串、列表
+    （aclIntArray/aclScalarList）以及非算子内部参数（is_operator_param=false）不在
+    此要求内（结构字符串由布局/格式域驱动，列表默认值语义不同）。
+    """
+    errors: list[str] = []
+    for section_name, param_name, platform, attributes in _iter_param_attributes(value):
+        if section_name != "inputs":
+            continue
+        is_optional = _attr_field_value(attributes, "is_optional")
+        if not (is_optional is True or str(is_optional).lower() == "true"):
+            continue
+        is_operator_param = _attr_field_value(attributes, "is_operator_param")
+        if is_operator_param in (False, "false", "False"):
+            continue
+        if _is_tensor_param(attributes) or _is_list_param(attributes):
+            continue
+        if any(marker in str(param_name).lower()
+               for marker in _STRUCTURAL_SCALAR_NAME_MARKERS):
+            continue
+        default_value = _attr_field_value(attributes, "default_value")
+        if default_value is None or default_value == "" or default_value == "N/A" \
+                or default_value == [] or default_value == {}:
+            errors.append(
+                f"inputs.{param_name}[{platform}]: 非必传标量缺少有效 default_value；"
+                "标量在用例中不得缺席，必须在 constraints 中给出默认值"
+                "（int/bool/float/char 等；layout/format 结构字符串除外）"
+            )
+    return errors
+
+
 def validate_constraints(value) -> list[str]:
     if not isinstance(value, dict):
         return ["constraints must be an object"]
@@ -1131,6 +1193,7 @@ def validate_constraints(value) -> list[str]:
             + _validate_value_exprs(value)
             + _validate_tensor_format_values(value)
             + _validate_support_descriptions(value)
+            + _validate_optional_scalar_defaults(value)
             + _validate_conditional_shape_constraints(value)
             + _validate_tensor_list_length_constraints(value)
             + _validate_dynamic_allowed_ranges(value)
