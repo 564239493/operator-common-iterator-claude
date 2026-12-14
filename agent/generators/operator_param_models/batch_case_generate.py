@@ -12,6 +12,7 @@ from typing import Dict, List, Any
 from pathlib import Path
 
 from agent.generators.atk_common_utils.case_config import CaseConfig
+from agent.generators.common_utils import dtype_trace
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.logger_util import LazyLogger
 from agent.generators.data_definition.constants import GlobalConfig, ParamModelConfig
@@ -334,7 +335,13 @@ class OperatorCaseGenerator:
             t_start = time.time()
             param_combination = param_combination_list[combination_index % len(param_combination_list)]
             param_combination_dict = {each.param_name: each for each in param_combination.parameter_property}
+            dtype_trace.trace("combination", logger, combination=param_combination_dict,
+                              key="case:{}".format(case_index),
+                              extra="case_index={}".format(case_index))
             case_config = case_generate_instance.generate_case(param_combination_dict, case_index=case_index)
+            dtype_trace.trace("case_built", logger, case=case_config,
+                              key="case:{}".format(case_index),
+                              extra="case_index={}".format(case_index))
             if dim_axes_scene is not None and case_config is not None:
                 # dim_axes 的 shape 已确定：把组合阶段的 rank 意图同步为实际秩，
                 # 避免软 rank 约束与轴计划硬断言互斥。
@@ -366,6 +373,9 @@ class OperatorCaseGenerator:
                 self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
                 correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
                 correct_case.id = case_index
+                dtype_trace.trace("final", logger, case=correct_case,
+                                  key="case:{}".format(case_index),
+                                  extra="case_index={}".format(case_index))
                 final_case_list.append(correct_case)
                 if jsonl_fp is not None:
                     jsonl_fp.write(correct_case.model_dump_json() + "\n")
