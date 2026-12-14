@@ -877,7 +877,9 @@ def generate_hs_scenario_outputs(
                 continue
             scenario_constraints = pin_scenario_constraints(constraints, scenario)
             scenario_generator = TestCaseGenerator(
-                scenario_constraints, seed=seed + scenario_index
+                scenario_constraints, seed=seed + scenario_index,
+                row_completion_mode=getattr(args, "row_completion", "off"),
+                row_completion_target_columns=_row_completion_targets(args),
             )
             scenario_root = jsonl_save_path / sanitized / scenario.name
             generated = scenario_generator.generate_for_platform(
@@ -1039,6 +1041,17 @@ def _main() -> int:
         help="参数组合生成策略：constructive（默认，从合法簇元组出发填充）/ backtrack（旧回溯行为）",
     )
     parser.add_argument(
+        "--row-completion-target-columns",
+        default=None,
+        help="逗号分隔的目标列（如 x_dtype）；缺省按约束分支自动推导",
+    )
+    parser.add_argument(
+        "--row-completion",
+        choices=["off", "dry", "apply"],
+        default="apply",
+        help="稀有行就地成套化：默认 apply（写回）；dry 只统计；off 关闭",
+    )
+    parser.add_argument(
         "--disable-pict",
         action="store_true",
         help="跳过真实 PICT，直接用 in_process 生成（用于单独度量 in_process 路径）")
@@ -1185,6 +1198,8 @@ def _main() -> int:
         seed=args.seed,
         combination_strategy=getattr(args, "combination_strategy", "constructive"),
         pict_enabled=not getattr(args, "disable_pict", False),
+        row_completion_mode=getattr(args, "row_completion", "off"),
+        row_completion_target_columns=_row_completion_targets(args),
     )
     output_dir = output_path.parent
     generation_status_path = output_dir / "generation_status.json"
@@ -1221,6 +1236,8 @@ def _main() -> int:
                     seed=args.seed,
                     dim_axes_config_path=args.dim_axes_config,
                     dim_axes_scene=scene,
+                    row_completion_mode=getattr(args, "row_completion", "off"),
+                    row_completion_target_columns=_row_completion_targets(args),
                 ),
             )
             for scene in dim_axes_scenes
@@ -1233,6 +1250,8 @@ def _main() -> int:
                 seed=args.seed,
                 dim_axes_config_path=args.dim_axes_config,
                 dim_axes_scene=None,
+                row_completion_mode=getattr(args, "row_completion", "off"),
+                row_completion_target_columns=_row_completion_targets(args),
             ),
         )]
     generator = scene_generators[0][1]
@@ -2046,6 +2065,18 @@ def _record_generation_failure(argv: list[str], exc: BaseException) -> None:
         })
     except OSError:
         logger.exception("failed to persist generation failure status: %s", status_path)
+
+
+def _row_completion_targets(args) -> list[str] | None:
+    """解析 --row-completion-target-columns。
+
+    :param args: 命令行参数
+    :return: 目标列列表；未指定时 None（由约束分支自动推导）
+    """
+    raw = getattr(args, "row_completion_target_columns", None)
+    if not raw:
+        return None
+    return [item.strip() for item in str(raw).split(",") if item.strip()]
 
 
 def main() -> int:
