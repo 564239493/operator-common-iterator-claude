@@ -285,11 +285,21 @@ def build_raw_cases(cases: list[dict], tensor_order: list[str], attr_order: list
                 row[f"{n}_value"] = _value_str(v)
         row["source_case"] = f"{case.get('name')}_{cid:03d}"
         rows.append(row)
+
+        def _diffs(vals):
+            if not vals or len(vals) < 2:
+                return []
+            return [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+
+        sq = attrs.get("seqused_q_values")
+        sk = attrs.get("seqused_kv_values")
+        qb = list(sq) if sq else _diffs(attrs.get("cu_seqlens_q_values"))
+        kb = list(sk) if sk else _diffs(attrs.get("cu_seqlens_kv_values"))
         metas.append({
             "id": cid, "attrs": attrs, "axis_values": axis_vals,
             "B": B, "Q_N": QN, "KV_N": KVN, "Q_S": QS, "KV_S": KVS, "D": D,
             "Bs": Bs, "layout_q": lq, "layout_kv": lkv,
-            "outputs": outputs,
+            "outputs": outputs, "qb": qb, "kb": kb,
         })
     return rows, metas
 
@@ -588,6 +598,67 @@ def write_coverage(per_axis, layouts, metas, out_dir: Path):
     return out
 
 
+QFA_QUANT_NAMES = {0: "HIF8", 1: "MxFP8", 6: "FP8"}
+
+
+def spec_findings_qfa(metas):
+    """operator_specs(QFA) 专属 L0 规则核对。
+
+    返回 (summary, actionable_findings)。summary 里给出全部分布供 summary.md 展示，
+    actionable_findings 只保留应改「用例」的项（quant 模板缺失/偏少、有效 token<128）。
+    """
+    n = len(metas) or 1
+    qm = Counter(m["attrs"].get("quant_mode") for m in metas)
+    mask = Counter(str(m["attrs"].get("mask_mode")) for m in metas)
+    layout_q = Counter(str(m["layout_q"]) for m in metas)
+    lse = Counter(str(m["attrs"].get("return_softmax_lse")) for m in metas)
+    eq = sum(1 for m in metas if m["Q_S"] is not None and m["Q_S"] == m["KV_S"])
+    lt = sum(1 for m in metas if m["Q_S"] is not None and m["KV_S"] is not None and m["Q_S"] < m["KV_S"])
+    gt = sum(1 for m in metas if m["Q_S"] is not None and m["KV_S"] is not None and m["Q_S"] > m["KV_S"])
+    qb_total = sum(len(m["qb"]) for m in metas)
+    kb_total = sum(len(m["kb"]) for m in metas)
+    q_below = sum(1 for m in metas for v in m["qb"] if v < 128)
+    k_below = sum(1 for m in metas for v in m["kb"] if v < 128)
+    expected_qm = {0: "HIF8", 1: "MxFP8", 6: "FP8"}
+    missing_qm = [k for k in expected_qm if k not in qm]
+    low_qm = [k for k, v in qm.items() if v < max(1, n // 20)]
+    summary = {
+        "quant_mode": dict(qm),
+        "quant_names": {k: expected_qm.get(k, str(k)) for k in qm},
+        "missing_quant_mode": missing_qm,
+        "low_quant_mode": low_qm,
+        "mask_mode": dict(mask),
+        "layout_q": dict(layout_q),
+        "lse": dict(lse),
+        "qs_kvs": {"eq": eq, "lt": lt, "gt": gt},
+        "valid_token_lt128": {"q": f"{q_below}/{qb_total}", "kv": f"{k_below}/{kb_total}"},
+    }
+    findings = []
+    if missing_qm:
+        findings.append({
+            "type": "quant_mode_missing", "axis": "quant_mode",
+            "evidence": "文档/规格支持但未生成 quant_mode: " + ", ".join(
+                f"{k}({expected_qm[k]})" for k in missing_qm),
+            "proposed_target": "cases", "severity": "medium",
+            "proposed_patch": {"missing_quant_mode": missing_qm},
+        })
+    if low_qm:
+        findings.append({
+            "type": "quant_mode_low", "axis": "quant_mode",
+            "evidence": "quant_mode 用例数偏少: " + ", ".join(
+                f"{k}={qm.get(k, 0)}" for k in low_qm),
+            "proposed_target": "cases", "severity": "low",
+            "proposed_patch": {"low_quant_mode": low_qm},
+        })
+    if k_below:
+        findings.append({
+            "type": "valid_token_lt128", "axis": "seqused_kv",
+            "evidence": f"有效 token>128 性能规格：KV 每 batch<128 共 {k_below}/{kb_total}",
+            "proposed_target": "cases", "severity": "medium", "proposed_patch": None,
+        })
+    return summary, findings
+
+
 def build_findings(per_axis, layouts, risks, metas):
     findings = []
     fid = 0
@@ -651,7 +722,7 @@ def build_findings(per_axis, layouts, risks, metas):
     return findings
 
 
-def write_summary(path: Path, ctx: dict, per_axis, layouts, risks, findings):
+def write_summary(path: Path, ctx: dict, per_axis, layouts, risks, findings, spec=None):
     lines = []
     lines.append(f"# FA 用例体检：{ctx['operator']} / iter_{ctx['iter']:03d}")
     lines.append("")
@@ -677,6 +748,24 @@ def write_summary(path: Path, ctx: dict, per_axis, layouts, risks, findings):
         lines.append(f"- 已观测：{list(layouts['observed'].keys())}")
         lines.append(f"- 未覆盖：{layouts['missing']}")
         lines.append(f"- 未声明：{layouts['unexpected']}")
+        lines.append("")
+    if spec:
+        lines.append("## 算子专属 L0 规则核对（operator_specs QFA）")
+        qn = spec["quant_names"]
+        lines.append("- quant_mode 分布：" + ", ".join(
+            f"qm{k}={v}({qn.get(k)})" for k, v in sorted(spec["quant_mode"].items())))
+        lines.append(f"- quant_mode 缺失：{spec['missing_quant_mode'] or '无'}")
+        lines.append(f"- quant_mode 偏少：{spec['low_quant_mode'] or '无'}")
+        lines.append("- mask_mode 分布：" + ", ".join(
+            f"{k}:{v}" for k, v in sorted(spec["mask_mode"].items())))
+        lines.append("- layout_q 分布：" + ", ".join(
+            f"{k}:{v}" for k, v in sorted(spec["layout_q"].items())))
+        lines.append("- return_softmax_lse 分布：" + ", ".join(
+            f"{k}:{v}" for k, v in sorted(spec["lse"].items())))
+        r = spec["qs_kvs"]
+        lines.append(f"- QS/KVS 关系：QS==KVS:{r['eq']}, QS<KVS:{r['lt']}, QS>KVS:{r['gt']}")
+        vt = spec["valid_token_lt128"]
+        lines.append(f"- 有效 token<128：Q {vt['q']}，KV {vt['kv']}")
         lines.append("")
     lines.append("## 主要缺口 / 风险")
     if not findings:
@@ -830,16 +919,24 @@ def main() -> int:
     layouts = coverage_layouts(metas, scene0) if len(scenes) == 1 else None
     risks = risk_checks(metas, scene0, operator_used)
     findings = build_findings(per_axis_all, layouts, risks, metas)
+    spec = None
+    if profile.id == "qfa_family":
+        spec, spec_findings = spec_findings_qfa(metas)
+        findings.extend(spec_findings)
+    # 统一重编号，避免 dim_axes/spec 两来源 id 冲突
+    for i, f in enumerate(findings, 1):
+        f["id"] = f"F{i:02d}"
 
     cov_path = write_coverage(per_axis_all, layouts, metas, out_dir)
     (out_dir / "findings.json").write_text(
-        json.dumps({"operator": operator_used, "applies": True, "findings": findings},
+        json.dumps({"operator": operator_used, "applies": True,
+                    "findings": findings, "spec": spec},
                    ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_summary(out_dir / "summary.md", {
         "operator": operator_used, "iter": iteration,
         "profile_id": profile.id, "scenes": scenes,
         "cases_src": cases_src, "n_cases": len(rows), "out_dir": str(out_dir),
-    }, per_axis_all, layouts, risks, findings)
+    }, per_axis_all, layouts, risks, findings, spec)
     manifest.update({
         "scenes": scenes, "n_cases": len(rows),
         "raw_cases": str(xlsx_path or csv_path), "coverage_report": str(cov_path),

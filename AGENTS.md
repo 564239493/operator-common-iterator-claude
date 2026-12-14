@@ -177,7 +177,6 @@ opencode  # 启动 opencode
 | FA 用例体检结论判读（GENERATE 后、EXECUTE 前；仅 TTK 且 dim_axes 命中 FA 融合算子） | `fa-case-reviewer` | `review-fa-case-coverage` | `fa_case_review/fa_case_review_decision.json` |
 | 用例执行 | `case-executor` | `execute-cases` | `execution_result.json` + `cases_executor.py` + `cases_expanded.json` |
 | 根因诊断 | `failure-analyst` | `diagnose-failure` | `analysis.json` |
-| FA 融合算子测试设计（按需主/子代理，独立 `/design` 场景） | `fused-op-testdesign-agent` | 动态加载 `fused-op-*` | 多页签用例 xlsx + 覆盖度报告 |
 | 提示词优化（仅离线沉淀） | `prompt-optimizer` | `optimize-prompt` | `prompt_update_proposal.json` |
 | 质量门禁 | `quality-reviewer` | `validate-run` | `quality_gate.json` |
 
@@ -187,12 +186,11 @@ opencode  # 启动 opencode
 
 - `.opencode/agents/*.md` — 专职子智能体定义（WHO：角色身份、权限白名单、
   返回契约；流程细节一律在各阶段技能，不重复抄写）。除迭代主链子智能体外，另含
-  `fa-case-reviewer`（FA 用例体检判读）与 `fused-op-testdesign-agent`（FA 测试设计）
+  `fa-case-reviewer`（FA 用例体检判读）
 - `.opencode/skills/<name>/SKILL.md` — 流程与知识技能（HOW：可执行规则、输入清单、
   校验命令）。手写流程技能含 `iterate-operator`、`iterate-directory`、各阶段技能、
-  `review-fa-case-coverage`，以及上游并入的 5 个 `fused-op-*`（测试设计/异常/一致/
-  非连续/覆盖度；其中 `atc-cpu-golden-derivation` 已废弃留档——CPU golden 已在生成时
-  mock 化，见 WORKFLOW.md）
+  `review-fa-case-coverage`（其中 `atc-cpu-golden-derivation` 已废弃留档——CPU golden
+  已在生成时 mock 化，见 WORKFLOW.md）
   + `build_knowledge_skills.py` 生成的知识技能 43 个（`aclnn-*` / `torch-npu-*`，生成物禁止手改）
 - `.opencode/commands/*.md` — 斜杠命令（`/iterate-operator`、`/iterate-directory`、
   `/show-workforce`；前两个是薄壳，正文引导加载同名技能）
