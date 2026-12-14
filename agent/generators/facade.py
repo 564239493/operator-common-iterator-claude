@@ -128,6 +128,7 @@ class TestCaseGenerator:
         row_completion_target_columns=None,
         dim_axes_config_path: str | None = None,
         dim_axes_scene: str | None = None,
+        dim_axes_enabled: bool = True,
     ) -> None:
         if not isinstance(json_constraints, dict):
             raise TypeError(
@@ -143,6 +144,7 @@ class TestCaseGenerator:
         self._row_completion_target_columns = row_completion_target_columns
         self._dim_axes_config_path = dim_axes_config_path
         self._dim_axes_scene = dim_axes_scene
+        self._dim_axes_enabled = dim_axes_enabled
         logger.debug(
             "TestCaseGenerator: operator=%s count_default=%d seed=%s platforms=%d",
             self._operator_name, DEFAULT_COUNT, seed, len(self._supported_platforms),
@@ -215,6 +217,7 @@ class TestCaseGenerator:
             row_completion_target_columns=self._row_completion_target_columns,
                     dim_axes_config_path=self._dim_axes_config_path,
                     dim_axes_scene=self._dim_axes_scene,
+                    dim_axes_enabled=self._dim_axes_enabled,
                     seed=self._seed if self._seed is not None else 42,
                 )
             except Exception as gen_err:

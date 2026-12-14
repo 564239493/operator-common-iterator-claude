@@ -147,6 +147,7 @@ class CaseGenerate:
         case_config.aclnn_name = self.operator_name
         input_case_list = []
         resolver = self.axis_resolver
+        attr_axis_values = {}
         if resolver is not None:
             row_layout = None
             layout_params = resolver.scene.effective_layout_params
@@ -164,7 +165,26 @@ class CaseGenerate:
                 for name, prop in param_combination.items()
             }
             resolver.begin_case(case_index, row_layout, case_params=case_params)
+            # 场景 attr_axes：把算子标量属性的值取自 dim_axes 轴（如
+            # max_seqlen_q=Q_Smax、max_seqlen_kv=KV_Smax），覆盖原型默认 -1。
+            resolved_values = resolver.axis_values
+            for attr_name, axis_name in (getattr(resolver.scene, "attr_axes", None) or {}).items():
+                try:
+                    if axis_name in resolved_values:
+                        attr_axis_values[attr_name] = int(resolved_values[axis_name])
+                    else:
+                        attr_axis_values[attr_name] = int(
+                            resolver.resolve_axis_expression(axis_name))
+                except Exception as exc:
+                    logger.error(
+                        f"Resolve attr_axes failed, attr : '{attr_name}', axis : "
+                        f"'{axis_name}', error : {exc}")
         for param_name, param_attributes in param_combination.items():
+            if param_name in attr_axis_values:
+                param_attributes = param_attributes.model_copy(update={
+                    "range_value_profile": attr_axis_values[param_name],
+                    "is_present": True,
+                })
             if getattr(param_attributes, "is_present", True) is False:
                 logger.debug(
                     f"Skip absent optional param '{param_name}', operator : '{self.operator_name}'")

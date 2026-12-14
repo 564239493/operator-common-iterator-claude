@@ -1208,25 +1208,33 @@ def _main() -> int:
     # per selected scene; --case-count is split across them per platform). Fail-closed
     # when a dim_axes operator is in an enabled scene-scoped run but the selection
     # names none of its scenes — never silently fall back to legacy shapes.
-    try:
-        dim_axes_scenes, dim_axes_reason = _resolve_dim_axes_scenes(
-            output_dir,
-            str(constraints.get("operator_name", "")),
-            args.dim_axes_config,
-        )
-    except Exception as dim_axes_exc:
-        if args.test_framework == "ttk":
+    # dim_axes 是 TTK 专属流程；ATK 不解析也不加载 dim_axes，走文档驱动 legacy shape。
+    dim_axes_enabled = args.test_framework == "ttk"
+    if dim_axes_enabled:
+        try:
+            dim_axes_scenes, dim_axes_reason = _resolve_dim_axes_scenes(
+                output_dir,
+                str(constraints.get("operator_name", "")),
+                args.dim_axes_config,
+            )
+        except Exception as dim_axes_exc:
             _atomic_write_json(generation_status_path, {
                 "state": "failed",
                 "code": "DIM_AXES_SCENE_UNRESOLVED",
                 "message": str(dim_axes_exc),
             })
-        logger.error("dim_axes scene resolution failed: %s", dim_axes_exc)
-        raise
-    logger.info(
-        "dim_axes scenes resolved from run_state.scene.selection: scenes=%s reason=%s",
-        dim_axes_scenes, dim_axes_reason,
-    )
+            logger.error("dim_axes scene resolution failed: %s", dim_axes_exc)
+            raise
+        logger.info(
+            "dim_axes scenes resolved from run_state.scene.selection: scenes=%s reason=%s",
+            dim_axes_scenes, dim_axes_reason,
+        )
+    else:
+        dim_axes_scenes, dim_axes_reason = [], "dim_axes_disabled_non_ttk"
+        logger.info(
+            "dim_axes disabled for test_framework=%s; using legacy shapes",
+            args.test_framework,
+        )
     if dim_axes_scenes:
         scene_generators = [
             (
@@ -1238,6 +1246,7 @@ def _main() -> int:
                     dim_axes_scene=scene,
                     row_completion_mode=getattr(args, "row_completion", "off"),
                     row_completion_target_columns=_row_completion_targets(args),
+                    dim_axes_enabled=dim_axes_enabled,
                 ),
             )
             for scene in dim_axes_scenes
@@ -1250,6 +1259,7 @@ def _main() -> int:
                 seed=args.seed,
                 dim_axes_config_path=args.dim_axes_config,
                 dim_axes_scene=None,
+                dim_axes_enabled=dim_axes_enabled,
                 row_completion_mode=getattr(args, "row_completion", "off"),
                 row_completion_target_columns=_row_completion_targets(args),
             ),

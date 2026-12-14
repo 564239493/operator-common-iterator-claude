@@ -187,6 +187,19 @@ reviewed candidates）→ `finalize_value_constraints.py --confirm` 或 `prepare
     生成器按角色随机取值，产出非法非 0 值）；`suggestion` 给出应钉的具体值
     （如 `antiquantMode` → `0`）。
 
+14. **presence 方向核对（条件必传/不支持传入）**：运行
+    `python scripts/normalize_presence_semantics.py <iter-dir>/constraints.json`
+    把每条 `presence_dependency` 翻译成「p is present iff (条件) / absent iff (条件)」，
+    再对照文档“当 X 必须传入 / 不支持传入”原文核对方向：
+    - 文档“当 X 必须传入” → 语义必须是 `p is present iff (X)`；若出现
+      `p is present iff (not X)`（即 `present iff layout != ...` 这类反向）→ open issue；
+    - 文档“当 X 不支持传入” → 语义必须是 `p is present iff (not X)`；
+    - 只有单向要求时，核对 `required present when (...)` / `required absent when (...)`
+      的触发条件是否与文档一致。
+    典型高危：`cu_seqlens_q/kv`（TND/NTD 必传、其它不支持）、PA 的
+    `block_table/seqused_kv`（PA 必传）。方向反了会让组合/PICT 在应该传的行生成缺席、
+    在不该传的行生成 present，必须记 blocking/open issue 并给出正确表达式。
+
 ## 唯一报告
 
 当前轮只维护 `<iter-dir>/constraint_check.json`：

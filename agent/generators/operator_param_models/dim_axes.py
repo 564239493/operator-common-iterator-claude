@@ -338,6 +338,10 @@ class SceneSpec:
     # 需要从 axis_values 提升为 TTK CSV ``attributes`` 的轴名清单（用于把
     # 场景派生的 Smax 等边界值交给 csv-plugin 消费，如非等分 cu_seqlens）。
     csv_attr_axes: List[str] = field(default_factory=list)
+    # 把场景轴值回填到算子标量属性的映射：{参数名: 轴名}。例如
+    # {"max_seqlen_q": "Q_Smax", "max_seqlen_kv": "KV_Smax"}——这些属性在
+    # cases.json 中必须是轴值（而不是原型默认 -1），且随该布局计划钉死。
+    attr_axes: Dict[str, str] = field(default_factory=dict)
     # 额外参与 shape 决定的参数名（如 quant_mode）。为空时等价纯 layouts 场景。
     shape_key_params: List[str] = field(default_factory=list)
     # 在 layouts 基础形状之上按额外参数覆盖部分张量的变体（向后兼容：空=旧行为）。
@@ -1044,7 +1048,8 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
         errors.append(f"{where}: scene 必须是对象")
         return None
     allowed = {"layout_param", "layout_params", "layout_pick", "axis_pick", "axes",
-               "layouts", "asserts", "csv_attr_axes", "shape_key_params", "shape_variants"}
+               "layouts", "asserts", "csv_attr_axes", "attr_axes", "shape_key_params",
+               "shape_variants"}
     unknown = set(scene_raw) - allowed
     if unknown:
         errors.append(f"{where}: scene 含未知字段 {sorted(unknown)}")
@@ -1128,6 +1133,26 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
                         f"{where}.csv_attr_axes[{idx}] 引用未定义轴 {item!r}")
                 else:
                     csv_attr_axes.append(item.strip())
+
+    attr_axes_raw = scene_raw.get("attr_axes", {})
+    attr_axes: Dict[str, str] = {}
+    if attr_axes_raw:
+        if not isinstance(attr_axes_raw, dict):
+            errors.append(f"{where}.attr_axes 必须是对象 {{参数名: 轴名}}")
+        else:
+            defined_axes = set(axes.keys())
+            for param_name, axis_name in attr_axes_raw.items():
+                if not isinstance(param_name, str) or not param_name.strip():
+                    errors.append(f"{where}.attr_axes: 参数名必须是非空字符串")
+                    continue
+                if not isinstance(axis_name, str) or not axis_name.strip():
+                    errors.append(f"{where}.attr_axes[{param_name}]: 轴名必须是非空字符串")
+                    continue
+                if axis_name.strip() not in defined_axes:
+                    errors.append(
+                        f"{where}.attr_axes[{param_name}]: 引用未定义轴 {axis_name!r}")
+                    continue
+                attr_axes[param_name.strip()] = axis_name.strip()
 
     shape_key_params_raw = scene_raw.get("shape_key_params", [])
     shape_key_params: List[str] = []
@@ -1238,6 +1263,7 @@ def _validate_scene(scene_raw: Any, where: str, errors: List[str]) -> Optional[S
         layout_params=layout_params,
         asserts=asserts,
         csv_attr_axes=csv_attr_axes,
+        attr_axes=attr_axes,
         shape_key_params=shape_key_params,
         shape_variants=shape_variants,
     )
