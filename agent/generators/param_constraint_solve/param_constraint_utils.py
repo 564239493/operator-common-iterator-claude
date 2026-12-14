@@ -562,8 +562,12 @@ class ParamConstraintUtils(CommonDispatcher):
                  inter_param_constraints: List[InterParamConstraint], operator_rule_data: OperatorRule,
                  param_combinations: Dict[str, ParameterPropertyData] = None,
                  param_domain_data: Dict[str, Any] = None,
-                 is_generate_real_data: bool = False):
+                 is_generate_real_data: bool = False,
+                 dim_axes_scene=None):
         self.inter_param_constraints = inter_param_constraints
+        # dim_axes 场景：其 layout 参数与 shape_key_params 是“布局计划”的驱动属性，
+        # 求解阶段必须与轴计划 shape 一起钉死，不能被 Z3 改写（否则 shape 与属性失配）。
+        self.dim_axes_scene = dim_axes_scene
         # 形如{'x1': {'DType': 'BFLOAT16', 'DataProfile': 'NaN', 'DimCount': '2', 'DimProperty': 'Has_Large_Size',
         # 'DataProfile': 'SubNormal', 'Memory': 'Contiguous'}, 'epsilon': {'Value': '1e-5'},
         # 'additionalOutput': {'Mode': 'True'}}
@@ -1399,6 +1403,52 @@ class ParamConstraintUtils(CommonDispatcher):
             exprs.append(f"len({param_name}.shape) == {len(shape)}")
             for index, value in enumerate(shape):
                 exprs.append(f"{param_name}.shape[{index}] == {int(value)}")
+        exprs.extend(self._build_layout_plan_pin_exprs(builder))
+        return exprs
+
+    def _build_layout_plan_pin_exprs(self, builder: Z3ConstraintBuilder) -> List[str]:
+        """把 dim_axes 布局计划的驱动属性钉死到初值。
+
+        layout 参数（如 layout_q/layout_kv）与 shape_key_params（如 quant_mode）
+        是 shape 的驱动属性：轴计划已经按初值建好 shape，求解阶段若再改写这些
+        属性，就会出现“shape 用 A 布局、属性写 B 布局”的自相矛盾用例（PA 场景
+        block_size/KV_N 错位、MxFP8 descale 被写成 per-tensor 等）。这里像 shape
+        一样把它们作为硬等式断言；与该计划冲突的组合会被判 UNSAT 并在上层换下一
+        个组合，而不是静默改写布局。
+        """
+        scene = getattr(self, "dim_axes_scene", None)
+        if scene is None:
+            return []
+        driver_names: List[str] = []
+        for name in list(scene.effective_layout_params) + list(scene.shape_key_params):
+            if name not in driver_names:
+                driver_names.append(name)
+        for variant in scene.shape_variants:
+            for name in variant.when:
+                if name not in driver_names:
+                    driver_names.append(name)
+        # attr_axes（如 max_seqlen_q=Q_Smax）由轴计划派生，必须钉死，避免被求解器改写。
+        for name in getattr(scene, "attr_axes", None) or {}:
+            if name not in driver_names:
+                driver_names.append(name)
+        # layout_out / layout_q_descale 等也是按布局计划固定的结构性属性，
+        # 一起钉住，避免只钉 q/kv 时输出/descale 的 layout 与 shape 失配。
+        for name in self.case_input_map:
+            if "layout" in str(name).lower() and name not in driver_names:
+                driver_names.append(name)
+        exprs: List[str] = []
+        for name in driver_names:
+            case_input = self.case_input_map.get(name)
+            if case_input is None or name not in builder.var_map:
+                continue
+            value = getattr(case_input, "range_values", None)
+            if isinstance(value, list):
+                if not value:
+                    continue
+                value = value[0]
+            if not isinstance(value, (bool, int, float, str)):
+                continue
+            exprs.append(f"{name}.range_value == {value!r}")
         return exprs
 
     def build_param_format_constraint(self, constraint_exprs: List[str],

@@ -70,6 +70,7 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
                            combination_strategy="constructive", pict_enabled=True,
                            row_completion_mode="off", row_completion_target_columns=None,
                            constructive_retry_limit=12, cluster_sample_k=48,dim_axes_config_path=None, dim_axes_scene=None,
+                           dim_axes_enabled: bool = True,
                            seed: int = 42) -> tuple[List, str]:
     """
     算子用例生成的主入口。
@@ -127,32 +128,41 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
     logger.info(f"Start handle operator, operator name : {operator_name}")
 
     dim_axes_profile = None
-    try:
-        from agent.generators.operator_param_models.dim_axes import (
-            DimAxesError, load_dim_axes, resolve_scene,
-        )
-
-        dim_axes_config = load_dim_axes(dim_axes_config_path, strict=True)
-        dim_axes_profile, dim_axes_scene, scene_reason = resolve_scene(
-            dim_axes_config, operator_name, dim_axes_scene
-        )
-        if dim_axes_profile is not None and dim_axes_scene is None:
-            logger.warning(
-                "dim_axes matched operator %s but scene not resolved (%s); "
-                "available scenes: %s; fallback to legacy shape logic",
-                operator_name, scene_reason,
-                list(dim_axes_profile.scenes.keys()),
+    if dim_axes_enabled:
+        try:
+            from agent.generators.operator_param_models.dim_axes import (
+                DimAxesError, load_dim_axes, resolve_scene,
             )
-        if dim_axes_scene is not None:
-            required = dim_axes_scene.required_cases()
-            if case_num < required:
-                raise DimAxesError(
-                    f"dim_axes 场景 {dim_axes_scene.name} 需要至少 {required} 条用例才能覆盖"
-                    f"典型值/区间代表值与全部布局，当前 case_num={case_num}"
+
+            dim_axes_config = load_dim_axes(dim_axes_config_path, strict=True)
+            dim_axes_profile, dim_axes_scene, scene_reason = resolve_scene(
+                dim_axes_config, operator_name, dim_axes_scene
+            )
+            if dim_axes_profile is not None and dim_axes_scene is None:
+                logger.warning(
+                    "dim_axes matched operator %s but scene not resolved (%s); "
+                    "available scenes: %s; fallback to legacy shape logic",
+                    operator_name, scene_reason,
+                    list(dim_axes_profile.scenes.keys()),
                 )
-    except Exception as dim_axes_err:
-        logger.error("dim_axes config rejected: %s", dim_axes_err)
-        raise
+            if dim_axes_scene is not None:
+                required = dim_axes_scene.required_cases()
+                if case_num < required:
+                    raise DimAxesError(
+                        f"dim_axes 场景 {dim_axes_scene.name} 需要至少 {required} 条用例才能覆盖"
+                        f"典型值/区间代表值与全部布局，当前 case_num={case_num}"
+                    )
+        except Exception as dim_axes_err:
+            logger.error("dim_axes config rejected: %s", dim_axes_err)
+            raise
+    else:
+        # dim_axes 是 TTK 专属流程；非 TTK（如 ATK）不加载 dim_axes，
+        # 走文档驱动的 legacy shape 逻辑。
+        logger.info(
+            "dim_axes disabled for operator %s (dim_axes_enabled=False); "
+            "using legacy shape logic",
+            operator_name,
+        )
     GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT = dim_axes_scene is not None
 
     effective_operator_constraint_data = DataHandleUtil.select_effective_parameters(operator_constraint_data,

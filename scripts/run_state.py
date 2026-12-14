@@ -76,7 +76,7 @@ KNOWN_TOP_LEVEL_KEYS = frozenset({
     "human_checkpoint_resolved_iteration", "operator_family",
     "test_framework", "ttk_plugin", "ttk_plugin_root", "csv_plugin", "hs_scenario_mode", "run_scope", "scene", "scenes",
     "execution_strategy", "operator_category", "operator_category_evidence",
-    "dashboard_raised",
+    "dashboard_raised", "allow_fa_dim_axes_patch",
     "current_iteration", "state", "history", "created_at", "updated_at",
 })
 
