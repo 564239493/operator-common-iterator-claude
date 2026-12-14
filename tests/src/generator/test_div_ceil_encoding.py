@@ -252,3 +252,80 @@ def test_evaluator_ceil_keeps_non_division_forms():
     # 单参数与非 `/` 参数不改写：ceil(1.5) 走 math.ceil，ceil(A // B) 本身是整数运算
     assert eval_constraint("ceil(1.5) == 2", {}) == (True, None)
     assert eval_constraint("ceil(7 // 2) == 3", {}) == (True, None)
+
+
+# ---------------------------------------------------------------------------
+# 向下取整的函数写法：floor(a / b)、floorDiv(a, b)、floordiv(a, b)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("form", ["floorDiv(x, b)", "floordiv(x, b)", "FloorDiv(x, b)", "floor(x / b)", "Floor(x / b)"])
+def test_floor_function_forms_match_python(form):
+    for a, b in [(7, 2), (-7, 2), (7, -2), (-7, -2)]:
+        assert _value([f"n == {form}", f"x == {a}", f"b == {b}"], "n") == a // b
+
+
+def _build_with_a_real_scale(exprs):
+    """x、n 是整数，s 是实数。"""
+    builder = Z3ConstraintBuilder(timeout_ms=20000)
+    builder.declare_var("x", dtype="int")
+    builder.declare_var("n", dtype="int")
+    builder.declare_var("s", type_hint="scalar", dtype="float", range_value=[-100.0, 100.0])
+    for i, expr in enumerate(exprs):
+        builder.add_constraint(f"c{i}", expr)
+    return builder
+
+
+@pytest.mark.parametrize("form", ["floorDiv(x, s)", "floordiv(x, s)", "floor(x / s)", "Floor(x / s)"])
+def test_floor_function_with_a_real_divisor(form):
+    # floor(5 / 2.5) = 2
+    assert _build_with_a_real_scale([f"n == {form}", "x == 5", "s == 2.5", "n == 2"]).solver.check() == z3.sat
+    assert _build_with_a_real_scale([f"n == {form}", "x == 5", "s == 2.5", "n == 3"]).solver.check() == z3.unsat
+
+
+@pytest.mark.parametrize("form,value", [
+    ("floorDiv(x * s, 2)", 7), ("floor(x * s / 2)", 7), ("floorDiv(x * s, 1)", 15)])
+def test_floor_function_with_a_real_dividend(form, value):
+    # 5 × 3 / 2 = 7.5，向下取整是 7；5 × 3 / 1 = 15
+    assert _build_with_a_real_scale([f"n == {form}", "x == 5", "s == 3.0", f"n == {value}"]).solver.check() == z3.sat
+    assert _build_with_a_real_scale([f"n == {form}", "x == 5", "s == 3.0", f"n == {value + 1}"]).solver.check() == z3.unsat
+
+
+@pytest.mark.parametrize("form", ["floorDiv(x, 0)", "floorDiv(x, 0.0)", "floor(x / 0.0)"])
+def test_floor_function_with_a_constant_zero_divisor_records_conversion_failure(form):
+    drops = _build_with_a_real_scale([f"n == {form}"]).dropped_constraints
+    assert drops and "division by zero" in str(drops).lower()
+
+
+def test_evaluator_floor_function_with_a_real_operand():
+    assert eval_constraint("floorDiv(5, 2.5) == 2", {}) == (True, None)
+    assert eval_constraint("floor(5 / 2.5) == 2", {}) == (True, None)
+    assert eval_constraint("floorDiv(7, -2) == -4", {}) == (True, None)
+    assert eval_constraint("floor(-7 / 2) == -4", {}) == (True, None)
+
+
+# ---------------------------------------------------------------------------
+# 乘方：指数是常数
+# ---------------------------------------------------------------------------
+
+
+def test_power_with_constant_exponent():
+    assert _value(["n == x ** 2", "x == 7"], "n") == 49
+    assert _value(["n == x ** 0", "x == 7"], "n") == 1
+    assert _value(["n == x ** 2", "x == -7"], "n") == 49
+    assert _value(["n == x ** 3", "x == -2"], "n") == -8
+    assert _value(["n == x ** 1", "x == 5"], "n") == 5
+    assert _value(["n == x ** 0", "x == 5"], "n") == 1
+    assert _check(["n == x ** 2", "x == 7", "n == 50"]) == "unsat"
+
+
+def test_power_feeds_other_operations():
+    # floor(49 / 3) = 16
+    assert _value(["n == floor(x ** 2 / 3)", "x == 7"], "n") == 16
+    assert _value(["n == ceilDiv(x ** 3, 4)", "x == 3"], "n") == 7
+
+
+def test_power_rejects_what_it_cannot_handle():
+    for expr in ("n == x ** 9", "n == x ** -1", "n == 2 ** x"):
+        drops = _build([expr], ("x", "n")).dropped_constraints
+        assert drops and "exponent" in str(drops).lower(), expr

@@ -67,6 +67,23 @@ def test_dimensions_fixed_rank_is_singleton_enum():
     assert any("sorted and deduplicated" in error and "[3]" in error for error in errors)
 
 
+def test_dimensions_rank_above_ten_is_not_rejected():
+    """校验器不校验维度数上限，文档写 0~25 维须原样通过。"""
+    errors = va.validate_constraint_semantics(
+        _constraint_with_dimensions(list(range(0, 26)), "支持0~25维")
+    )
+
+    assert errors == []
+
+
+def test_dimensions_negative_rank_is_rejected():
+    errors = va.validate_constraint_semantics(
+        _constraint_with_dimensions([-1, 2], "")
+    )
+
+    assert any("negative ranks" in error for error in errors)
+
+
 def test_constraint_semantics_rejects_attribute_on_tensor_list_subscript():
     value = {
         "inputs": {},
@@ -91,6 +108,41 @@ def test_constraint_semantics_accepts_parameter_root_shape_subscript():
     }
 
     assert va.validate_constraint_semantics(value) == []
+
+
+def _sum_expr_errors(expr):
+    value = {
+        "inputs": {},
+        "outputs": {},
+        "constraints_in_parameters": {"Atlas": [{"expr": expr}]},
+    }
+    return [e for e in va.validate_constraint_semantics(value) if "sum()" in e]
+
+
+@pytest.mark.parametrize("expr", [
+    "sum(A.range_value) <= 8",
+    "sum(ceilDiv(seq.range_value[i], block.range_value) "
+    "for i in range(len(seq))) <= key.shape[0]",
+    "sum([seq.range_value[i] for i in range(len(seq))]) <= 8",
+    "sum(v for v in seq.range_value if v > 0) <= 8",
+    "sum(A.range_value[i] - B.range_value[i] for i in range(len(A))) <= 8",
+    "sum(A.range_value[i] for i in range(0, len(A), 2)) <= 8",
+    "sum(A.range_value[i] for i in range(len(A) - 1, -1, -1)) <= 8",
+])
+def test_constraint_semantics_accepts_supported_sum_forms(expr):
+    assert _sum_expr_errors(expr) == []
+
+
+@pytest.mark.parametrize("expr", [
+    "sum(a + b for a in A.range_value for b in B.range_value) <= 8",
+    "sum(a + b for a, b in zip(A.range_value, B.range_value)) <= 8",
+    "sum({x for x in A.range_value}) <= 8",
+    "sum(A.range_value[i] for i in range(0, len(A), 0)) <= 8",
+    "sum(A.range_value[i] for i in range(0, len(A), s)) <= 8",
+    "sum(A.range_value[i] for i in range(0, len(A), True)) <= 8",
+])
+def test_constraint_semantics_rejects_unsupported_sum_forms(expr):
+    assert _sum_expr_errors(expr)
 
 
 def _support_description_constraints(dtype_combo=None, format_combo=None):

@@ -16,6 +16,7 @@ HS_OPERATORS = {
     "torch_npu.npu_quant_lightning_indexer",
     "torch_npu.npu_sparse_flash_attention",
     "torch_npu.npu_kv_quant_sparse_flash_attention",
+    "torchapi_quant_flash_attn",
 }
 
 

@@ -31,6 +31,14 @@ DTYPES = {
     "uint8": "uint8",
     "uint64": "uint64",
     "bool": "bool",
+    "float8_e4m3fn": "float8_e4m3fn",
+    "float8_e5m2": "float8_e5m2",
+    "float8_e8m0": "float8_e8m0",
+    "hifloat8": "hifloat8",
+    "float6_e3m2": "float6_e3m2",
+    "float6_e2m3": "float6_e2m3",
+    "float4_e2m1": "float4_e2m1",
+    "float4_e1m2": "float4_e1m2",
 }
 
 _DTYPE_BOUNDS = {
@@ -296,7 +304,8 @@ def _ordered_input_tensor_names(constraints: dict[str, Any]) -> list[str]:
 
 
 def convert_case(case: dict[str, Any], platform: str = "",
-                 tensor_order: list[str] | None = None) -> dict[str, str]:
+                 tensor_order: list[str] | None = None,
+                 attr_axes: list[str] | None = None) -> dict[str, str]:
     outputs = _output_names(case)
     present = {
         item.get("name"): item
@@ -350,6 +359,22 @@ def convert_case(case: dict[str, Any], platform: str = "",
             if attr_value is None:
                 continue
             attrs[item["name"]] = attr_value
+
+    # dim_axes 场景声明的 csv_attr_axes：把场景派生轴（如 Q_Smax/Q_S）从 tensor 的
+    # axis_values 提升为 CSV attributes，供 csv-plugin 生成非等分 cu_seqlens/seqused。
+    if attr_axes:
+        for item in case.get("inputs", []):
+            if not isinstance(item, dict):
+                continue
+            axis_values = item.get("axis_values")
+            if not isinstance(axis_values, dict):
+                continue
+            for axis_name in attr_axes:
+                if axis_name in attrs:
+                    continue
+                value = axis_values.get(axis_name)
+                if isinstance(value, bool) or isinstance(value, (int, float)):
+                    attrs[axis_name] = value
 
     api_name = case.get("name") or case.get("aclnn_name")
     num_outputs = len(_output_names(case))
@@ -1381,10 +1406,11 @@ def self_check(rows: list[dict[str, str]], tensor_order: list[str] | None) -> li
 
 
 def convert_file(source: Path, destination: Path, platform: str = "",
-                 tensor_order: list[str] | None = None) -> dict[str, Any]:
+                 tensor_order: list[str] | None = None,
+                 attr_axes: list[str] | None = None) -> dict[str, Any]:
     cases = json.loads(source.read_text(encoding="utf-8"))
     destination.parent.mkdir(parents=True, exist_ok=True)
-    rows = [convert_case(case, platform, tensor_order) for case in cases]
+    rows = [convert_case(case, platform, tensor_order, attr_axes=attr_axes) for case in cases]
     with destination.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=HEADERS)
         writer.writeheader()

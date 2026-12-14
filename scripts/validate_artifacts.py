@@ -151,7 +151,8 @@ def _has_unsupported_sum_comprehension(node: ast.AST) -> bool:
     """Detect aggregate forms that the Z3 expression converter cannot lower.
 
     ``sum(param.range_value)``、``sum(表达式 for i in ...)`` 与 ``sum([表达式 for ...])``
-    都支持；仍不支持的是：多个 ``for`` 子句、``zip(...)`` 迭代、``set`` 推导，以及非 1 步长的 ``range(a, b, step)``。
+    都支持；仍不支持的是：多个 ``for`` 子句、``zip(...)`` 迭代、``set`` 推导，以及步长不是非零整数常量的
+    ``range(a, b, step)``。
     """
     for item in ast.walk(node):
         if not isinstance(item, ast.Call):
@@ -172,8 +173,12 @@ def _has_unsupported_sum_comprehension(node: ast.AST) -> bool:
             if iter_node.func.id == "zip":
                 return True
             if iter_node.func.id == "range" and len(iter_node.args) == 3:
+                # 生成器按静态窗口展开：步长须为非零整数常量（可以带负号）；0 或变量步长仍不支持
                 step = iter_node.args[2]
-                if not (isinstance(step, ast.Constant) and step.value == 1):
+                if isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub):
+                    step = step.operand
+                if not (isinstance(step, ast.Constant) and isinstance(step.value, int)
+                        and not isinstance(step.value, bool) and step.value != 0):
                     return True
     return False
 
@@ -301,8 +306,9 @@ def validate_constraint_semantics(value) -> list[str]:
             errors.append(
                 f"constraints_in_parameters[{platform}][{index}].expr uses "
                 "sum() with an unsupported comprehension shape (multiple for "
-                "clauses, zip() iteration, set comprehension, or non-unit "
-                "range step); single-for sum(表达式 for i in ...) is supported, "
+                "clauses, zip() iteration, set comprehension, or a range step "
+                "that is not a non-zero integer constant); single-for "
+                "sum(表达式 for i in ...) is supported, "
                 "and linear reductions can be rewritten as "
                 "sum(A.range_value) - sum(B.range_value)"
             )

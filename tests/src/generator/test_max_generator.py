@@ -165,8 +165,24 @@ def test_max_generator_with_if_filter_uses_static_length():
     assert builder.solver.check() == z3.sat
 
 
+def test_max_generator_with_step_ignores_skipped_elements():
+    """``range(0, len(p), 2)`` 只在偶数下标的元素里取最大值。"""
+    builder = _list_builder()
+    builder.set_static_length_max({"repeats": 4})
+    expr = _convert(builder, "max(repeats.range_value[i] for i in range(0, len(repeats), 2)) == 3")
+    builder.solver.push()
+    _fix_list(builder, "repeats", [2, 100, 3, 100])  # 下标 0、2 的最大值是 3
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    builder.solver.push()
+    _fix_list(builder, "repeats", [2, 100, 4, 100])  # 下标 0、2 的最大值是 4
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
 @pytest.mark.parametrize("expr, message", [
-    ("max(repeats.range_value[i] for i in range(0, len(repeats), 2))", "step"),
     ("max(repeats.range_value[i] for i in range(len(repeats)) for j in range(2))",
      "multiple for clauses"),
     ("max(v for v in repeats.range_value if v > 1)", "statically known length"),

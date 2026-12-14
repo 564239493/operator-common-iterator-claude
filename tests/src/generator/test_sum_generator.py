@@ -220,7 +220,6 @@ def test_sum_generator_without_static_bounds_still_rejected():
 
 
 @pytest.mark.parametrize("expr, message", [
-    ("sum(repeats.range_value[i] for i in range(0, len(repeats), 2))", "step"),
     ("sum(repeats.range_value[i] for i in range(len(repeats)) "
      "for j in range(2))", "multiple for clauses"),
     ("sum(v for v in repeats.range_value)", "statically known length"),
@@ -230,6 +229,40 @@ def test_sum_generator_unsupported_shapes_raise(expr, message):
     builder.set_static_length_max({"repeats": 4})
     with pytest.raises(NotImplementedError, match=message):
         _convert(builder, expr)
+
+
+def test_sum_generator_with_step_counts_only_the_stepped_elements():
+    """``range(0, len(p), 2)`` 只把偶数下标的元素相加。"""
+    builder = _repeat_builder()
+    builder.set_static_length_max({"repeats": 4})
+    expr = _convert(builder, "sum(repeats.range_value[i] for i in range(0, len(repeats), 2)) == 5")
+    builder.solver.push()
+    _fix_list(builder, "repeats", [2, 100, 3, 100])  # 下标 0、2：2 + 3 = 5
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    builder.solver.push()
+    _fix_list(builder, "repeats", [2, 100, 4, 100])  # 2 + 4 != 5
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_sum_generator_with_negative_step_counts_every_element():
+    """``range(len(p) - 1, -1, -1)`` 从最后一个元素往前数，求和与顺序无关。"""
+    builder = _repeat_builder()
+    builder.set_static_length_max({"repeats": 4})
+    expr = _convert(builder, "sum(repeats.range_value[i] for i in range(len(repeats) - 1, -1, -1)) == 5")
+    builder.solver.push()
+    _fix_list(builder, "repeats", [1, 1, 3])
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.sat
+    builder.solver.pop()
+    builder.solver.push()
+    _fix_list(builder, "repeats", [1, 1, 4])
+    builder.solver.add(expr)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
 
 
 def test_msda_sum_generator_uses_floor_div_bound():
@@ -258,6 +291,22 @@ def test_msda_sum_generator_uses_floor_div_bound():
     builder.solver.push()
     _fix_list(builder, "spatialShape", [1, 2])
     builder.solver.add(expr)
+    assert builder.solver.check() == z3.unsat
+    builder.solver.pop()
+
+
+def test_sum_generator_floor_div_bound_of_scalar_param():
+    """``range(0, n // 2)``：被除数是标量参数时，窗口按声明区间展开，声明区间也断言进求解器。"""
+    builder = Z3ConstraintBuilder(timeout_ms=0)
+    builder.declare_var("a", type_hint="list", dtype="int32", length=None)
+    builder.declare_var("n", type_hint="scalar", dtype="int", range_value=[0, 3])
+    expr = _convert(builder, "sum(a.range_value[i] for i in range(0, n.range_value // 2)) == 0")
+    assert not z3.is_quantifier(expr)
+    # 窗口 [0, 3 // 2)
+    assert builder.unrolled_quantifiers == [{"param": "range", "kind": "sum", "length": 1}]
+    # 窗口依赖 n 的声明区间：不把区间断言进去，n 取 9 时会漏掉下标 1 到 4
+    builder.solver.push()
+    builder.solver.add(builder.var_map["n"].z3_var == 9)
     assert builder.solver.check() == z3.unsat
     builder.solver.pop()
 

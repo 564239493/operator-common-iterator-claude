@@ -182,8 +182,42 @@ class DataHandleUtil:
         effective_param_dict = {}
         if param_dict is None:
             return None
+        # 兼容"平台在外层"的结构 {平台: {参数: 字段}}（提取器偶发转置）：
+        # 若顶层键全是平台名，则转置为期望的 {参数: {平台: 字段}}。
+        if isinstance(param_dict, dict) and param_dict:
+            top_keys = list(param_dict.keys())
+            platform_like = all(
+                isinstance(k, str)
+                and ("系列产品" in k or "Atlas" in k or "Ascend" in k or "训练" in k or "推理" in k)
+                for k in top_keys
+            )
+            if platform_like:
+                transposed: Dict[str, Dict[str, ParamAttributes]] = {}
+                ok = True
+                for plat, params in param_dict.items():
+                    if not isinstance(params, dict):
+                        ok = False
+                        break
+                    for pname, attrs in params.items():
+                        transposed.setdefault(pname, {})[plat] = attrs
+                if ok:
+                    param_dict = transposed
         for param_name, param_attribute in param_dict.items():
+            # 兼容扁平结构：inputs 允许 param -> ParamAttributes（平台无关），
+            # 此时直接采用该参数详情（对所有平台生效）。
+            if isinstance(param_attribute, ParamAttributes):
+                effective_param_dict[param_name] = param_attribute
+                continue
+            if not isinstance(param_attribute, dict):
+                effective_param_dict[param_name] = param_attribute
+                continue
             if target_platform not in param_attribute and GlobalConfig.COMMON_PLATFORM not in param_attribute:
+                # 没有平台键但形如"属性字典"（旧扁平产物）→ 直接当平台属性用。
+                attr_keys = {"type", "dtype", "is_optional", "format", "dimensions",
+                             "is_operator_param", "allowed_range_value", "description"}
+                if any(key in param_attribute for key in attr_keys):
+                    effective_param_dict[param_name] = param_attribute
+                    continue
                 logger.error(
                     f"Platform '{target_platform}' not in param : {param_name} attribute and {GlobalConfig.COMMON_PLATFORM} not in param")
                 continue

@@ -43,6 +43,18 @@ logger = LazyLogger()
 MAX_STATIC_UNROLL = 128
 
 
+class _Solver(z3.Solver):
+    """Z3 求解器：pop() 撤回断言之后调用 after_pop，让构造器把随断言一起失效的记录清掉。"""
+
+    def __init__(self, after_pop):
+        super().__init__()
+        self.after_pop = after_pop
+
+    def pop(self, num=1):
+        super().pop(num)
+        self.after_pop()
+
+
 class Z3ConstraintBuilder:
     _VAR_FACTORY = {
         'tensor': (TensorVar, lambda self, kwargs: (self.solver, kwargs.get("dtype"), kwargs.get('allowed_dtypes'),
@@ -58,7 +70,7 @@ class Z3ConstraintBuilder:
 
     # （实测可解实例 ~30s 内出解；解不动的 300s 也解不动，90s 留足余量）。
     def __init__(self, timeout_ms=90000):
-        self.solver = z3.Solver()
+        self.solver = _Solver(self.reset_asserted_records)
         self._timeout_ms = timeout_ms
         if timeout_ms:
             self.solver.set('timeout', timeout_ms)
@@ -83,6 +95,24 @@ class Z3ConstraintBuilder:
         self.unroll_limit = MAX_STATIC_UNROLL
         # 展开审计：(param, kind, length) 供日志与测试核对。
         self.unrolled_quantifiers = []
+        # 除法辅助变量（见 ASTtoZ3Converter._ceil_div_int、_floor_div_int）。
+        # _div_cache：同一个除法只用一个变量，键是 (被除数, 除数, 向上还是向下取整)。
+        # _div_terms：向下取整的变量代表哪个除法，range(...) 推算取值范围时要用。
+        # ceil_div_inline：量词体里的除法不建变量、不加断言，直接写成除法表达式。
+        self._div_cache = {}
+        self._div_terms = {}
+        self.ceil_div_inline = False
+
+    def reset_asserted_records(self):
+        """solver.pop() 之后调用：清空“已经断言过”的记录。
+
+        有两类：``//``、CeilDiv 的辅助变量（它靠求解器里的一条断言定值），以及已断言过的标量区间。
+        断言被 pop() 撤回后记录如果还在，后面的转换会沿用那个已经没有定义的变量，约束等于没写。
+        pop() 之前建的记录有的仍然有效，一并清掉只是多建几个变量，不改变结果。
+        """
+        self._div_cache.clear()
+        self._div_terms.clear()
+        self.asserted_param_domains.clear()
 
     def get_next_slice_id(self):
         self._slice_counter += 1

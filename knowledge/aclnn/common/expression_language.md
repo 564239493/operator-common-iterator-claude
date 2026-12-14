@@ -77,8 +77,8 @@ depends_on: [implicit_parameters]
        条目均可），或参数卡 `array_length` 已声明长度枚举/区间（生成器取最大上端当
        窗口上界）。
      - 直接遍历序列 `for v in p.range_value` 时，长度须由 `len(p) == N` 唯一确定。
-   - 只支持**单个** `for` 子句与 `range()` 的默认为 1 的步长；不支持 `zip(...)`、
-     多 `for` 子句、`range(a, b, step)` 的非 1 步长。
+   - 只支持**单个** `for` 子句，`range(a, b, step)` 的步长须为非零整数常量（负数表示从后往前）；
+     不支持 `zip(...)`、多 `for` 子句、步长为 0 或变量的 `range(a, b, step)`。
    - 文档要求"两数组逐元素相减后求和"时，优先做代数等价变换：
      ```text
      # 文档：reduceSum(A[i] - B[i]) <= capacity

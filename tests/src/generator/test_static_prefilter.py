@@ -369,13 +369,19 @@ def test_repair_check_is_per_conjunct():
 
 
 def test_an_input_never_follows_an_output_and_the_element_limit_still_holds():
-    """p 是输出：p 改了把 A 弄坏时，不能反过来改输入 a 去迁就它；改 b 又会超过元素总数上限 → 摘 p。"""
-    cases = {"p": _case("p", shape=[65534]), "a": _case("a", shape=[4096, 1]), "b": _case("b", shape=[2, 65534])}
-    statics = ["p.shape == [65534]", "a.shape == [4096, 1]", "b.shape == [2, 65534]"]
+    """p 是输出：p 改了把 A 弄坏时，不能反过来改输入 a 去迁就它；改 b 又会超过元素总数上限 → 摘 p。
+
+    b 取 [2, 65534, 16]：原始 2,097,088 个元素（合法），而把 b.shape[0] 改成 4096 后是
+    4,294,836,224 个元素，超过 TENSOR_TENSOR_ELEMENT_LIMIT（现为 2,147,483,648），
+    写回被撤销。这个数在旧上限（100,000,000）下同样超限，上限再在 int32 范围内调整也不用改用例。
+    """
+    b_shape = [2, 65534, 16]
+    cases = {"p": _case("p", shape=[65534]), "a": _case("a", shape=[4096, 1]), "b": _case("b", shape=b_shape)}
+    statics = ["p.shape == [65534]", "a.shape == [4096, 1]", f"b.shape == {b_shape}"]
     result = _run(cases, ["p.shape[-1] == a.shape[0] and p.shape[-1] == b.shape[0]"], statics,
                   outputs={"p"}, repair=True)
-    assert result.static_exprs == ["a.shape == [4096, 1]", "b.shape == [2, 65534]"]
-    assert cases["b"].shape == [2, 65534]                       # 超限的写回被撤销
+    assert result.static_exprs == ["a.shape == [4096, 1]", f"b.shape == {b_shape}"]
+    assert cases["b"].shape == b_shape                             # 超限的写回被撤销
     assert cases["a"].shape == [4096, 1]
 
 

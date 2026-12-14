@@ -90,6 +90,15 @@ class ParamAttributes(BaseModel):
             "tensor.axis、tensor.shape[i]、已解标量名。"
         ),
     )
+    default_value: ValueWithSrcText | str = Field(
+        default="N/A",
+        description=(
+            "可选标量（int/float/bool，必要时 string）的默认值：优先取文档『默认值X』；"
+            "文档未给时取算子调用示例里该参数实参的值。生成阶段即使该可选标量选择『不传』"
+            "也强制以该默认值写入用例（避免下游把缺席当 None）。N/A=未提供；张量可选参数"
+            "默认省略(None)，不需要此字段。"
+        ),
+    )
 
     model_config = {"extra": "forbid"}
 
