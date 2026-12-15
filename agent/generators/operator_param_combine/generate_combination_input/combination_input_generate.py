@@ -468,6 +468,44 @@ class CombinationInputGenerate:
             return zero
         return candidates[0]
 
+    @staticmethod
+    def _split_composite_layout(layout_key: str, param_count: int) -> List[str]:
+        """按 layout_params 顺序把复合布局键拆成各参数对应的布局段。"""
+        text = str(layout_key)
+        if param_count <= 1:
+            return [text]
+        segments = text.split("_")
+        head = segments[: param_count - 1]
+        tail = "_".join(segments[param_count - 1:])
+        return head + [tail]
+
+    def _narrow_layout_values(self, param_name, layout_param_names, range_value_profile):
+        """按 dim_axes 场景已配置的 layouts 收窄 layout 参数取值域。
+
+        单 layout 参数（layout_param）：layouts 键即该参数取值（如 BSND/TND）。
+        多 layout 参数（layout_params）：layouts 键为按声明顺序拼接的组合键（如
+        TND_PA_BBND），取对应位置分段作为该参数的合法取值；组合级配对合法性由
+        生成组合按场景 layouts 键过滤（见 batch_case_generate）。
+        """
+        layouts = self.dim_axes_scene.layouts
+        count = len(layout_param_names)
+        if count <= 1:
+            valid_values = list(layouts.keys())
+        else:
+            idx = layout_param_names.index(param_name)
+            valid_values = []
+            for layout_key in layouts:
+                segments = self._split_composite_layout(layout_key, count)
+                if idx < len(segments) and segments[idx] not in valid_values:
+                    valid_values.append(segments[idx])
+        raw_values = (
+            range_value_profile
+            if isinstance(range_value_profile, (list, tuple))
+            else ([range_value_profile] if range_value_profile is not None else [])
+        )
+        candidates = [value for value in raw_values if value in valid_values]
+        return candidates or valid_values
+
     def generate_combination_input_data(self):
         """
         获取组合覆盖算法需要输入数据
@@ -490,16 +528,11 @@ class CombinationInputGenerate:
             param_type_dict[param_name] = param_type
             range_value_profile = self.generate_range_value_property(param_name, param_type, param_dtype)
 
-            if (self.dim_axes_scene is not None
-                    and self.dim_axes_scene.layout_param
-                    and param_name == self.dim_axes_scene.layout_param):
-                allowed_layouts = [
-                    value for value in (range_value_profile or [])
-                    if value in self.dim_axes_scene.layouts
-                ]
-                if not allowed_layouts:
-                    allowed_layouts = list(self.dim_axes_scene.layouts.keys())
-                range_value_profile = allowed_layouts
+            if self.dim_axes_scene is not None:
+                layout_param_names = self.dim_axes_scene.effective_layout_params
+                if param_name in layout_param_names:
+                    range_value_profile = self._narrow_layout_values(
+                        param_name, layout_param_names, range_value_profile)
 
             # 可选标量默认值：即使选择"不传"也强制以默认值写入用例（避免下游把缺席当 None）。
             is_optional_val, _ = DataHandleUtil.get_relevant_attribute_value(
