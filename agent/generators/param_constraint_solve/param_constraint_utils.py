@@ -2212,6 +2212,27 @@ class ParamConstraintUtils(CommonDispatcher):
                         self.case_input_map[param_name].__setattr__(field_name, attr_value)
                 elif param_attr_ori_status and attr_value is not None:
                     self.case_input_map[param_name].__setattr__(field_name, attr_value)
+        # dtype 可能在冲突消解中被改写，而 range_values 未被约束引用时不回写；
+        # 统一按最终 dtype 再裁剪一次（支持标量与 [min,max]）。
+        for _name, _inp in self.case_input_map.items():
+            _rv = getattr(_inp, "range_values", None)
+            _dt = getattr(_inp, "dtype", None)
+            if _rv is None or _dt is None:
+                continue
+            try:
+                _dt_key = DataMatchMap.ACL_DTYPE_TRANSFER_TENSOR_MAP.get(
+                    str(_dt), str(_dt)).lower()
+                _new_rv = DataHandleUtil.range_value_post_processing(_dt_key, _rv)
+            except (TypeError, ValueError, OverflowError) as e:
+                # range 可能是 [None] / NaN / inf / 嵌套列表 / 非数值，无法按 dtype
+                # 收窄；跳过该参数而不是中断整轮生成。
+                logger.warning(
+                    f"[dtype-range-reconcile] skip {self.operator_name}.{_name}: {e}")
+                continue
+            if _new_rv != _rv:
+                logger.warning(f"[dtype-range-reconcile] {self.operator_name}.{_name}: "
+                               f"dtype={_dt_key}, range {_rv} -> {_new_rv}")
+                _inp.range_values = _new_rv
         # reduce 类算子：out 是派生输出，不把 out.shape 当自由变量；按 self/dim/keepDim
         # 确定性派生（keepDim=false 去轴 / true 置 1），并就地归一化 dim（去重 + 负轴转正），
         # 从源头消除 CheckShape（out 轴任意）与 CheckDimValid（重复轴）失败。派生先于下方
