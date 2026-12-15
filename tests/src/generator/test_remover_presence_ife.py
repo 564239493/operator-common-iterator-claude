@@ -132,3 +132,49 @@ def test_real_run_shapes_never_fold_to_false_when_optional_missing():
         assert remove_missing_param_exprs(expr, set()) != "False"
     # 双向约束在“条件侧存在、被约束侧缺失”时仍是真实违反，必须保留 False
     assert remove_missing_param_exprs(exprs[1], {"cmpKvOptional"}) == "False"
+
+
+def test_presence_guard_short_circuit_takes_effective_branch():
+    """存在性守卫短路时取有效分支，不得丢弃整条约束。
+
+    aclnnAddRmsNormDynamicQuantV2：outputMask 缺失时
+    ``outputMask is None or ...`` 应短路为 True 取 then 分支，而不是把整条
+    shape 约束折成 True（否则输出 shape 失约束，NPU CheckShapeValid 失败）。
+    """
+    expr = (
+        "(y1Out.shape == x1.shape) "
+        "if (outputMask is None or outputMask.range_value[0] == True) "
+        "else (y1Out.shape == [1])"
+    )
+    assert remove_missing_param_exprs(
+        expr, {"x1", "y1Out"}) == "y1Out.shape == x1.shape"
+
+    # smoothScale2 缺失 → 守卫为 False，取 else 分支 [1]
+    expr2 = (
+        "(y2Out.shape == x1.shape) "
+        "if ((outputMask is not None and outputMask.range_value[1] == True) "
+        "or (outputMask is None and s1 is not None and s2 is not None)) "
+        "else (y2Out.shape == [1])"
+    )
+    assert remove_missing_param_exprs(
+        expr2, {"x1", "y2Out", "s1"}) == "y2Out.shape == [1]"
+
+
+def test_dead_disjunct_missing_ref_does_not_drop_constraint():
+    """缺失参数只出现在已短路的死分支里时，不得把整条约束折成 True。
+
+    aclnnAddRmsNormDynamicQuantV2：outputMask 存在、smoothScale1/2 缺失时，
+    gate 的第一支 `outputMask is None and ...` 恒假；第二支
+    `outputMask.range_value[1] == True` 仍决定分支。旧逻辑因第一支引用缺失
+    的 smoothScale 而把整条 C-016 折成 True，导致 y2Out shape 失约束。
+    """
+    expr = (
+        "(y2Out.shape == x1.shape) "
+        "if ((outputMask is None and s1 is not None and s2 is not None) "
+        "or (outputMask is not None and outputMask.range_value[1] == True)) "
+        "else (y2Out.shape == [1])"
+    )
+    assert remove_missing_param_exprs(
+        expr, {"x1", "y2Out", "outputMask"}
+    ) == ("y2Out.shape == x1.shape if outputMask.range_value[1] == True "
+          "else y2Out.shape == [1]")
