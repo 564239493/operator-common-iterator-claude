@@ -22,6 +22,7 @@ from agent.generators.operator_param_combine.combination_generator_main import P
 # [PAIRWISE] 替换旧随机生成器为 Pairwise 策略生成器
 # from operator_param_combine.param_combination_generate import ParamCombinationGenerator
 from agent.generators.operator_param_models.case_generate import CaseGenerate, eval_storage_layout, eval_value_expr
+from agent.generators.operator_param_models.dim_axes import DimAxesError
 from agent.generators.param_constraint_solve.param_constraint_utils import ParamConstraintUtils
 from agent.generators.common_model_definition import OperatorRule, InterParamConstraint
 
@@ -309,6 +310,25 @@ class OperatorCaseGenerator:
         if param_combination_list is None or len(param_combination_list) == 0:
             logger.error(f"Target platform: {target_platform}, no param combinations match")
             return []
+        if dim_axes_scene is not None and dim_axes_scene.effective_layout_params:
+            filtered = [
+                combo for combo in param_combination_list
+                if self._combination_layout_allowed(combo, dim_axes_scene)
+            ]
+            if len(filtered) != len(param_combination_list):
+                logger.warning(
+                    "Filtered %s/%s param combinations whose dim_axes layout key is not configured "
+                    "for scene %s (effective_layout_params=%s)",
+                    len(param_combination_list) - len(filtered), len(param_combination_list),
+                    dim_axes_scene.name, list(dim_axes_scene.effective_layout_params),
+                )
+            param_combination_list = filtered
+            if not param_combination_list:
+                logger.error(
+                    "No param combinations match any dim_axes layout of scene %s: %s",
+                    dim_axes_scene.name, list(dim_axes_scene.layouts.keys()),
+                )
+                return []
         params_role = self.get_params_roles(operator_name)
         case_generate_instance = CaseGenerate(operator_name=operator_name,
                                               params_role=params_role,
@@ -338,7 +358,20 @@ class OperatorCaseGenerator:
             dtype_trace.trace("combination", logger, combination=param_combination_dict,
                               key="case:{}".format(case_index),
                               extra="case_index={}".format(case_index))
-            case_config = case_generate_instance.generate_case(param_combination_dict, case_index=case_index)
+            try:
+                case_config = case_generate_instance.generate_case(param_combination_dict, case_index=case_index)
+            except DimAxesError as exc:
+                logger.error(
+                    "Skip param combination %s for operator %s: %s",
+                    combination_index, operator_name, exc)
+                combination_index += 1
+                solve_time += 1
+                if solve_time >= GlobalConfig.Z3_SOLVE_TIME_LIMIT:
+                    logger.error(
+                        f"Operator : {operator_name} has run Z3 solve {solve_time} times, "
+                        f"and all result is failed or unsat")
+                    break
+                continue
             dtype_trace.trace("case_built", logger, case=case_config,
                               key="case:{}".format(case_index),
                               extra="case_index={}".format(case_index))
@@ -514,6 +547,33 @@ class OperatorCaseGenerator:
             if str(actual) != str(expected):
                 errors.append(f"{name}: plan={expected!r} -> solved={actual!r}")
         return errors
+
+    @staticmethod
+    def _combination_layout_key(combination, layout_params) -> str | None:
+        props = {prop.param_name: prop for prop in combination.parameter_property}
+        parts = []
+        for layout_name in layout_params:
+            prop = props.get(layout_name)
+            if prop is None:
+                return None
+            value = getattr(prop, "range_value_profile", None)
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else None
+            if value is None or value == "":
+                return None
+            parts.append(str(value))
+        if not parts:
+            return None
+        return "_".join(parts) if len(parts) > 1 else parts[0]
+
+    def _combination_layout_allowed(self, combination, dim_axes_scene) -> bool:
+        layout_params = list(dim_axes_scene.effective_layout_params)
+        if not layout_params:
+            return True
+        layout_key = self._combination_layout_key(combination, layout_params)
+        if layout_key is None:
+            return True
+        return layout_key in dim_axes_scene.layouts
 
     @staticmethod
     def _split_composite_layout(layout_key: str, param_count: int) -> list:
