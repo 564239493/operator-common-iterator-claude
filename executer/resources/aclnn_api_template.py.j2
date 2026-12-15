@@ -12,7 +12,7 @@ from atk.configs.results_config import TaskResult
 from atk.tasks.api_execute import register
 from atk.tasks.api_execute.aclnn_base_api import AclnnBaseApi
 from atk.tasks.api_execute.base_api import BaseApi
-from atk.tasks.backends.lib_interface.acl_wrapper import Int64, Uint64, AclTensorStruct, TORCH_TO_ACLTYPE, nnopbase, AclFormat, aclnn, AclnnStatus, TensorPtr ,AclTensorlistStruct, pointer, AclIntArray, AclTensor, AclTensorList
+from atk.tasks.backends.lib_interface.acl_wrapper import Int64, Uint64, AclTensorStruct, TORCH_TO_ACLTYPE, nnopbase, AclFormat, aclnn, AclnnStatus, TensorPtr ,AclTensorlistStruct, pointer, AclIntArray, AclBoolArray, AclFloatArray, AclTensor, AclTensorList
 
 logging = Logger().get_logger()
 
@@ -295,11 +295,11 @@ class {{ class_name }}(AclnnBaseApi):
                     null_intarray_ptr = AclIntArrayPtr()
                     input_args.append(null_intarray_ptr)
                 elif type == "aclFloatArray":
-                    AclFloatArrayPtr = ctypes.POINTER(AclIntArray)
+                    AclFloatArrayPtr = ctypes.POINTER(AclFloatArray)
                     null_floatarray_ptr = AclFloatArrayPtr()
                     input_args.append(null_floatarray_ptr)
                 elif type == "aclBoolArray":
-                    AclBoolArrayPtr = ctypes.POINTER(AclIntArray)
+                    AclBoolArrayPtr = ctypes.POINTER(AclBoolArray)
                     null_boolarray_ptr = AclBoolArrayPtr()
                     input_args.append(null_boolarray_ptr)
                 elif type in ("char", "const char") or arg_name == "activation":
@@ -600,6 +600,49 @@ class {{ class_name }}(AclnnBaseApi):
             return
 
 
+        # 通用 NZ（不认算子名）：format 为 NZ/FRACTAL 且未显式携带
+        # storage_shape 的张量，其 shape 承载物理分块元组。非转置 NZ 的物理
+        # 末四维 (d0,d1,d2,d3) 对应逻辑 (d1*d2, d0*d3)，据此还原逻辑视图并登记
+        # storage_shape，让 get_storage_shape 上报物理 storage。
+        # - 已带 storage_shape（storage_layout 通道）→ 跳过，避免重复处理；
+        # - is_transpose=True → 布局交给既有 transpose 流程，这里跳过并告警；
+        # - 任一步失败 → fail-open，保持原张量，不影响其它算子。
+        if input_data.kwargs:
+            for cfg in self.task_result.case_config.inputs:
+                if isinstance(cfg, list) or cfg is None:
+                    continue
+                name = getattr(cfg, "name", None)
+                if name not in input_data.kwargs:
+                    continue
+                fmt = str(getattr(cfg, "format", "") or "").upper()
+                if "NZ" not in fmt and "FRACTAL" not in fmt:
+                    continue
+                if getattr(cfg, "storage_shape", None):
+                    continue
+                if getattr(cfg, "is_transpose", False):
+                    logging.warning(
+                        f"NZ view normalization skipped for transposed tensor "
+                        f"'{name}' (format={fmt}); handled by transpose flow")
+                    continue
+                try:
+                    shape = list(getattr(cfg, "shape", None) or [])
+                    tensor = input_data.kwargs[name]
+                    if len(shape) < 4 or not isinstance(tensor, torch.Tensor):
+                        continue
+                    batch = shape[:-4]
+                    d0, d1, d2, d3 = shape[-4:]
+                    base = len(batch)
+                    perm = list(range(base)) + [base + 1, base + 2, base, base + 3]
+                    permuted = tensor.permute(*perm).reshape(
+                        *batch, d1 * d2, d0 * d3)
+                except Exception as exc:  # noqa: BLE001 - fail-open
+                    logging.warning(
+                        f"NZ view normalization skipped for '{name}': {exc}")
+                    continue
+                cfg.storage_shape = shape
+                input_data.kwargs[name] = permuted
+
+
         for config in self.task_result.case_config.inputs:
             if isinstance(config, list):
                 # aclTensorList: kwargs[name] 是 List[Tensor]，逐项按各自配置转置
@@ -762,16 +805,28 @@ class {{ cpu_class_name }}(BaseApi):
     def __call__(self, input_data: InputDataset, with_output: bool = False):
         """CPU golden: MOCKED（确定性零输出，cpu 标杆执行 100% 通过）。
 
-        标杆数据为 mock，不做任何输入校验、不依赖参数映射：收集输入中的
-        张量，返回与首个输入同形的零张量（多输入返回同形零张量列表）；
-        无张量输入时返回单点零张量。精度不在此考虑。
+        标杆数据为 mock，不做任何输入校验、不依赖参数映射：按用例 JSON 声明的
+        输出占位张量（位于 kwargs）返回同 shape/dtype 全零张量；拿不到声明输出
+        占位时退回收集输入张量、返回同形零张量。精度不在此考虑。
         """
+        kwargs = getattr(input_data, "kwargs", None) or {}
+        output_names = [
+            n.strip() for n in "{{ output_param_names|join(',') }}".split(",")
+            if n.strip()
+        ]
+        out = [
+            torch.zeros_like(kwargs[n]) for n in output_names
+            if isinstance(kwargs.get(n), torch.Tensor)
+        ]
+        if out:
+            return out[0] if len(out) == 1 else out
+        # 兜底：拿不到声明输出占位时保持旧行为
         tensors = [
             v for v in (getattr(input_data, "args", None) or [])
             if isinstance(v, torch.Tensor)
         ]
         tensors += [
-            v for v in (getattr(input_data, "kwargs", None) or {}).values()
+            v for v in kwargs.values()
             if isinstance(v, torch.Tensor)
         ]
         if not tensors:
