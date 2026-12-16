@@ -701,35 +701,69 @@ def main():
     #   1) [[{dict}, {dict}, ...]] — 嵌套 list（多个输入组合）
     #   2) [{dict_with_length}] — 单层 list（一个输入组合，含 length 字段）
     # 同时清理 stale "length": null 字段（ATK 不需要）
-    # attrs 类型展开规则（type 改为 attr，删除 length）:
-    #   1. range_values 是列表且 len != length → 复制 length 次，每个保持原始 range_values
-    #   2. range_values 是列表且 len == length → 复制 length 次，每个取 range_values[i]
-    #   3. length 为 None/0 → 单个条目，range_values 设为空列表 []
-    def _expand_attrs_input(inp):
-        rv = inp.get("range_values")
-        length = inp.get("length")
+    # 带 length>0 的数组类型参数（tensors / scalars / attrs）统一规则，输出都删除 length:
+    #   range_value 本质按元素数组处理，元素可为具体值、长度2范围数组或正态分布 dict:
+    #   - 单个非 list 值（数字/布尔/字符串/dict 对象）→ 复制 length 份，每个保持原值
+    #   - list 长度 == length → 逐元素遍历赋值
+    #       * 一维具体值/对象数组 → 每个元素封装成 [值]
+    #       * 二维范围数组 → 每个内层 list 原样赋值
+    #   - list 长度 != length → 取数组第一个元素复制 length 遍
+    #   - dict 视为原子取值，不参与一维/二维数组判定；对象数组按一维 list 处理。
+    def _expand_range_values_for_length(rv, length, param_name, param_type):
+        if not isinstance(rv, list):
+            return [copy.deepcopy(rv) for _ in range(length)]
+        if not rv:
+            raise ValueError(
+                f"INVALID_RANGE_VALUES: param '{param_name}' type={param_type} "
+                f"empty range_values list"
+            )
+        has_nested = any(isinstance(el, list) for el in rv)
+        if has_nested:
+            if not all(isinstance(el, list) for el in rv):
+                raise ValueError(
+                    f"INVALID_RANGE_VALUES: param '{param_name}' type={param_type} "
+                    f"range_values mixes atomic values and lists: {rv!r}"
+                )
+            if any(len(el) != 2 for el in rv):
+                raise ValueError(
+                    f"INVALID_RANGE_VALUES_SHAPE: param '{param_name}' type={param_type} "
+                    f"2D range_values inner entries must have length 2: {rv!r}"
+                )
+            if len(rv) == length:
+                return [copy.deepcopy(el) for el in rv]
+            first = copy.deepcopy(rv[0])
+            return [copy.deepcopy(first) for _ in range(length)]
+        if len(rv) == length:
+            return [[copy.deepcopy(el)] for el in rv]
+        first = copy.deepcopy(rv[0])
+        return [[copy.deepcopy(first)] for _ in range(length)]
+
+    def _expand_list_input(inp):
+        param_name = inp.get("name", "")
+        param_type = inp.get("type", "")
         base = {k: v for k, v in inp.items() if k != "length"}
-        # type 保持为 attrs
-        if length is None or int(length) == 0:
-            base["range_values"] = []
+        length = inp.get("length")
+        if length is None:
+            if param_type == "attrs":
+                base["range_values"] = []
             return [base]
         length = int(length)
-        if isinstance(rv, list):
-            rv_list = rv
-        elif rv is not None:
-            rv_list = [rv]
-        else:
-            rv_list = []
-        if len(rv_list) == length:
-            result = []
-            for i in range(length):
-                item = copy.deepcopy(base)
-                item["range_values"] = rv_list[i]
-                result.append(item)
-            return result
-        return [copy.deepcopy(base) for _ in range(length)]
+        if length <= 0:
+            if param_type == "attrs":
+                base["range_values"] = []
+                return [base]
+            return []
+        values = _expand_range_values_for_length(
+            inp.get("range_values"), length, param_name, param_type,
+        )
+        result = []
+        for value in values:
+            item = copy.deepcopy(base)
+            item["range_values"] = value
+            result.append(item)
+        return result
 
-    _LIST_TYPES = {"tensors", "scalars"}
+    _LIST_TYPES = {"tensors", "scalars", "attrs"}
     for case in cases:
         new_inputs = []
         for inp_group in case.get("inputs", []):
@@ -738,35 +772,14 @@ def main():
                 expanded = []
                 for inp in inp_group:
                     if isinstance(inp, dict) and inp.get("type") in _LIST_TYPES and "length" in inp:
-                        length = inp.pop("length")
-                        if length is None:
-                            inp.pop("length", None)  # remove stale null
-                            expanded.append(inp)
-                        else:
-                            for _ in range(int(length)):
-                                expanded.append(copy.deepcopy(inp))
-                    elif isinstance(inp, dict) and inp.get("type") == "attrs":
-                        if "length" in inp:
-                            expanded.extend(_expand_attrs_input(copy.deepcopy(inp)))
-                        else:
-                            expanded.append(inp)
+                        expanded.extend(_expand_list_input(copy.deepcopy(inp)))
                     else:
                         expanded.append(inp)
                 new_inputs.append(expanded)
             elif isinstance(inp_group, dict):
                 # 单层 dict: 如果有 length，展开为多个 dict 组成的内层 list
                 if inp_group.get("type") in _LIST_TYPES and "length" in inp_group:
-                    length = inp_group.pop("length")
-                    if length is None:
-                        inp_group.pop("length", None)  # remove stale null
-                        new_inputs.append([inp_group])
-                    else:
-                        new_inputs.append([copy.deepcopy(inp_group) for _ in range(int(length))])
-                elif inp_group.get("type") == "attrs":
-                    if "length" in inp_group:
-                        new_inputs.append(_expand_attrs_input(copy.deepcopy(inp_group)))
-                    else:
-                        new_inputs.append(inp_group)
+                    new_inputs.append(_expand_list_input(copy.deepcopy(inp_group)))
                 else:
                     new_inputs.append(inp_group)
             else:
