@@ -9,7 +9,7 @@ Z3 `solver.check()` 复检——后者对 `Length(SeqSort)`+`ProdShape` 递归�
 """
 import ast
 import math
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from agent.generators.atk_common_utils.case_config import InputCaseConfig
 from agent.generators.common_utils.logger_util import LazyLogger
@@ -259,6 +259,50 @@ def build_namespace(case_input_map: Dict[str, InputCaseConfig]) -> Dict[str, Par
     return namespace
 
 
+def _compile_normalized_constraint(
+    normed: str, param_names: Optional[Iterable[str]] = None
+) -> Any:
+    """把已 normalize 的约束表达式解析、改写并编译成 code 对象。"""
+    keyword_param_names = ExpressionPreprocessor.keyword_param_names(param_names or ())
+    tree = _CeilDivRewriter().visit(
+        ExpressionPreprocessor.parse_expression(normed, keyword_param_names))
+    tree = _FloorDivRewriter().visit(tree)
+    ast.fix_missing_locations(tree)
+    return compile(tree, "<constraint>", "eval")
+
+
+def compile_constraint(
+    expr: str, param_names: Optional[Iterable[str]] = None
+) -> Any:
+    """编译约束表达式一次，返回可重复 eval 的 code 对象。
+
+    预处理步骤与 ``eval_constraint`` 完全一致：normalize_json_null →
+    parse_expression → ceil/floor 改写 → compile。解析/改写失败时按原样抛异常，
+    由调用方决定如何记录错误（例如逐条规则编译时标记该规则不可用）。
+    """
+    return _compile_normalized_constraint(
+        ExpressionPreprocessor.normalize_json_null(expr), param_names)
+
+
+def eval_compiled(
+    code, namespace: Dict[str, Param]
+) -> Tuple[Optional[bool], Optional[str]]:
+    """用统一沙箱执行 ``compile_constraint`` 返回的 code，返回 (ok, err)。"""
+    try:
+        # 不分开传 globals 和 locals：分开时推导式里的循环体看不到参数（NameError）
+        sandbox = dict(namespace)
+        sandbox["__builtins__"] = SAFE_BUILTINS
+        result = eval(code, sandbox)  # noqa: S307/B307 沙箱 builtins
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+    if isinstance(result, bool):
+        return result, None
+    try:
+        return bool(result), None
+    except Exception as e:
+        return None, f"truthy_conv: {type(e).__name__}: {e}"
+
+
 def eval_constraint(expr: str, namespace: Dict[str, Param]) -> Tuple[Optional[bool], Optional[str]]:
     """对 resolved case 命名空间求值约束 expr 为 Python bool。
 
@@ -278,26 +322,9 @@ def eval_constraint(expr: str, namespace: Dict[str, Param]) -> Tuple[Optional[bo
     try:
         # 只把关键字参数名交给转义白名单：namespace 里同时注册了 `from_` 别名键，
         # 若把别名当真实参数名会与 `from`→`from_` 的映射冲突。
-        keyword_param_names = ExpressionPreprocessor.keyword_param_names(namespace.keys())
-        tree = _CeilDivRewriter().visit(
-            ExpressionPreprocessor.parse_expression(normed, keyword_param_names))
-        tree = _FloorDivRewriter().visit(tree)
-        ast.fix_missing_locations(tree)
-        code = compile(tree, "<constraint>", "eval")
+        code = _compile_normalized_constraint(normed, namespace.keys())
     except SyntaxError as e:
         return None, f"ast.parse(SyntaxError): {e}"
     except Exception as e:
         return None, f"rewrite({type(e).__name__}): {e}"
-    try:
-        # 不分开传 globals 和 locals：分开时推导式里的循环体看不到参数（NameError）
-        sandbox = dict(namespace)
-        sandbox["__builtins__"] = SAFE_BUILTINS
-        result = eval(code, sandbox)  # noqa: S307/B307 沙箱 builtins
-    except Exception as e:
-        return None, f"{type(e).__name__}: {e}"
-    if isinstance(result, bool):
-        return result, None
-    try:
-        return bool(result), None
-    except Exception as e:
-        return None, f"truthy_conv: {type(e).__name__}: {e}"
+    return eval_compiled(code, namespace)
