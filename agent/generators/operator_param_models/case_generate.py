@@ -1,8 +1,5 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/25 15:19
 功能：根据pict组合数据，生成用例数据，输入为pict结果，即operator_name_combinations.tsv文件
 """
 import ast
@@ -29,10 +26,14 @@ logger = LazyLogger()
 
 class CaseGenerate:
     def __init__(self, operator_name, params_role: Dict[str, str], global_role_definitions: Dict = None,
-                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42):
+                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42, atk_coverage_fixed_values=None):
         self.operator_name = operator_name
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        # ATK 覆盖规则 12 的固定取值（param_name → {"range_values":..., "outlier_values":...}），
+        # 由 combination_input_generate.generate_range_value_property 阶段写入，
+        # 在构造 InputCaseConfig 时覆盖原 param_range。
+        self.atk_coverage_fixed_values = atk_coverage_fixed_values or {}
         self.axis_resolver = None
         if dim_axes_profile is not None and dim_axes_scene is not None:
             from agent.generators.operator_param_models.axis_resolver import AxisShapeResolver
@@ -279,6 +280,15 @@ class CaseGenerate:
                                                         param_dtype)
                 input_case_config = InputCaseConfig(name=param_name, type=param_type, dtype=param_dtype,
                                                     range_values=param_range, length=param_length)
+            # ATK 覆盖规则 12：浮点 dtype 的 Tensor 参数覆盖为 4 档固定取值
+            if param_name in self.atk_coverage_fixed_values:
+                fixed = self.atk_coverage_fixed_values[param_name]
+                input_case_config.range_values = fixed["range_values"]
+                input_case_config.outlier_values = fixed["outlier_values"]
+                logger.debug(
+                    f"ATK coverage range_distribution injected, operator : '{self.operator_name}', "
+                    f"param : '{param_name}', range_values : '{fixed['range_values']}', "
+                    f"outlier_values : '{fixed['outlier_values']}'")
             input_case_list.append(input_case_config)
         case_config.inputs = input_case_list
         return case_config
