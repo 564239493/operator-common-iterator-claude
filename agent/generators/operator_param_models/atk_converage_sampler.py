@@ -67,15 +67,30 @@ class AtkCoverageSampler:
 
     # ===== 规则 5：tensor_ndim 权重 =====
 
-    def sample_ndim(self) -> Optional[int]:
-        """规则 5：按 5/20/20/20/20/1/1/1 权重抽 ndim。
+    def sample_ndim(self, supported_ndims: Optional[list] = None) -> Optional[int]:
+        """规则 5：在参数支持的 ndim 域内按权重比例抽样。
 
-        返回 ndim 值（1..8）。
+        权重表 5/20/20/20/20/1/1/1 是全量 1..8 的参考比例，不是直接对 1..8 抽样：
+        当参数实际只支持子集（如 [5, 6]）时，取子集内各档的权重做比例划分
+        （如 5维:6维 = 20:1），归一化后在子集内抽样。
+        无声明域（supported_ndims=None/空）→ 按全量 [1..8] 抽。
+        域内出现权重表外的 ndim（如 9+）→ 默认权重 1。
         """
         ndim_cfg = self.config["ndim"]
-        pick = random.choices(
-            ndim_cfg["candidates"], weights=ndim_cfg["weights"], k=1)[0]
-        logger.debug("ATK coverage ndim sampled: %d", pick)
+        weight_table = dict(zip(ndim_cfg["candidates"], ndim_cfg["weights"]))
+
+        if supported_ndims:
+            domain = [d for d in supported_ndims if isinstance(d, int)]
+        else:
+            domain = list(ndim_cfg["candidates"])
+        if not domain:
+            return None
+
+        domain_weights = [weight_table.get(d, 1) for d in domain]
+        pick = random.choices(domain, weights=domain_weights, k=1)[0]
+        logger.debug(
+            "ATK coverage ndim sampled: %d (domain=%s, weights=%s)",
+            pick, domain, domain_weights)
         return pick
 
     # ===== 规则 14：tensorlist_length 8 档 =====
