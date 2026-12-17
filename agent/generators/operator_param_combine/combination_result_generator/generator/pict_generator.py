@@ -2842,7 +2842,7 @@ def convert_domain_json_to_pict_model(operator_name: str,
             logger.warning(
                 "operator=%s PICT constraint translation failed, dropped (this may cause "
                 "post-filter to kill many rows). constraint=%r warnings=%s",
-                operator_name, c[:120], ws)
+                operator_name, c, ws or ["no specific reason"])
         elif translated:
             pict_lines = [line for line in translated.splitlines() if line.strip()]
             constraint_map[c] = pict_lines
@@ -2852,6 +2852,12 @@ def convert_domain_json_to_pict_model(operator_name: str,
             logger.info("[pict-translate] MAPPED  : %s || -> %d pict line(s)", c, len(pict_lines))
             for line in pict_lines:
                 logger.info("[pict-translate]    ->   : %s", line)
+            if ws:
+                # 部分子项没翻出来（其余照常进模型）：原先只有 INFO 行，排查时看不出「这条约束有损失」
+                logger.warning(
+                    "operator=%s PICT constraint translated with loss (some sub-terms are not in the model). "
+                    "constraint=%r warnings=%s",
+                    operator_name, c, ws)
         else:
             # translated == ""：恒真约束（如化简后为 True），0 行，不进 model
             constraint_map[c] = []
