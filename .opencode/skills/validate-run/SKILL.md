@@ -16,6 +16,18 @@ description: 对单轮 constraints、constraint_check、cases、execution 和 an
 - `allowed_range_value.type=range` 不含 `null` 边界，`type=enum` 可包含 `null`；
 - 数值范围 expr 使用不等式而不是 `.range_value in [[min, max]]`；
 - cases 数量与 generation_summary 一致；
+- **用例逐条回代约束（新增，阻断）**：存在 `cases.json` 时必须运行
+  `python scripts/validate_cases_against_constraints.py --constraints <iter>/constraints.json --cases <iter>/cases.json --output <iter>/case_constraint_check.json`：
+  exit 1（存在违规用例）或 exit 2（输入/格式错误）→ blocking issue（列出违规
+  case id 与 constraint id 摘要）；报告 `unevaluable` 计入 checks[].warnings，
+  不得当作“用例满足约束”的证据；TTK 路径与 mock 模式同样执行，mock 全 PASS 不能
+  豁免本项；
+- **Optional 存在性绑定核对（新增）**：运行
+  `python scripts/check_presence_binding.py <iter>/constraints.json --output <iter>/presence_binding.json`；
+  对 `uncoupled_optional_params` 中每个参数，核对 `constraint_check.json` 的
+  `evidence.presence_audit` / `evidence.clause_coverage` 是否已逐参数对照文档给出
+  落库约束或豁免理由；checker 报告未覆盖（缺失对应约束且无豁免理由）→ blocking
+  issue（典型：`block_table` 存在性与 PA 布局无关联约束）；
 - passed + failed = total；
 - execution records 中 case id 可回溯到 cases；
 - analysis 的根因属于固定枚举；

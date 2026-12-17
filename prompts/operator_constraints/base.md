@@ -664,6 +664,26 @@ A 的 stride 表达会丢失 shape 重排；语义 A 误套 B 的 `transpose_id`
     src_text: "groupListType=2：仅全量化且groupType=0场景下支持"
     ```
 
+16. **场景/模式触发条件归一化与条款逐条落库**：当文档出现「当 C 时开启/进入 X」
+    （如“当 block_table 不为空时，开启 Paged Attention”）并在后续条款用模式名 X 写
+    「X 开启/关闭时…」时，必须：
+    a. 把 X 还原为**可观测的显式参数条件**（布局/枚举/模式参数的 `range_value` 比较，
+       或参数 presence），并在所有引用 X 的条款中统一使用同一条件；**禁止**直接用另一条
+       presence 条件互相代换——若代换后表达式退化为同义反复（如“block_table 非空 ⇒
+       block_table 必须不为空”），说明该定义是循环的，必须继续在文档中寻找真正的场景判据
+       （如 `layout_kv ∈ PA_*`）；找不到显式判据时保留原文语义并标不确定，**禁止静默丢弃
+       该条款**。
+    b. 同一模式名在文档多处被绑定到不同条件（例如“block_table 非空”与“layout_kv 为 PA”）
+       时，必须视为别名并逐条对照，把两个可观测条件之间的关联落成
+       `cross_param_constraint` / `presence_dependency`（如
+       `layout_kv ∈ PA_* ⇒ block_table is not None`）；文档没写的反向规则不得臆造，
+       但应在 `description` / `src_text` 注明文档缺口。
+    c. 参数表「单参数校验/存在性校验/一致性校验/特性交叉校验」每个单元格的每条 `<li>`
+       必须逐条落库或显式说明不可形式化；**禁止**只抽同单元格第一条。「必须不为空/必须
+       非空/必须为空」与「必须传入/不支持传入/仅支持 nullptr」同等视为 presence 条款，
+       按同一规则生成 `presence_dependency`（不得因回代后恒真而省略）。
+    d. 本条对「当…时开启/进入某场景」类条件通用，不限于 Paged Attention 或具体参数名。
+
 ### 4.8 `return_info`（错误返回码）
 
 - 来自 `## 返回码` / `## 错误码` 章节。
@@ -773,6 +793,8 @@ A 的 stride 表达会丢失 shape 重排；语义 A 误套 B 的 `transpose_id`
 | **`constraints_in_parameters` 出现 `expr=""` 空壳条目（`derived_value`/`cross_param_constraint` 等）** | 违 §4.7.2/`knowledge/aclnn/features/format_cast.md` §4.6.7：`derived_value` 在文档存在确定映射时 `expr` 必须编码为可求解 OR-of-ANDs/等式 expr（`knowledge/aclnn/common/expression_language.md` §常用模式 模式 9），不得为空；不可形式化的约束（如「转 NZ 后不许 contiguous/transpose」）**不**产出条目，改记入 `description`/`src_text`。典型反例：aclnnNpuFormatCast iter_001 三平台 `derived_value.expr=""` 与 `cross_param_constraint.expr=""` 空壳 |
 | **条目内 `src_text` 的 dtype/format token 与 `value` 数组元素不逐字一致** | 违 §4.6.3「dtype / value 候选逐字一致性硬规则」与 §6.33：必须修正 `value` 元素使其与 `src_text` / 文档原文逐字一致；典型反例：`src_text` 含 `HIFLOAT8` 而 `dtype.value` 写 `HFLOAT8`（漏字母 `I`），下游生成器 `HIFLOAT8` 之外一律 KeyError 被静默吞掉，终致 ZERO_CASES_GENERATED |
 | **文档原文 dtype token 不在 `knowledge/aclnn/common/platform_dtype.md` §dtype 受控字典** | **不得**改写为字典内"形似"项凑数（漏字母/截断/替换字母）；原样保留文档 token，`src_text` 摘录原文，并在该参数 `description` 末尾补注 `[DICT_GAP:<token>]` 供人工扩容字典；此情形不属 §6.4 拒绝，以原样 token 为准 |
+| **文档写「当 C 时开启/进入 X」，后续条款写「X 开启时 P 必须…」** | 按 §4.7.3 item 16 把 X 归一为显式参数条件后再落库；若用 C 的 presence 条件代换会退化为同义反复，须找真正判据（如布局/枚举取值）而非丢弃条款；同一模式名多处对应不同条件时落别名关联约束。典型反例：flash_attn `当block_table不为空时，开启Paged Attention` + `PagedAttention开启情况下，block_table必须不为空` 被回代成恒真而丢弃，且 `layout_kv=PA_*` 与 `block_table` 存在性全程无关联，生成 38 条 PA_NZ 缺 `block_table` + 14 条非 PA 多 `block_table` 用例 |
+| **参数表单元格内含多条 `<li>`（单参数/存在性/一致性/特性交叉校验列）** | 逐条 `<li>` 逐个落库，不得只抽第一条；「必须不为空/必须为空」按 presence 语义同样落 `presence_dependency`，不得因与上文定义同义反复而省略（§4.7.3 item 16 c） |
 
 ## 6. 自检清单（提取完成后必跑）
 
@@ -1088,6 +1110,15 @@ A 的 stride 表达会丢失 shape 重排；语义 A 误套 B 的 `transpose_id`
     c. 不得仅因参数名是 Python 关键字就把该关系降级进 `description`/`src_text`；
        只有在关系语义本身不可形式化时才允许降级（§语法 第 10 条）。
 
+39. **场景/模式触发条件归一化与条款覆盖自检**：回扫文档全部「开启/进入 X」定义句与
+    「X 开启/关闭时…」引用句：
+    a. 判断每个 X 是否已归一到可观测的参数条件，且所有引用处使用同一条件；
+    b. 若代换后任何条款退化为同义反复/恒真，确认不是循环定义导致丢条款，并检查真实
+       判据（布局/枚举）与关联参数（presence）之间是否已有交叉约束；
+    c. 逐 `<li>` 核对单参数/存在性/一致性/特性交叉校验四列，每条要么有对应
+       `constraints_in_parameters` 条目、要么在 `description`/`src_text` 或提取说明里
+       给出不可形式化理由，禁止只抽首条或静默丢弃。
+
 ## 7. 调用模板
 
 
@@ -1146,7 +1177,7 @@ A 的 stride 表达会丢失 shape 重排；语义 A 误套 B 的 `transpose_id`
 2. 按 §3 输出对象合同（`OperatorRule`）输出 JSON；
 3. 内部执行第 6 章全部自检项（含 §6.15 NZ 块尺寸、§6.16 一段式一致性自检、§6.17 非 Tensor 数组禁用、§6.18 条件 Shape 与 shape_value_dependency 门控完整性、
    §6.19 TensorList 长度关系、§6.20 动态取值边界、§6.21 Partial-Shape 自检、§6.23 支持场景表→rank 联动、§6.25 大小/数量语义隐式 >0、§6.26 公共互推导/broadcast 知识展开、
-   §6.28 derived_value 可求解性、§6.29 格式转换 dtype 等式、§6.30 联合交叉 dtype/format 组合表、§6.32 必选参数"只支持 nullptr"取值语义、§6.33 dtype/value 逐字一致性、§6.34 条件布局门控、§6.35 条件存在性关系、§6.36 临时能力护栏、§6.38 关键字参数名形式化）；
+   §6.28 derived_value 可求解性、§6.29 格式转换 dtype 等式、§6.30 联合交叉 dtype/format 组合表、§6.32 必选参数"只支持 nullptr"取值语义、§6.33 dtype/value 逐字一致性、§6.34 条件布局门控、§6.35 条件存在性关系、§6.36 临时能力护栏、§6.38 关键字参数名形式化、§6.39 场景/模式触发条件归一化与条款覆盖自检）；
 4. **仅返回 JSON 字符串**，不要包含任何解释、代码块标记或额外文字。
 ```
 
