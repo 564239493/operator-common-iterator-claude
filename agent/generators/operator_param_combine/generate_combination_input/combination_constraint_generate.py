@@ -466,6 +466,19 @@ class CombinationConstraintGenerate:
 
         return re.sub(r"len\(([a-zA-Z_]\w*)\)", _replacer, expr)
 
+    @staticmethod
+    def preprocess_constraint_expr(expr: str, param_names, param_type_dict: Dict[str, str],
+                                   parameters: Dict = None,
+                                   valid_factor_refs: Optional[Set[str]] = None) -> str:
+        """组合阶段处理约束文本的公共步骤：
+        还原关键字参数名 → 把 is None / is not None 改写成 is_present 比较 →
+        把列表参数的 len(p) 改写成 p.length → 把字符串常量的大小写/别名对齐到参数实际取值。
+        """
+        text = ExpressionPreprocessor.restore_keyword_names(expr, param_names)
+        text = CombinationConstraintGenerate._transform_presence_to_is_present(text)
+        text = CombinationConstraintGenerate._replace_len_to_length(text, param_type_dict, valid_factor_refs)
+        return CombinationConstraintGenerate._normalize_string_constants(text, parameters)
+
     def propagate_constraint_values(self, parameters: Dict, param_type_dict: Dict[str, str]) -> None:
         """值域传播入口：转换原始约束 → 通过 == 关系传播值域 → 更新 parameters
 
@@ -511,12 +524,8 @@ class CombinationConstraintGenerate:
                         valid_factor_refs.add(f"{param_name}.{attr_name}")
 
         for constraint in self.operator_rule_data.constraints_in_parameters:
-            raw_expr = ExpressionPreprocessor.restore_keyword_names(
-                constraint.expr, self._param_names)
-            raw_expr = self._transform_presence_to_is_present(raw_expr)
-            raw_expr = CombinationConstraintGenerate._replace_len_to_length(raw_expr, param_type_dict,
-                                                                            valid_factor_refs)
-            raw_expr = CombinationConstraintGenerate._normalize_string_constants(raw_expr, parameters)
+            raw_expr = CombinationConstraintGenerate.preprocess_constraint_expr(
+                constraint.expr, self._param_names, param_type_dict, parameters, valid_factor_refs)
             if constraint.expr_type in ParamModelConfig.COMBINATION_USE_CONSTRAINT_TYPE:
                 # 白名单类型直接放行（保持原语义）
                 valid_expr_list.append(

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Detect list parameters whose length is coupled but has no upper bound.
 
-背景：``array_length.value=[]`` 的列表参数走自由长度路径（没有 PICT length 因子，
-``ListVar`` / ``TensorListVar`` 只补 ``Length >= 1``）；若参数又被跨参数 ``len(p)``
-引用，生成器还会把长度释放为 Z3 自由变量。全程静默，长度没有上界，
-量词/下标约束因此变慢甚至 UNKNOWN。
+背景：``array_length.value=[]`` 的列表参数没有固定的长度。组合阶段会按约束推导候选长度
+（约束没有收窄的必选参数退回默认 1，推不出来就留空），求解阶段把长度都交给 Z3 自由求解，
+第一次会先带一个候选上限（默认 8）。如果文档和约束都推不出上界，这个列表仍可能被解得很长，
+带量词或下标的约束就会变慢甚至返回 UNKNOWN；本脚本把这些参数找出来，交用户帮忙钉住长度。
 
 纯静态检查器（只用标准库 ``ast``/``re``，不 import ``agent`` 包，不跑 Z3）：
 

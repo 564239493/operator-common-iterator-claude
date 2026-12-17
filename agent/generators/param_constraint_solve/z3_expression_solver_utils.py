@@ -76,6 +76,8 @@ class Z3ConstraintBuilder:
             self.solver.set('timeout', timeout_ms)
         self.var_map = {}
         self._slice_counter = 0
+        # 最近一次 check() 的结果（sat / unsat / unknown），调用方用来区分“无解”和“超时”
+        self.last_check = None
         # 仅用于兼容历史 constraints 中已经存在的 ``# TODO:`` 前缀。
         # 新版 torch_npu 提示词禁止再生成该前缀，但恢复旧任务时不能因列表未初始化崩溃。
         self.dropped_constraints = []
@@ -330,6 +332,7 @@ class Z3ConstraintBuilder:
         if self._timeout_ms:
             self.solver.set('timeout', self._timeout_ms)
         check_res = self.solver.check()
+        self.last_check = check_res
         logger.info(f"Solve result: {check_res}")
         results = {}
         if check_res == z3.sat:

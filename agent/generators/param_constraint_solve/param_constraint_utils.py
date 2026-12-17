@@ -20,7 +20,8 @@ from agent.generators.common_utils.common_dispatcher import CommonDispatcher
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.common_utils.logger_util import LazyLogger
-from agent.generators.data_definition.constants import ParamModelConfig, DataMatchMap
+from agent.generators.data_definition.constants import (DataMatchMap, GlobalConfig, ParamModelConfig,
+                                                       length_candidate_max)
 from agent.generators.data_definition.param_models_def import ParameterPropertyData, ParamRangeValueType, \
     ParamShapeRoleRules
 from agent.generators.operator_param_combine.combination_result_generator.constraint.remover import \
@@ -42,6 +43,7 @@ from agent.generators.param_constraint_solve.z3_expression_solver_utils import (
     MAX_STATIC_UNROLL,
 )
 from agent.generators.param_constraint_solve.length_bounds import (
+    parse_array_length_upper,
     resolve_unroll_window,
     sum_window_len_refs,
 )
@@ -1962,20 +1964,128 @@ class ParamConstraintUtils(CommonDispatcher):
                 return False
         return True
 
+    def _open_length_params(self) -> set:
+        """找出文档没有写 array_length 的列表参数（只算本次组合里会出现的参数）。
+
+        这些参数的长度交给 Z3 求解：组合行没给长度的先设成 1，只作为偏好，冲突时可以丢掉；
+        组合行给了长度（值域传播或组合阶段推导来的）就沿用。要不要加候选上限由
+        _open_length_bounds 决定：约束已经把长度唯一确定的参数不加；
+        组合行长度更大的参数把上限放宽到行里的值（最多到 GlobalConfig.LENGTH_ROW_RAISE_MAX）。
+        """
+        result = set()
+        for param_name, param_info in self.case_input_map.items():
+            if param_info.type not in ParamModelConfig.LIST_ATK_TYPE:
+                continue
+            combination = self.param_combinations.get(param_name) if self.param_combinations else None
+            if combination is not None and not combination.is_present:
+                continue
+            param_ori_data = self._param_ori_data(param_name)
+            declared = parse_array_length_upper(
+                getattr(param_ori_data, "array_length", None) if param_ori_data else None)
+            if declared is None:
+                result.add(param_name)
+        return result
+
+    @staticmethod
+    def _open_bound_expr(name: str, bound: int) -> str:
+        """未声明长度参数的上限表达式，断言和登记窗口共用同一份文本。"""
+        return f"len({name}) <= {bound}"
+
+    @staticmethod
+    def _domain_track_name(domain_expr: str) -> str:
+        """硬断言的跟踪名，用来在 unsat core 里认出是哪条域约束。"""
+        return f"perm_domain:{domain_expr[:50]}"
+
+    def _open_length_bounds(self, open_len, builder, static_lengths, length_max, open_bound) -> Dict[str, int]:
+        """给未声明长度的参数算出要登记的长度上限（同一批值后面会作为硬约束加入求解器）。
+
+        约束已经把长度唯一确定的参数（static_lengths）不加上限：它已经被钉死，
+        再压上限只会让它必然无解。
+
+        组合行已经给出更大的长度（来自值域传播或候选推导）时，上限放宽到行里的长度：
+        上限是硬约束，行里的长度只是偏好，压在候选上限会把这一行本来能覆盖的大长度全部丢掉。
+        行里的长度超过 GlobalConfig.LENGTH_ROW_RAISE_MAX 时仍按候选上限处理：
+        放得太宽会让 all()/any() 按长列表展开，实测 128 行稳定超时（aclnnSparseLightningIndexerGradKLLossV2 90s → 666s）。
+        """
+        bounds: Dict[str, int] = {}
+        raise_max = min(MAX_STATIC_UNROLL, int(GlobalConfig.LENGTH_ROW_RAISE_MAX))
+        for param_name in sorted(open_len):
+            if param_name not in builder.var_map or param_name in static_lengths:
+                continue
+            row_length = getattr(self.case_input_map.get(param_name), "length", None)
+            bound = open_bound
+            if _is_static_int(row_length) and open_bound < row_length <= raise_max:
+                bound = row_length
+            bounds[param_name] = min(length_max.get(param_name, bound), bound)
+        return bounds
+
+    def _unsat_core_has_open_bound(self, builder) -> bool:
+        """判断整体求解无解是不是长度上限造成的。
+
+        上限约束是以 ``perm_domain:len(p) <= N`` 的名字加入求解器的。只有 unsat core（冲突原因集合）
+        里出现这类名字，才说明去掉上限可能解开，值得重试。取不到 core 时按“可能有关”处理，宁可多试一次。
+        """
+        tracks = getattr(self, "_open_bound_tracks", None) or set()
+        if not tracks:
+            return False
+        try:
+            core = builder.solver.unsat_core()
+        except Exception:  # noqa: BLE001 取不到 core 时按“可能有关”处理
+            return True
+        # 每个跟踪名对应一个新建的 Boolean 常量，str() 拿到的就是断言名
+        return any(str(ref) in tracks for ref in core)
+
     def solve_z3_constraints(self, z3_constraints: List[InterParamConstraint]):
         """
         针对所有的参数关联表达式，使用z3求解器求解
         :param: z3_constraints: 表达式列表，包含所有需要求解的表达式
         """
+        open_len = self._open_length_params()
+        # 先带上长度上限解一次：有上限时 range(len(p)) / sum() 能按固定窗口展开，大部分情况更快。
+        # 只有整体无解、并且冲突原因里确实有上限约束时，才去掉上限再解一次，避免把合法的大长度封死。
+        # 超时（unknown）、求解前的失败、以及和上限无关的无解（这一行本来就无解）都不重试，
+        # 免得白跑一遍完整求解。
+        bound = length_candidate_max() if open_len else None
+        if self._solve_z3_constraints_once(z3_constraints, open_bound=bound, open_len=open_len):
+            return True
+        if not open_len or self._last_solve_status != z3.unsat or not self._last_solve_bound_hit:
+            return False
+        logger.info("Open-length bound left the case unsolved; retry once without the bound")
+        return self._solve_z3_constraints_once(z3_constraints, open_bound=None, open_len=open_len)
 
+    def _solve_z3_constraints_once(self, z3_constraints: List[InterParamConstraint], open_bound: int | None,
+                                   open_len: set | None = None):
+        """执行一次完整求解。
+
+        open_bound 是未声明长度参数的上限，None 表示不加；其余和 solve_z3_constraints 一样。
+        open_len 由调用方传入（solve_z3_constraints 只算一次，重试时沿用同一份）；直接调用传 None 会自己算。
+
+        失败时把整体求解结论记在 self._last_solve_status（z3.unsat / z3.unknown / None）和
+        self._last_solve_bound_hit（是否因为上限才无解），供 solve_z3_constraints 判断要不要去掉上限重解。
+        """
+        self._last_solve_status = None
+        self._last_solve_bound_hit = False
+        self._open_bound_tracks: set = set()
         logger.info(f"Start solving solution of constraints by Z3, operator name : {self.operator_name}")
         builder = Z3ConstraintBuilder()
+        # 文档没写长度的列表参数：声明变量时不要硬钉 length，交给 Z3 求解；
+        # 组合行也没给长度的先设成 1，只作为软偏好，预检或冲突消解时可以丢掉。
+        # 这样预检能拿到确定长度，不会在“长度未知”上来回消解冲突。
+        if open_len is None:
+            open_len = self._open_length_params()
+        for param_name in open_len:
+            if self.case_input_map[param_name].length is None:
+                self.case_input_map[param_name].length = ParamModelConfig.DEFAULT_LIST_LENGTH
+        if open_len:
+            logger.info(f"Open lengths (array_length not declared) : '{sorted(open_len)}'")
         # 长度被跨参数约束引用的参数：声明期不硬性设置length，交 Z3 统筹求解。
         # 否则PICT 逐参数独立采样的长度值（如 len(x)=1/len(weight)=128）与
         # len(x)==len(weight)==len(out) 类关系在 base 硬钉下必然 UNSAT
-        free_len = self._length_coupled_params(z3_constraints)
-        if free_len:
-            logger.info(f"Free (Z3-solved) lengths for cross-parameter coupled params : '{sorted(free_len)}'")
+        coupled_len = self._length_coupled_params(z3_constraints)
+        if coupled_len:
+            logger.info(f"Free (Z3-solved) lengths for cross-parameter coupled params : '{sorted(coupled_len)}'")
+        # 没有声明长度的列表（open_len）同样按自由长度处理，上面的 Open lengths 日志已经列过
+        free_len = coupled_len | open_len
         self.declare_param_in_z3(builder=builder, is_print_log=True, free_length_params=free_len)
         constraint_after_solve_no = self.solve_no_present_param_in_constraint(z3_constraints)
         # all()/any() 定长展开：长度已确定的参数，量词在转换期展开成逐元素 And/Or
@@ -1987,6 +2097,16 @@ class ParamConstraintUtils(CommonDispatcher):
             )
         # 列表长度上限，供 range(len(p)) / sum() 展开推导静态窗口
         length_max = self._static_length_max_for_unroll(constraint_after_solve_no, builder)
+        # 给未声明长度的参数登记窗口上限：展开后的表达式每项都带条件判断，下面的硬约束保证窗口内结果准确。
+        open_bounds: Dict[str, int] = {}
+        if open_bound is not None:
+            open_bounds = self._open_length_bounds(open_len, builder, static_lengths, length_max, open_bound)
+            length_max.update(open_bounds)
+            # 上限约束用 perm_domain: 为跟踪名加入求解器，重解前靠它判断无解是不是上限造成的
+            self._open_bound_tracks = {
+                self._domain_track_name(self._open_bound_expr(name, bound))
+                for name, bound in open_bounds.items()
+            }
         if length_max:
             builder.set_static_length_max(length_max)
         # range() 展开的循环上界，取值规则见 _static_rank_max_for_unroll
@@ -2046,6 +2166,8 @@ class ParamConstraintUtils(CommonDispatcher):
         domain_static.extend(getattr(self, "_rank_hard_exprs", None) or [])
         # 同理：约束推出的列表长度上限也必须硬断言，否则 range(len(p)) / sum() 的展开窗口会大于实际可达长度，原不等式被悄悄削弱
         domain_static.extend(getattr(self, "_len_hard_exprs", None) or [])
+        # 未声明长度的上限同样是硬约束，和登记的展开窗口用同一个值
+        domain_static.extend(self._open_bound_expr(name, bound) for name, bound in sorted(open_bounds.items()))
         # dim_axes 分支：轴计划值必须硬断言，不能被偏好消解改写
         domain_static.extend(self.build_axis_plan_hard_exprs(builder))
         self.build_param_length_constraint(all_static, builder, check=False)
@@ -2077,7 +2199,7 @@ class ParamConstraintUtils(CommonDispatcher):
                 z3_constraint = ASTtoZ3Converter(builder).visit(tree.body)
                 if z3_constraint is not None:
                     builder.solver.assert_and_track(
-                        z3_constraint, f"perm_domain:{domain_expr[:50]}")
+                        z3_constraint, self._domain_track_name(domain_expr))
             except Exception as e:
                 logger.error(
                     f"hard domain static assert failed, expr : '{domain_expr}', "
@@ -2108,6 +2230,8 @@ class ParamConstraintUtils(CommonDispatcher):
             logger.error(f"operator name : '{self.operator_name}',Constraint set solve failed, err msg : '{str(e)}'")
             return False
         if not solver_result:
+            self._last_solve_status = builder.last_check
+            self._last_solve_bound_hit = self._unsat_core_has_open_bound(builder)
             logger.error(
                 f"Z3 solver error, no solution can satisfy constraints, operator name : {self.operator_name}")
             logger.error(
