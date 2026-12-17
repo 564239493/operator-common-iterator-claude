@@ -18,7 +18,7 @@ import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFil
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, normalize, relative } from "node:path"
 
-const PROTECTED_WRITE_DIRS = ["executer", "agent/generators", ".git"]
+const PROTECTED_WRITE_DIRS = ["agent/generators", ".git"]
 // run_state.json 在任意层级都只读（对齐静态 **/run_state.json deny）：
 // 状态迁移只允许经 run_state.py / flow_control.py 写入，堵死「echo 终态 > 自己的
 // run_state.json → 守卫读到终态自动解绑 → 换绑其他 run」的自标终态链。

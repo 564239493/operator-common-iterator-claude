@@ -35,7 +35,7 @@ class CombinationInputDataModel(BaseModel):
 
 class CombinationInputGenerate:
     def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, json_save_path: str = None,
-                 dim_axes_profile=None, dim_axes_scene=None):
+                 dim_axes_profile=None, dim_axes_scene=None, atk_coverage_sampler=None):
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
         self.choose_dtype_map_combination = None
@@ -43,6 +43,11 @@ class CombinationInputGenerate:
         self.json_save_path = json_save_path
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        self.atk_coverage_sampler = atk_coverage_sampler
+        # ATK 覆盖规则 12 的固定取值（profile_name → range_values/outlier_values），
+        # 在 generate_range_value_property_by_dtype 阶段写入，
+        # 在 case_generate.py 阶段读取注入 InputCaseConfig。
+        self.atk_coverage_fixed_values: Dict[str, Dict[str, Any]] = {}
         self.constraint_generate = CombinationConstraintGenerate(operator_rule_data)
 
     @staticmethod
@@ -114,6 +119,25 @@ class CombinationInputGenerate:
         """
         logger.debug(f"Start generate parameter length, "
                      f"operator name: '{self.operator_rule_data.operator_name}', param name: '{param_name}'")
+        # ATK 覆盖规则 14：长度域 1..128 均匀划分为 8 个等价类，等权抽样（ATK 流程）
+        if self.atk_coverage_sampler is not None:
+            # 读取算子声明的 array_length 约束区间用于夹取
+            array_length_constraint = None
+            param_attribute = self.get_param_attribute(param_name)
+            if param_attribute is not None:
+                length_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                    param_name, param_attribute.array_length, "array_length")
+                if length_value:
+                    for length in length_value:
+                        if isinstance(length, list) and len(length) >= 2:
+                            array_length_constraint = (length[0], length[1])
+                            break
+            length = self.atk_coverage_sampler.sample_list_length(array_length_constraint)
+            if length is not None:
+                logger.debug(
+                    f"ATK coverage list_length sampled, operator name : '{self.operator_rule_data.operator_name}', "
+                    f"param name : '{param_name}', length : '{length}'")
+                return [length]
         param_attribute = self.get_param_attribute(param_name)
         if param_attribute is None:
             return None
@@ -158,6 +182,14 @@ class CombinationInputGenerate:
         logger.debug(
             f"Start generate parameter shape property, "
             f"operator name : '{self.operator_rule_data.operator_name}', param name : '{param_name}'")
+        # ATK 覆盖规则 5：ndim 按 5/20/20/20/20/1/1/1 权重抽样（ATK 流程，dim_axes 为 None 时生效）
+        if self.atk_coverage_sampler is not None and self.dim_axes_profile is None:
+            ndim = self.atk_coverage_sampler.sample_ndim()
+            if ndim is not None:
+                logger.debug(
+                    f"ATK coverage ndim sampled, operator name : '{self.operator_rule_data.operator_name}', "
+                    f"param name : '{param_name}', ndim : '{ndim}'")
+                return [ndim]
         param_attribute = self.get_param_attribute(param_name)
         if param_attribute is None:
             return None
@@ -333,6 +365,28 @@ class CombinationInputGenerate:
             dtype_list: dtype_list
         Returns: 所有关联的data_profile
         """
+        # ATK 覆盖规则 12：浮点 dtype 的 Tensor 参数按 8/16/24/32 权重抽 4 档之一。
+        # 一条用例（PICT 组合）里同一参数的所有 dtype 共用同一档位，
+        # 避免 fp16 走 uniform_small 而 fp32 走 normal 的不一致。
+        if self.atk_coverage_sampler is not None and data_type in ParamModelConfig.TENSOR_ATK_TYPE:
+            # 检查 dtype_list 是否全部是浮点类型
+            all_float = all(
+                self.atk_coverage_sampler.is_float_dtype(
+                    DataHandleUtil.data_dtype_map(data_type, d))
+                for d in dtype_list if d is not None
+            ) if dtype_list else False
+            if all_float and dtype_list:
+                # 用第一个 dtype 做抽样判定（所有浮点 dtype 共用同一档）
+                first_dtype = DataHandleUtil.data_dtype_map(data_type, dtype_list[0])
+                profile_name, fixed = self.atk_coverage_sampler.sample_range_distribution(first_dtype)
+                if profile_name is not None:
+                    # 记录固定取值，case_generate 阶段读取注入 InputCaseConfig
+                    self.atk_coverage_fixed_values[param_name] = fixed
+                    logger.debug(
+                        f"ATK coverage range_distribution sampled, operator : '{self.operator_rule_data.operator_name}', "
+                        f"param : '{param_name}', profile : '{profile_name}', dtype_list : '{dtype_list}'")
+                    return [profile_name]
+
         total_range_value_data = []
         for dtype_value in dtype_list:
             range_value_profile = self.generate_range_value_property_by_dtype(param_name, data_type=data_type,

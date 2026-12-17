@@ -1,10 +1,8 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/27 10:11
 功能：读取参数组合tsv文件，批量生成算子用例
 """
+from __future__ import annotations
 import json
 import os.path
 import time
@@ -289,7 +287,8 @@ class OperatorCaseGenerator:
                                param_domain_data: Dict[str, Any],
                                target_platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
                                case_num: int = 1, jsonl_save_path: str = None, json_file_name=None,
-                               dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42):
+                               dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42,
+                               atk_coverage_fixed_values: dict = None):
         """
         读取参数组合文件，xxx.tsv，解析数据，并生成对用的用例
         :param operator_constraint_data: 算子约束结构化数据
@@ -334,7 +333,8 @@ class OperatorCaseGenerator:
                                               params_role=params_role,
                                               dim_axes_profile=dim_axes_profile,
                                               dim_axes_scene=dim_axes_scene,
-                                              dim_axes_seed=dim_axes_seed)
+                                              dim_axes_seed=dim_axes_seed,
+                                              atk_coverage_fixed_values=atk_coverage_fixed_values)
         jsonl_fp = None
         if jsonl_save_path is not None:
             os.makedirs(jsonl_save_path, exist_ok=True)

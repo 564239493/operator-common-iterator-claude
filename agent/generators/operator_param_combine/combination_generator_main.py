@@ -48,7 +48,7 @@ class PairwiseParamCombinationGenerator:
                  row_completion_max_nodes: int = 20000,
                  row_completion_target_columns=None,
                  row_completion_max_target_columns: int = 1,
-                 dim_axes_profile=None, dim_axes_scene=None):
+                 dim_axes_profile=None, dim_axes_scene=None, atk_coverage_sampler=None):
         """
         :param combination_strategy: 候选生成策略：constructive（默认，从合法簇元组出发填充）
             或 backtrack（旧行为，逐属性回溯）；无大析取时自动退回 backtrack。
@@ -80,6 +80,10 @@ class PairwiseParamCombinationGenerator:
         self.combination_data_save_path = combination_data_save_path
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        self.atk_coverage_sampler = atk_coverage_sampler
+        # ATK 覆盖规则 12 的固定取值，由 CombinationInputGenerate 写入，
+        # 后续透传给 CaseGenerate 注入 InputCaseConfig。
+        self.atk_coverage_fixed_values: dict = {}
 
     @staticmethod
     def load_config(combination_input_data: Dict) -> GeneratorConfig:
@@ -117,8 +121,11 @@ class PairwiseParamCombinationGenerator:
                 combination_input_generator = CombinationInputGenerate(
                     operator_rule_data=self.operator_rule_data,
                     dim_axes_profile=self.dim_axes_profile,
-                    dim_axes_scene=self.dim_axes_scene)
+                    dim_axes_scene=self.dim_axes_scene,
+                    atk_coverage_sampler=self.atk_coverage_sampler)
                 combination_input_data = combination_input_generator.generate_combination_input_data()
+                # 回收 ATK 覆盖规则固定取值，供 CaseGenerate 注入
+                self.atk_coverage_fixed_values = combination_input_generator.atk_coverage_fixed_values
                 param_domain_data_save_path = os.path.join(self.combination_data_save_path,
                                                            f"{self.operator_rule_data.operator_name}_domain_data.json")
                 with open(param_domain_data_save_path, "w", encoding="utf-8") as f:

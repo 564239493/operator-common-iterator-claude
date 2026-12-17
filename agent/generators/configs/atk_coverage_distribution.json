@@ -1,0 +1,60 @@
+{
+  "__comment__": "ATK 用例覆盖规则候选集与权重（ATK 流程专用，TTK 走 dim_axes 不读此文件）",
+  "range_distribution": {
+    "__comment__": "规则12：浮点 dtype 的 Tensor 参数 range_value 强制走 4 档，按 8/16/24/32 权重抽样",
+    "candidates": [
+      {
+        "name": "uniform_small",
+        "weight": 8,
+        "range_values": [-0.001, 0.001],
+        "outlier_values": null
+      },
+      {
+        "name": "outlier",
+        "weight": 16,
+        "range_values": [-5, 5],
+        "outlier_values": [0.001, 1000]
+      },
+      {
+        "name": "uniform_medium",
+        "weight": 24,
+        "range_values": [-5, 5],
+        "outlier_values": null
+      },
+      {
+        "name": "normal",
+        "weight": 32,
+        "range_values": {
+          "name": "nd",
+          "mean": [-100, 100],
+          "std": [1, 25]
+        },
+        "outlier_values": null
+      }
+    ],
+    "applicable_dtypes": [
+      "fp16", "fp32", "fp64", "bf16", "hf32", "float", "double",
+      "hifloat8", "float8_e5m2", "float8_e4m3fn", "float8_e8m0",
+      "float6_e3m2", "float6_e2m3", "float4_e2m1", "float4_e1m2"
+    ]
+  },
+  "ndim": {
+    "__comment__": "规则5：ndim 权重 5/20/20/20/20/1/1/1",
+    "candidates": [1, 2, 3, 4, 5, 6, 7, 8],
+    "weights": [5, 20, 20, 20, 20, 1, 1, 1]
+  },
+  "tensorlist_length": {
+    "__comment__": "规则14：长度域 1..128 均匀划分为 8 个等价类，等权抽样",
+    "buckets": [
+      {"range": [1, 16],   "weight": 1},
+      {"range": [17, 32],  "weight": 1},
+      {"range": [33, 48],  "weight": 1},
+      {"range": [49, 64],  "weight": 1},
+      {"range": [65, 80],  "weight": 1},
+      {"range": [81, 96],  "weight": 1},
+      {"range": [97, 112], "weight": 1},
+      {"range": [113, 128], "weight": 1}
+    ],
+    "sampling": "midpoint"
+  }
+}

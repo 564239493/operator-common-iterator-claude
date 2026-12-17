@@ -1,10 +1,8 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/30 17:29
 功能：算子参数主函数入口
 """
+from __future__ import annotations
 import argparse
 import os.path
 import time
@@ -71,7 +69,8 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
                            row_completion_mode="off", row_completion_target_columns=None,
                            constructive_retry_limit=12, cluster_sample_k=48,dim_axes_config_path=None, dim_axes_scene=None,
                            dim_axes_enabled: bool = True,
-                           seed: int = 42) -> tuple[List, str]:
+                           seed: int = 42,
+                           atk_coverage_enabled: bool = False) -> tuple[List, str]:
     """
     算子用例生成的主入口。
 
@@ -165,6 +164,17 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
         )
     GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT = dim_axes_scene is not None
 
+    # ATK 用例覆盖规则（ATK 流程专用，TTK 走 dim_axes 不启用 atk_coverage_sampler）
+    atk_coverage_sampler = None
+    if atk_coverage_enabled and not dim_axes_enabled:
+        try:
+            from agent.generators.operator_param_models.atk_coverage_sampler import AtkCoverageSampler
+            atk_coverage_sampler = AtkCoverageSampler()
+            logger.info("ATK coverage enabled for operator %s (ATK mode)", operator_name)
+        except Exception as atk_cov_err:
+            logger.warning("ATK coverage init failed, fallback to default: %s", atk_cov_err)
+            atk_coverage_sampler = None
+
     effective_operator_constraint_data = DataHandleUtil.select_effective_parameters(operator_constraint_data,
                                                                                     target_platform=platform)
     if effective_operator_constraint_data is None:
@@ -180,13 +190,15 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
         row_completion_enabled=row_completion_mode in ("dry", "apply"),
         row_completion_dry_run=row_completion_mode != "apply",
         row_completion_target_columns=row_completion_target_columns,
-        dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene)
+        dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene,
+        atk_coverage_sampler=atk_coverage_sampler)
     param_domain_data, param_combination_list = param_combination_generator.get_param_combination_input()
     case_list = operator_case_generate.handle_single_operator(
         operator_constraint_data=effective_operator_constraint_data, param_domain_data=param_domain_data,
         param_combination_list=param_combination_list, target_platform=platform,
         case_num=case_num, jsonl_save_path=jsonl_save_path, json_file_name=json_file_name,
-        dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene, dim_axes_seed=seed)
+        dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene, dim_axes_seed=seed,
+        atk_coverage_fixed_values=param_combination_generator.atk_coverage_fixed_values)
     # reduce 类算子输出 shape 派生兜底：权威落盘在 correct_case→solve_z3_constraints 已完成，
     # 这里对返回列表再跑一次（幂等），保证直接消费返回值的调用方也拿到派生后的 out.shape。
     final_case_list = []
