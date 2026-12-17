@@ -26,7 +26,8 @@ logger = LazyLogger()
 
 class CaseGenerate:
     def __init__(self, operator_name, params_role: Dict[str, str], global_role_definitions: Dict = None,
-                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42, atk_coverage_fixed_values=None):
+                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42, atk_coverage_fixed_values=None,
+                 atk_coverage_sampler=None, axis_constraints=None):
         self.operator_name = operator_name
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
@@ -34,6 +35,9 @@ class CaseGenerate:
         # 由 combination_input_generate.generate_range_value_property 阶段写入，
         # 在构造 InputCaseConfig 时覆盖原 param_range。
         self.atk_coverage_fixed_values = atk_coverage_fixed_values or {}
+        # ATK 覆盖规则 3：优选轴值采样器 + 静态轴约束（约束优先 → 优选 → 探索）
+        self.atk_coverage_sampler = atk_coverage_sampler
+        self.axis_constraints = axis_constraints or {}
         self.axis_resolver = None
         if dim_axes_profile is not None and dim_axes_scene is not None:
             from agent.generators.operator_param_models.axis_resolver import AxisShapeResolver
@@ -53,7 +57,9 @@ class CaseGenerate:
             self.global_role_definitions = CaseGenerate.get_global_role_definitions()
         else:
             self.global_role_definitions = global_role_definitions
-        self.param_shape_instance = ParamShapeModel(self.operator_name)
+        self.param_shape_instance = ParamShapeModel(self.operator_name,
+                                                    atk_coverage_sampler=atk_coverage_sampler,
+                                                    axis_constraints=self.axis_constraints)
 
     @staticmethod
     def parse_role_rules(role_rules: List[Dict]):
