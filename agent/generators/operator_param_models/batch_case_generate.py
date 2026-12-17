@@ -288,7 +288,8 @@ class OperatorCaseGenerator:
                                target_platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
                                case_num: int = 1, jsonl_save_path: str = None, json_file_name=None,
                                dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42,
-                               atk_coverage_fixed_values: dict = None):
+                               atk_coverage_fixed_values: dict = None,
+                               atk_coverage_sampler=None):
         """
         读取参数组合文件，xxx.tsv，解析数据，并生成对用的用例
         :param operator_constraint_data: 算子约束结构化数据
@@ -329,12 +330,25 @@ class OperatorCaseGenerator:
                 )
                 return []
         params_role = self.get_params_roles(operator_name)
+        # ATK 覆盖规则 3：从约束表达式提取静态轴约束（整除/边界/定值/枚举），
+        # 供 ParamShapeModel 在采样时过滤优选候选；跨参数约束仍交 Z3 兜底
+        axis_constraints = {}
+        if atk_coverage_sampler is not None:
+            try:
+                axis_constraints = atk_coverage_sampler.extract_static_axis_constraints(
+                    operator_constraint_data.constraints_in_parameters)
+            except Exception as axis_err:
+                logger.warning(
+                    "ATK coverage axis constraint extraction failed, skip pre-filter: %s", axis_err)
+                axis_constraints = {}
         case_generate_instance = CaseGenerate(operator_name=operator_name,
                                               params_role=params_role,
                                               dim_axes_profile=dim_axes_profile,
                                               dim_axes_scene=dim_axes_scene,
                                               dim_axes_seed=dim_axes_seed,
-                                              atk_coverage_fixed_values=atk_coverage_fixed_values)
+                                              atk_coverage_fixed_values=atk_coverage_fixed_values,
+                                              atk_coverage_sampler=atk_coverage_sampler,
+                                              axis_constraints=axis_constraints)
         jsonl_fp = None
         if jsonl_save_path is not None:
             os.makedirs(jsonl_save_path, exist_ok=True)

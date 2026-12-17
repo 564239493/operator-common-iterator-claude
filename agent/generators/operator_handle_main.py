@@ -198,7 +198,8 @@ def single_operator_handle(operator_constraint, platform=RunPlatform.ATLAS_A3_TR
         param_combination_list=param_combination_list, target_platform=platform,
         case_num=case_num, jsonl_save_path=jsonl_save_path, json_file_name=json_file_name,
         dim_axes_profile=dim_axes_profile, dim_axes_scene=dim_axes_scene, dim_axes_seed=seed,
-        atk_coverage_fixed_values=param_combination_generator.atk_coverage_fixed_values)
+        atk_coverage_fixed_values=param_combination_generator.atk_coverage_fixed_values,
+        atk_coverage_sampler=atk_coverage_sampler)
     # reduce 类算子输出 shape 派生兜底：权威落盘在 correct_case→solve_z3_constraints 已完成，
     # 这里对返回列表再跑一次（幂等），保证直接消费返回值的调用方也拿到派生后的 out.shape。
     final_case_list = []

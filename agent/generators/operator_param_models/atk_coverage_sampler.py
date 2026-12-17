@@ -14,7 +14,8 @@ import copy
 import json
 import os
 import random
-from typing import Any, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from agent.generators.common_utils.logger_util import LazyLogger
 
@@ -37,6 +38,7 @@ class AtkCoverageSampler:
             raise FileNotFoundError(f"ATK coverage distribution config not found: {config_path}")
         with open(config_path, "r", encoding="utf-8") as f:
             self.config = json.load(f)
+        self._preferred_set = set(self.get_preferred_axis_values())
         logger.info("AtkCoverageSampler initialized with config: %s", config_path)
 
     # ===== 规则 12：range_distribution 4 档分布 =====
@@ -125,3 +127,110 @@ class AtkCoverageSampler:
             value = (lo + hi) // 2  # midpoint
         logger.debug("ATK coverage list_length sampled: %d (bucket=[%d,%d])", value, lo, hi)
         return value
+
+    # ===== 规则 3：preferred_axis_values 优选轴值 =====
+
+    def get_preferred_axis_values(self) -> List[int]:
+        """规则 3：39 个优选轴值列表。"""
+        return self.config.get("preferred_axis_values", {}).get("values", [])
+
+    def get_non_preferred_budget(self) -> float:
+        """规则 3：非优选占比预算（默认 0.2，即优选占比 ≥ 80% 硬门槛）。"""
+        return self.config.get("preferred_axis_values", {}).get("non_preferred_budget", 0.2)
+
+    def is_preferred_axis_value(self, value: int) -> bool:
+        """判断某轴值是否属于优选值。"""
+        return value in self._preferred_set
+
+    def preferred_values_in_range(self, lo: int, hi: int) -> List[int]:
+        """规则 3：池范围内（角色语义）的优选值候选。
+
+        返回 [lo, hi] 区间内的优选值列表；区间无优选值时返回空列表。
+        """
+        return [v for v in self.get_preferred_axis_values() if lo <= v <= hi]
+
+    # ===== 规则 3：静态轴约束提取 =====
+
+    # 4 种静态单参数模式（整除/边界/定值/枚举），全表达式匹配（可带括号）。
+    # 跨参数/符号约束不提取，交 Z3 兜底。
+    _PATTERN_DIV = re.compile(r"^\(?\s*(\w+)\.shape\[(\d+)\]\s*%\s*(\d+)\s*==\s*0\s*\)?$")
+    _PATTERN_EQ = re.compile(r"^\(?\s*(\w+)\.shape\[(\d+)\]\s*==\s*(\d+)\s*\)?$")
+    _PATTERN_CMP = re.compile(r"^\(?\s*(\w+)\.shape\[(\d+)\]\s*(>=|<=|>|<)\s*(\d+)\s*\)?$")
+    _PATTERN_IN = re.compile(r"^\(?\s*(\w+)\.shape\[(\d+)\]\s*in\s*\[([^\]]+)\]\s*\)?$")
+
+    @classmethod
+    def extract_static_axis_constraints(cls, inter_param_constraints) -> Dict[str, Dict[int, Dict[str, Any]]]:
+        """规则 3：从 constraints_in_parameters 提取静态单参数轴约束。
+
+        只识别 4 种模式（整条表达式匹配，可带一层括号）：
+          x.shape[i] % N == 0        → {"div": N}
+          x.shape[i] == V            → {"eq": V}
+          x.shape[i] >= V / <= / > / < → {"ge"/"le"/"gt"/"lt": V}
+          x.shape[i] in [v1, v2, ..] → {"in": [v1, v2, ..]}
+        跨参数（x.shape[0] == y.shape[0]）、符号运算、复合 and/or 表达式一律不提取，
+        交 Z3 校正兜底。
+
+        返回 {param_name: {axis_idx: 约束spec}}。
+        """
+        result: Dict[str, Dict[int, Dict[str, Any]]] = {}
+        for constraint in inter_param_constraints or []:
+            expr = getattr(constraint, "expr", None)
+            if not isinstance(expr, str):
+                continue
+            text = expr.strip()
+
+            m = cls._PATTERN_DIV.match(text)
+            if m:
+                param, axis, div = m.group(1), int(m.group(2)), int(m.group(3))
+                if div > 0:
+                    result.setdefault(param, {})[axis] = {"div": div}
+                    continue
+
+            m = cls._PATTERN_EQ.match(text)
+            if m:
+                param, axis, value = m.group(1), int(m.group(2)), int(m.group(3))
+                result.setdefault(param, {})[axis] = {"eq": value}
+                continue
+
+            m = cls._PATTERN_CMP.match(text)
+            if m:
+                param, axis, op, value = m.group(1), int(m.group(2)), m.group(3), int(m.group(4))
+                key = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
+                result.setdefault(param, {})[axis] = {key: value}
+                continue
+
+            m = cls._PATTERN_IN.match(text)
+            if m:
+                param, axis = m.group(1), int(m.group(2))
+                try:
+                    values = [int(v.strip()) for v in m.group(3).split(",") if v.strip()]
+                except ValueError:
+                    continue
+                if values:
+                    result.setdefault(param, {})[axis] = {"in": values}
+                    continue
+
+        if result:
+            logger.debug("ATK coverage static axis constraints extracted: %s", result)
+        return result
+
+    @staticmethod
+    def axis_constraint_allows(spec: Optional[Dict[str, Any]], value: int) -> bool:
+        """判断某轴值是否满足静态轴约束 spec（None 视为无约束）。"""
+        if not spec:
+            return True
+        if "div" in spec and value % spec["div"] != 0:
+            return False
+        if "eq" in spec and value != spec["eq"]:
+            return False
+        if "lt" in spec and not value < spec["lt"]:
+            return False
+        if "le" in spec and not value <= spec["le"]:
+            return False
+        if "gt" in spec and not value > spec["gt"]:
+            return False
+        if "ge" in spec and not value >= spec["ge"]:
+            return False
+        if "in" in spec and value not in spec["in"]:
+            return False
+        return True
