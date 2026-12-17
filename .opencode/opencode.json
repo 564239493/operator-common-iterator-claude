@@ -6,7 +6,7 @@
       "runs/**": "allow",
       "agent/**": "ask",
       "executer/**": "allow",
-      "**/executer/**": "allow",
+      "**/executer/**": "deny",
       "agent/generators/**": "allow",
       "**/agent/generators/**": "allow",
       ".git/**": "deny",
