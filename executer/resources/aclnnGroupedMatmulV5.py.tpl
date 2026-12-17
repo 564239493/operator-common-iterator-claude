@@ -16,7 +16,7 @@ from atk.configs.results_config import TaskResult
 from atk.tasks.api_execute import register
 from atk.tasks.api_execute.aclnn_base_api import AclnnBaseApi
 from atk.tasks.api_execute.base_api import BaseApi
-from atk.tasks.backends.lib_interface.acl_wrapper import Int64, Uint64, AclTensorStruct, TORCH_TO_ACLTYPE, nnopbase, AclFormat, aclnn, AclnnStatus, TensorPtr ,AclTensorlistStruct, pointer, AclIntArray, AclTensor, AclTensorList, AclDataType
+from atk.tasks.backends.lib_interface.acl_wrapper import Int64, Uint64, AclTensorStruct, TORCH_TO_ACLTYPE, nnopbase, AclFormat, aclnn, AclnnStatus, TensorPtr ,AclTensorlistStruct, pointer, AclIntArray, AclBoolArray, AclFloatArray, AclTensor, AclTensorList, AclDataType
 
 logging = Logger().get_logger()
 
@@ -506,11 +506,11 @@ class AclnnGroupedMatmulV5(AclnnBaseApi):
                     null_intarray_ptr = AclIntArrayPtr()
                     input_args.append(null_intarray_ptr)
                 elif type == "aclFloatArray":
-                    AclFloatArrayPtr = ctypes.POINTER(AclIntArray)
+                    AclFloatArrayPtr = ctypes.POINTER(AclFloatArray)
                     null_floatarray_ptr = AclFloatArrayPtr()
                     input_args.append(null_floatarray_ptr)
                 elif type == "aclBoolArray":
-                    AclBoolArrayPtr = ctypes.POINTER(AclIntArray)
+                    AclBoolArrayPtr = ctypes.POINTER(AclBoolArray)
                     null_boolarray_ptr = AclBoolArrayPtr()
                     input_args.append(null_boolarray_ptr)
                 elif type in ("char", "const char") or arg_name == "activation":

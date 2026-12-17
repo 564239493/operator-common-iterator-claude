@@ -319,52 +319,122 @@ def _resolve_range_value(item: dict[str, Any]) -> Any:
     return value
 
 
+def _expand_range_values_for_length(
+    range_values: Any, length: int, param_name: str, param_type: str,
+) -> list[Any]:
+    """按 length 展开 range_values，返回每个展开条目的 range_values 列表。
+
+    规则与 ATK generator.py 展开 cases.json 的语义一致（仅用于数组类型参数）：
+    - 单个非 list 值（数字/布尔/字符串/正态分布对象 dict）：复制 length 份
+    - 一维数组且 len == length：逐项展开成 ``[值]``
+    - 二维数组且 len == length：逐项取对应一维范围
+    - 一维/二维数组长度不等于 length：取数组第一个元素复制 length 遍
+    - dict 视为原子取值，不参与数组层数判定；对象数组按一维数组处理
+    """
+    if length <= 0:
+        return []
+    if not isinstance(range_values, list):
+        return [deepcopy(range_values) for _ in range(length)]
+    if not range_values:
+        raise ValueError(
+            f"INVALID_RANGE_VALUES: param '{param_name}' type={param_type} "
+            f"empty range_values list"
+        )
+    has_nested = any(isinstance(el, list) for el in range_values)
+    if has_nested:
+        if not all(isinstance(el, list) for el in range_values):
+            raise ValueError(
+                f"INVALID_RANGE_VALUES: param '{param_name}' type={param_type} "
+                f"range_values mixes atomic values and lists: {range_values!r}"
+            )
+        if any(len(el) != 2 for el in range_values):
+            raise ValueError(
+                f"INVALID_RANGE_VALUES_SHAPE: param '{param_name}' type={param_type} "
+                f"2D range_values inner entries must have length 2: {range_values!r}"
+            )
+        if len(range_values) == length:
+            return [deepcopy(el) for el in range_values]
+        first = deepcopy(range_values[0])
+        return [deepcopy(first) for _ in range(length)]
+    if len(range_values) == length:
+        return [[deepcopy(el)] for el in range_values]
+    first = deepcopy(range_values[0])
+    return [[deepcopy(first)] for _ in range(length)]
+
+
+def _concrete_attr_element(value: Any) -> Any:
+    """把单个 range 规格收窄为 TTK attributes 可接受的具体标量。"""
+    if isinstance(value, list):
+        if len(value) == 2 and all(
+            isinstance(bound, (int, float)) and not isinstance(bound, bool)
+            for bound in value
+        ):
+            return value[0]  # deterministic: take lower bound
+        if len(value) == 1:
+            return _concrete_attr_element(value[0])
+        if value:
+            return _concrete_attr_element(value[0])
+    return value
+
+
 def _expand_attr_range_values(item: dict[str, Any]) -> Any:
     """复刻 generator.py 对带 ``length`` 的 ``attrs`` 输入的展开语义。
 
-    generator.py 的 ``_expand_attrs_input`` 把 ``type=="attrs"`` 且带 ``length``
-    的输入展开为 ``length`` 个条目。对 TTK 的 ``attributes`` dict（一个参数名
-    对应一个值），展开结果折叠为一个 ``length`` 元素数组：
-    - ``length`` 为 None/0 → ``[]``（空数组）
-    - ``range_values`` 为 list 且 ``len == length`` → 按位取值（``rv[i]``）
-    - ``range_values`` 为 list 且 ``len != length`` → 复制 ``length`` 份，每份
-      保持原 ``range_values``
-    - ``range_values`` 为标量 → 复制 ``length`` 份标量
+    generator.py 把 ``type=="attrs"`` 且带 ``length`` 的输入展开为 ``length``
+    个条目。对 TTK 的 ``attributes`` dict（一个参数名对应一个值），展开结果
+    折叠为一个 ``length`` 元素数组，每个元素按确定性规则收窄为具体标量。
     """
     rv = item.get("range_values")
     length = item.get("length")
     if length is None or int(length) == 0:
         return []
     length = int(length)
-    if isinstance(rv, list):
-        rv_list = rv
-    elif rv is not None:
-        rv_list = [rv]
-    else:
-        rv_list = []
-    if len(rv_list) == length:
-        return list(rv_list)
-    if len(rv_list) == 1:
-        return [rv_list[0]] * length
-    return [deepcopy(rv_list[0]) for _ in range(length)]
+    specs = _expand_range_values_for_length(
+        rv, length, item.get("name", ""), "attrs",
+    )
+    return [_concrete_attr_element(spec) for spec in specs]
+
+
+def _concretize_tensor_range(value: Any, dtype: str) -> tuple[Any, Any]:
+    """Convert one tensor range spec into a clamped ``(lo, hi)`` tuple."""
+    if isinstance(value, list):
+        if len(value) == 2 and all(
+            isinstance(bound, (int, float)) and not isinstance(bound, bool)
+            for bound in value
+        ):
+            lo = _clamp_to_dtype(dtype, value[0])
+            hi = _clamp_to_dtype(dtype, value[1])
+            return (min(lo, hi), max(lo, hi))
+        if len(value) == 1:
+            return _concretize_tensor_range(value[0], dtype)
+        return (None, None)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fixed = _clamp_to_dtype(dtype, value)
+        return (fixed, fixed)
+    return (None, None)
 
 
 def _tensor_data_range(item: dict[str, Any] | None) -> tuple[Any, Any]:
     """Preserve a safe scalar/range domain in the TTK ACLNN CSV."""
     if not item or item.get("shape") is None:
         return (None, None)
-    value = item.get("range_values")
     dtype = _format_dtype(item.get("dtype"))
-    if isinstance(value, list) and len(value) == 2 and all(
-        isinstance(bound, (int, float)) for bound in value
-    ):
-        lo = _clamp_to_dtype(dtype, value[0])
-        hi = _clamp_to_dtype(dtype, value[1])
-        return (min(lo, hi), max(lo, hi))
-    if isinstance(value, (int, float)):
-        fixed = _clamp_to_dtype(dtype, value)
-        return (fixed, fixed)
-    return (None, None)
+    return _concretize_tensor_range(item.get("range_values"), dtype)
+
+
+def _tensor_list_data_ranges(item: dict[str, Any], count: int) -> Any:
+    """Build per-sub-tensor data ranges for a compact TensorList item."""
+    dtype = _format_dtype(item.get("dtype"))
+    specs = _expand_range_values_for_length(
+        item.get("range_values"), count,
+        item.get("name", ""), item.get("type", "tensors"),
+    )
+    ranges = tuple(_concretize_tensor_range(spec, dtype) for spec in specs)
+    if count == 1 and ranges:
+        return ranges[0]
+    if not ranges:
+        return (None, None)
+    return ranges
 
 
 def _logical_view_shape(item: dict[str, Any]) -> Any:
@@ -392,14 +462,12 @@ def _logical_view_shape(item: dict[str, Any]) -> Any:
     return _forward(shape)
 
 
-def _merge_sub_ranges(group: list[dict[str, Any]]) -> tuple[Any, Any]:
-    """Merge per-sub-tensor data ranges into one (lo, hi) TensorList range."""
-    ranges = [_tensor_data_range(sub) for sub in group]
-    los = [r[0] for r in ranges if r[0] is not None]
-    his = [r[1] for r in ranges if r[1] is not None]
-    if not los and not his:
-        return (None, None)
-    return (min(los), max(his))
+def _merge_sub_ranges(group: list[dict[str, Any]]) -> Any:
+    """Build per-sub-tensor data ranges for an expanded TensorList group."""
+    ranges = tuple(_tensor_data_range(sub) for sub in group)
+    if len(ranges) == 1:
+        return ranges[0]
+    return ranges or (None, None)
 
 
 def materialize_scatter_pa_kv_cache_cases(
@@ -599,7 +667,10 @@ def _format_attrs(case: dict[str, Any], attr_specs: list[dict[str, str]]) -> dic
             name = item[0].get("name", "")
             if name not in attr_name_set:
                 continue
-            attrs[name] = [sub.get("range_values") for sub in item]
+            attrs[name] = [
+                _concrete_attr_element(sub.get("range_values"))
+                for sub in item
+            ]
             continue
         if not isinstance(item, dict):
             continue
@@ -873,9 +944,9 @@ def convert_case(
             # TTK ACLNN 对 None 槽无差别填 (-2,2),不按 dtype/role 挑默认,
             # 会退化 int 权重并丢弃 ATK 写死的 range_values;按顶层参数解析
             # 真实范围(标量→(v,v)、[lo,hi]→(lo,hi)、clamp 到 dtype 界)。
-            # 一个 (lo,hi) 应用于该 TensorList 的全部子张量,与 TTK 的
-            # per-slot 粒度一致(absent 可选项在上方早退分支已处理为 None)。
-            data_ranges.append(_tensor_data_range(item))
+            # range_values 按 length 展开：逐元素/二维逐项或整体复制，
+            # 形成与 TensorList 等长的 input_data_ranges 数组。
+            data_ranges.append(_tensor_list_data_ranges(item, count))
         else:
             shapes_parts.append(_format_single_tensor_shape(shape))
             dtypes_parts.append(f"'{dtype_ttk}'")

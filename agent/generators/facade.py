@@ -124,8 +124,12 @@ class TestCaseGenerator:
         seed: int | None = DEFAULT_SEED,
         combination_strategy: str = "constructive",
         pict_enabled: bool = True,
+        row_completion_mode: str = "off",
+        row_completion_target_columns=None,
         dim_axes_config_path: str | None = None,
         dim_axes_scene: str | None = None,
+        dim_axes_enabled: bool = True,
+        atk_coverage_enabled: bool = False,
     ) -> None:
         if not isinstance(json_constraints, dict):
             raise TypeError(
@@ -137,8 +141,12 @@ class TestCaseGenerator:
         self._seed = seed
         self._combination_strategy = combination_strategy
         self._pict_enabled = pict_enabled
+        self._row_completion_mode = row_completion_mode
+        self._row_completion_target_columns = row_completion_target_columns
         self._dim_axes_config_path = dim_axes_config_path
         self._dim_axes_scene = dim_axes_scene
+        self._dim_axes_enabled = dim_axes_enabled
+        self._atk_coverage_enabled = atk_coverage_enabled
         logger.debug(
             "TestCaseGenerator: operator=%s count_default=%d seed=%s platforms=%d",
             self._operator_name, DEFAULT_COUNT, seed, len(self._supported_platforms),
@@ -207,9 +215,13 @@ class TestCaseGenerator:
                     jsonl_save_path=jsonl_save_path,
                     combination_strategy=self._combination_strategy,
                     pict_enabled=self._pict_enabled,
+            row_completion_mode=self._row_completion_mode,
+            row_completion_target_columns=self._row_completion_target_columns,
                     dim_axes_config_path=self._dim_axes_config_path,
                     dim_axes_scene=self._dim_axes_scene,
+                    dim_axes_enabled=self._dim_axes_enabled,
                     seed=self._seed if self._seed is not None else 42,
+                    atk_coverage_enabled=self._atk_coverage_enabled,
                 )
             except Exception as gen_err:
                 platform_logger.exception(

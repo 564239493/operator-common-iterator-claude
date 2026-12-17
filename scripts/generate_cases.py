@@ -877,7 +877,9 @@ def generate_hs_scenario_outputs(
                 continue
             scenario_constraints = pin_scenario_constraints(constraints, scenario)
             scenario_generator = TestCaseGenerator(
-                scenario_constraints, seed=seed + scenario_index
+                scenario_constraints, seed=seed + scenario_index,
+                row_completion_mode=getattr(args, "row_completion", "off"),
+                row_completion_target_columns=_row_completion_targets(args),
             )
             scenario_root = jsonl_save_path / sanitized / scenario.name
             generated = scenario_generator.generate_for_platform(
@@ -1039,6 +1041,17 @@ def _main() -> int:
         help="参数组合生成策略：constructive（默认，从合法簇元组出发填充）/ backtrack（旧回溯行为）",
     )
     parser.add_argument(
+        "--row-completion-target-columns",
+        default=None,
+        help="逗号分隔的目标列（如 x_dtype）；缺省按约束分支自动推导",
+    )
+    parser.add_argument(
+        "--row-completion",
+        choices=["off", "dry", "apply"],
+        default="apply",
+        help="稀有行就地成套化：默认 apply（写回）；dry 只统计；off 关闭",
+    )
+    parser.add_argument(
         "--disable-pict",
         action="store_true",
         help="跳过真实 PICT，直接用 in_process 生成（用于单独度量 in_process 路径）")
@@ -1185,6 +1198,8 @@ def _main() -> int:
         seed=args.seed,
         combination_strategy=getattr(args, "combination_strategy", "constructive"),
         pict_enabled=not getattr(args, "disable_pict", False),
+        row_completion_mode=getattr(args, "row_completion", "off"),
+        row_completion_target_columns=_row_completion_targets(args),
     )
     output_dir = output_path.parent
     generation_status_path = output_dir / "generation_status.json"
@@ -1193,25 +1208,33 @@ def _main() -> int:
     # per selected scene; --case-count is split across them per platform). Fail-closed
     # when a dim_axes operator is in an enabled scene-scoped run but the selection
     # names none of its scenes — never silently fall back to legacy shapes.
-    try:
-        dim_axes_scenes, dim_axes_reason = _resolve_dim_axes_scenes(
-            output_dir,
-            str(constraints.get("operator_name", "")),
-            args.dim_axes_config,
-        )
-    except Exception as dim_axes_exc:
-        if args.test_framework == "ttk":
+    # dim_axes 是 TTK 专属流程；ATK 不解析也不加载 dim_axes，走文档驱动 legacy shape。
+    dim_axes_enabled = args.test_framework == "ttk"
+    if dim_axes_enabled:
+        try:
+            dim_axes_scenes, dim_axes_reason = _resolve_dim_axes_scenes(
+                output_dir,
+                str(constraints.get("operator_name", "")),
+                args.dim_axes_config,
+            )
+        except Exception as dim_axes_exc:
             _atomic_write_json(generation_status_path, {
                 "state": "failed",
                 "code": "DIM_AXES_SCENE_UNRESOLVED",
                 "message": str(dim_axes_exc),
             })
-        logger.error("dim_axes scene resolution failed: %s", dim_axes_exc)
-        raise
-    logger.info(
-        "dim_axes scenes resolved from run_state.scene.selection: scenes=%s reason=%s",
-        dim_axes_scenes, dim_axes_reason,
-    )
+            logger.error("dim_axes scene resolution failed: %s", dim_axes_exc)
+            raise
+        logger.info(
+            "dim_axes scenes resolved from run_state.scene.selection: scenes=%s reason=%s",
+            dim_axes_scenes, dim_axes_reason,
+        )
+    else:
+        dim_axes_scenes, dim_axes_reason = [], "dim_axes_disabled_non_ttk"
+        logger.info(
+            "dim_axes disabled for test_framework=%s; using legacy shapes",
+            args.test_framework,
+        )
     if dim_axes_scenes:
         scene_generators = [
             (
@@ -1221,6 +1244,9 @@ def _main() -> int:
                     seed=args.seed,
                     dim_axes_config_path=args.dim_axes_config,
                     dim_axes_scene=scene,
+                    row_completion_mode=getattr(args, "row_completion", "off"),
+                    row_completion_target_columns=_row_completion_targets(args),
+                    dim_axes_enabled=dim_axes_enabled,
                 ),
             )
             for scene in dim_axes_scenes
@@ -1233,6 +1259,9 @@ def _main() -> int:
                 seed=args.seed,
                 dim_axes_config_path=args.dim_axes_config,
                 dim_axes_scene=None,
+                dim_axes_enabled=dim_axes_enabled,
+                row_completion_mode=getattr(args, "row_completion", "off"),
+                row_completion_target_columns=_row_completion_targets(args),
             ),
         )]
     generator = scene_generators[0][1]
@@ -1864,8 +1893,14 @@ def _main() -> int:
         ttk_output = output_dir / "cases_ttk.csv"
         tensor_order = _ordered_input_tensor_names(constraints)
         ttk_temporary = ttk_output.with_name(f".{ttk_output.name}.tmp")
+        attr_axes = _dim_axes_attr_axes(
+            str(constraints.get("operator_name", "")),
+            dim_axes_scenes,
+            args.dim_axes_config,
+        )
         conversion = convert_file(
             cases_json_path, ttk_temporary, selected_platform, tensor_order,
+            attr_axes=attr_axes,
         )
         conversion_failures = [
             entry for entry in conversion["audit"] if entry["issues"]
@@ -2040,6 +2075,18 @@ def _record_generation_failure(argv: list[str], exc: BaseException) -> None:
         })
     except OSError:
         logger.exception("failed to persist generation failure status: %s", status_path)
+
+
+def _row_completion_targets(args) -> list[str] | None:
+    """解析 --row-completion-target-columns。
+
+    :param args: 命令行参数
+    :return: 目标列列表；未指定时 None（由约束分支自动推导）
+    """
+    raw = getattr(args, "row_completion_target_columns", None)
+    if not raw:
+        return None
+    return [item.strip() for item in str(raw).split(",") if item.strip()]
 
 
 def main() -> int:

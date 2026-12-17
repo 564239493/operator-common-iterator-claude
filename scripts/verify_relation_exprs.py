@@ -47,7 +47,7 @@ from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.operator_param_combine.combination_result_generator.constraint.whitelist import ALLOWED_CALLABLES
 
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
-from agent.generators.data_definition.constants import DataMatchMap
+from agent.generators.data_definition.constants import DataMatchMap, GlobalConfig
 from agent.generators.param_constraint_solve.expression_preprocess_utils import (
     ASTtoZ3Converter,
 )
@@ -186,6 +186,12 @@ def _expr_param_names(expr: str, param_names=None) -> set[str]:
 
 def _declare_params(builder: Z3ConstraintBuilder, names, cards: dict) -> dict:
     """按参数卡声明 Z3 变量；返回 {name: {"type_hint", "dtype"}} 供报告记录。"""
+    # 独立取证进程不像生成入口（operator_handle_main.py）那样在求解前动态注入
+    # dim_axes 开关；本脚本没有 dim_axes 场景，按 False 初始化，避免 TensorVar
+    # 构造读取 GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT 时抛 AttributeError，
+    # 导致所有 tensor 变量声明失败、约束全部被判 unconvertible。
+    if not hasattr(GlobalConfig, "DIM_AXES_ELEMENT_LIMIT_EXEMPT"):
+        GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
     declared: dict[str, dict] = {}
     for name in sorted(names):
         attributes = cards.get(name)

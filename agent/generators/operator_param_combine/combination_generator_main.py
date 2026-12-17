@@ -9,6 +9,8 @@ from typing import List, Dict, Any
 from typing import TYPE_CHECKING
 
 from agent.generators.operator_param_combine.combination_result_generator.generator import PICTGenerator
+from agent.generators.operator_param_combine.combination_result_generator.generator.row_completion import (
+    complete_rows as complete_combination_rows, completion_diagnosis)
 
 if TYPE_CHECKING:
     from agent.generators import OperatorRule
@@ -39,13 +41,27 @@ class PairwiseParamCombinationGenerator:
                  constructive_retry_limit: int = 12,
                  cluster_sample_k: int = 48,
                  pict_enabled: bool = True,
-                 dim_axes_profile=None, dim_axes_scene=None):
+                 row_completion_enabled: bool = False,
+                 row_completion_dry_run: bool = True,
+                 row_completion_row_budget_ms: float = 500.0,
+                 row_completion_total_budget_s: float = 20.0,
+                 row_completion_max_nodes: int = 20000,
+                 row_completion_target_columns=None,
+                 row_completion_max_target_columns: int = 1,
+                 dim_axes_profile=None, dim_axes_scene=None, atk_coverage_sampler=None):
         """
         :param combination_strategy: 候选生成策略：constructive（默认，从合法簇元组出发填充）
             或 backtrack（旧行为，逐属性回溯）；无大析取时自动退回 backtrack。
         :param constructive_retry_limit: 构造式生成整行重试上限
         :param cluster_sample_k: 构造式生成每行抽样簇元组个数
         :param pict_enabled: 是否尝试真实 PICT（False 时直接走 in_process）
+        :param row_completion_enabled: 是否对「带稀有取值的组合行」做就地成套化（默认关闭）
+        :param row_completion_dry_run: True 时只统计不改行（默认 True，可先观测再落地）
+        :param row_completion_row_budget_ms: 单行搜索时间预算（毫秒）
+        :param row_completion_total_budget_s: 整体时间预算（秒）
+        :param row_completion_max_nodes: 单行搜索节点上限
+        :param row_completion_target_columns: 显式指定要锁定的目标列；None 时按分支覆盖度自动推导
+        :param row_completion_max_target_columns: 自动推导时取前几列
         """
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
@@ -53,10 +69,21 @@ class PairwiseParamCombinationGenerator:
         self.constructive_retry_limit = constructive_retry_limit
         self.cluster_sample_k = cluster_sample_k
         self.pict_enabled = pict_enabled
+        self.row_completion_enabled = row_completion_enabled
+        self.row_completion_dry_run = row_completion_dry_run
+        self.row_completion_row_budget_ms = row_completion_row_budget_ms
+        self.row_completion_total_budget_s = row_completion_total_budget_s
+        self.row_completion_max_nodes = row_completion_max_nodes
+        self.row_completion_target_columns = row_completion_target_columns
+        self.row_completion_max_target_columns = row_completion_max_target_columns
         self.generated_combinations: List[OperatorParameterCombination] | None = None
         self.combination_data_save_path = combination_data_save_path
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        self.atk_coverage_sampler = atk_coverage_sampler
+        # ATK 覆盖规则 12 的固定取值，由 CombinationInputGenerate 写入，
+        # 后续透传给 CaseGenerate 注入 InputCaseConfig。
+        self.atk_coverage_fixed_values: dict = {}
 
     @staticmethod
     def load_config(combination_input_data: Dict) -> GeneratorConfig:
@@ -94,8 +121,11 @@ class PairwiseParamCombinationGenerator:
                 combination_input_generator = CombinationInputGenerate(
                     operator_rule_data=self.operator_rule_data,
                     dim_axes_profile=self.dim_axes_profile,
-                    dim_axes_scene=self.dim_axes_scene)
+                    dim_axes_scene=self.dim_axes_scene,
+                    atk_coverage_sampler=self.atk_coverage_sampler)
                 combination_input_data = combination_input_generator.generate_combination_input_data()
+                # 回收 ATK 覆盖规则固定取值，供 CaseGenerate 注入
+                self.atk_coverage_fixed_values = combination_input_generator.atk_coverage_fixed_values
                 param_domain_data_save_path = os.path.join(self.combination_data_save_path,
                                                            f"{self.operator_rule_data.operator_name}_domain_data.json")
                 with open(param_domain_data_save_path, "w", encoding="utf-8") as f:
@@ -153,6 +183,8 @@ class PairwiseParamCombinationGenerator:
                 )
                 combination_data_result = gen.generate()
 
+            combination_data_result = self.apply_row_completion(combination_data_result, combination_input_data)
+
             if self.combination_data_save_path is not None:
                 combination_data_save_path = os.path.join(self.combination_data_save_path,
                                                           f"{self.operator_rule_data.operator_name}_combination_data.json")
@@ -190,16 +222,66 @@ class PairwiseParamCombinationGenerator:
             "pict_failure_category": getattr(result, "pict_failure_category", ""),
             # 组合期未保证的约束（交 Z3）+ 引擎选择依据，避免「静默豁免」与「黑箱回退」
             "combination_unenforced": [
-                {"expr": expr, "reason": reason}
+                {"expr": expr, "reason": reason, "enforced_by": "z3"}
                 for expr, reason in (getattr(result, "combination_unenforced", ()) or ())
             ],
             "engine_decision": dict(getattr(result, "engine_decision", {}) or {}),
+        "row_completion": dict(getattr(result, "row_completion", {}) or {}),
             "cases": cases,
         }
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, ensure_ascii=False, default=str)
         logger.debug(
             f"Saved '{len(cases)}' case(s) to '{output_path}', pair case num : '{result.suite.size()}', coverage rate : '{result.coverage_rate}'")
+
+    def apply_row_completion(self, combination_data: GenerationResult,
+                             combination_input_data: Dict[str, Any]) -> GenerationResult:
+        """对带稀有取值的组合行做就地成套化（默认关闭；dry-run 只统计）。
+
+        背景与方法见 docs/Z3布尔合取守卫提升缺陷-修复方案.md §10.11 / §10.14。
+        :param combination_data: 组合结果
+        :param combination_input_data: 组合输入（含 constraints 与 parameters 域）
+        :return: 可能被就地修改的组合结果（同时把统计写进 engine_decision 之外的字段）
+        """
+        if not self.row_completion_enabled:
+            return combination_data
+        try:
+            rows = [test_case.values for test_case in combination_data.suite]
+            expressions = [item for item in (combination_input_data.get("constraints") or [])
+                           if isinstance(item, str)]
+            param_names = list((combination_input_data.get("parameters") or {}).keys())
+            domains = combination_input_data.get("parameters") or {}
+            report = complete_combination_rows(
+                rows, expressions, param_names, domains,
+                row_budget_ms=self.row_completion_row_budget_ms,
+                total_budget_s=self.row_completion_total_budget_s,
+                max_nodes=self.row_completion_max_nodes,
+                dry_run=self.row_completion_dry_run,
+                target_columns=self.row_completion_target_columns,
+                max_target_columns=self.row_completion_max_target_columns)
+            if not self.row_completion_dry_run:
+                # complete_rows 返回的是新行字典，需写回对应的 TestCase 对象
+                for index, test_case in enumerate(combination_data.suite):
+                    test_case.values = rows[index]
+            combination_data.row_completion = report.stats()
+            stats = combination_data.row_completion
+            logger.info(
+                "[row-completion] operator '%s': rows %s, targets %s, targeted %s, "
+                "completed %s (changed cols avg %s / max %s), not_fixed %s, budget %s, "
+                "dry_run=%s, %s ms",
+                self.operator_rule_data.operator_name, report.rows_total, report.target_columns,
+                report.rows_targeted, report.completed, stats.get("changed_columns_avg"),
+                stats.get("changed_columns_max"), report.not_fixed, report.budget,
+                report.dry_run, report.elapsed_ms)
+            diagnosis = completion_diagnosis(report, self.operator_rule_data.operator_name)
+            if diagnosis:
+                logger.warning(diagnosis)
+        except Exception as error:
+            # 成套化是增益能力：任何异常都不得阻塞组合生成（fail-open）
+            logger.error(
+                "[row-completion] failed, operator '%s', err : '%s'",
+                self.operator_rule_data.operator_name, str(error))
+        return combination_data
 
     def transformer_to_combination_property(self, combination_data: GenerationResult):
         """

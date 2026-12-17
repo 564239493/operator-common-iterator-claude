@@ -14,7 +14,7 @@ from z3 import FPSort
 
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.logger_util import LazyLogger
-from agent.generators.data_definition.constants import DataMatchMap, ParamModelConfig
+from agent.generators.data_definition.constants import DataMatchMap, GlobalConfig, ParamModelConfig
 
 logger = LazyLogger()
 
@@ -726,7 +726,8 @@ class TensorVar(BaseVar):
         prod_func_name = f"__prod_shape_{self.name}_{_next_prod_fn_id()}"
         SeqIntSort = z3.SeqSort(z3.IntSort())
         ProdShape = _get_or_register_prod_shape(prod_func_name, SeqIntSort)
-        self.solver.add(ProdShape(self.shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
+        if not GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+            self.solver.add(ProdShape(self.shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
 
         # 3. 添加约束
         self._add_dtype_constraints(allowed_dtypes)
@@ -815,8 +816,26 @@ class TensorVar(BaseVar):
             else:
                 resolved_range = BaseVar._resolve_range_from_set_fast(py_vals, self._range_spec)
             dtype_str = result.get("dtype") if "dtype" in result else self._dtype_arg
-            resolved_range = DataHandleUtil.range_value_post_processing(dtype_str, resolved_range)
+            try:
+                resolved_range = DataHandleUtil.range_value_post_processing(
+                    dtype_str, resolved_range)
+            except (TypeError, ValueError, OverflowError) as e:
+                # range 可能是 [None] / NaN / inf / 嵌套列表 / 非数值，无法按 dtype
+                # 收窄；保留原值而不是中断整轮生成。
+                logger.warning(
+                    f"Skip range_value post-processing for {self.name}: {e}")
             result["range_values"] = resolved_range
+        elif self._range_spec is not None:
+            # range 未被约束引用：Z3 不回解 range 数组，但 dtype 可能已被冲突消解
+            # 改写（int32 -> int4）。按最终 dtype 对采样期 range_spec 再收窄，
+            # 让上层回写循环能拿到一个 dtype 合法的 range_values。
+            dtype_str = result.get("dtype") if "dtype" in result else self._dtype_arg
+            try:
+                result["range_values"] = DataHandleUtil.range_value_post_processing(
+                    dtype_str, self._range_spec)
+            except (TypeError, ValueError, OverflowError) as e:
+                logger.warning(
+                    f"Skip range_value post-processing for {self.name}: {e}")
         result["is_present"] = z3.is_true(model.eval(self.is_present)) if self.is_present.decl() in decls else True
         return result
 
@@ -865,10 +884,11 @@ class TensorListVar(BaseVar):
         prod_func_name = f"__prod_shape_{self.name}_{_next_prod_fn_id()}"
         SeqIntSort = z3.SeqSort(z3.IntSort())
         ProdShape = _get_or_register_prod_shape(prod_func_name, SeqIntSort)
-        self.solver.add(ProdShape(self.elem_shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
-        # tensorList 总量 = 单张乘积 × 张数
-        self.solver.add(
-            ProdShape(self.elem_shape) * self.length < ParamModelConfig.TENSOR_LIST_TOTAL_ELEMENT_LIMIT)
+        if not GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+            self.solver.add(ProdShape(self.elem_shape) < ParamModelConfig.TENSOR_TENSOR_ELEMENT_LIMIT)
+            # tensorList 总量 = 单张乘积 × 张数
+            self.solver.add(
+                ProdShape(self.elem_shape) * self.length < ParamModelConfig.TENSOR_LIST_TOTAL_ELEMENT_LIMIT)
 
         self._add_dtype_constraints(dtype, allowed_dtypes)
         self._add_format_constraints(allowed_formats)
@@ -943,8 +963,23 @@ class TensorListVar(BaseVar):
             else:
                 resolved_range = BaseVar._resolve_range_from_set_fast(py_vals, self._range_spec)
             dtype_str = result.get("dtype") if "dtype" in result else self._dtype_arg
-            resolved_range = DataHandleUtil.range_value_post_processing(dtype_str, resolved_range)
+            try:
+                resolved_range = DataHandleUtil.range_value_post_processing(
+                    dtype_str, resolved_range)
+            except (TypeError, ValueError, OverflowError) as e:
+                logger.warning(
+                    f"Skip range_value post-processing for {self.name}: {e}")
             result['range_values'] = resolved_range
+        elif self._range_spec is not None:
+            # 与 TensorVar 一致：range 未被约束引用时，dtype 可能已被冲突消解
+            # 改写；按最终 dtype 对采样期 range_spec 再收窄。
+            dtype_str = result.get("dtype") if "dtype" in result else self._dtype_arg
+            try:
+                result['range_values'] = DataHandleUtil.range_value_post_processing(
+                    dtype_str, self._range_spec)
+            except (TypeError, ValueError, OverflowError) as e:
+                logger.warning(
+                    f"Skip range_value post-processing for {self.name}: {e}")
         result["is_present"] = z3.is_true(model.eval(self.is_present)) if self.is_present.decl() in decls else True
         return result
 
@@ -1028,14 +1063,24 @@ class ListVar(BaseVar):
         # 全元素同值时无需逐元素清单，退回统一区间/单值，避免无意义的膨胀。
         if self._range_constraint_used and len(set(values)) > 1:
             logger.debug("******************************* range_constraint_used is true **************************")
-            resolved_range = DataHandleUtil.range_value_post_processing(self.dtype_arg,
-                                                                        values)
+            try:
+                resolved_range = DataHandleUtil.range_value_post_processing(
+                    self.dtype_arg, values)
+            except (TypeError, ValueError, OverflowError) as e:
+                logger.warning(
+                    f"Skip range_value post-processing for {self.name}: {e}")
+                resolved_range = values
         else:
             py_vals = set(values)
             # 快速解析 Range, 避免多次调用solver.check(),加快效率
             resolved_range = BaseVar._resolve_range_from_set_fast(py_vals, self._range_spec)
 
-            resolved_range = DataHandleUtil.range_value_post_processing(self.dtype_arg, resolved_range)
+            try:
+                resolved_range = DataHandleUtil.range_value_post_processing(
+                    self.dtype_arg, resolved_range)
+            except (TypeError, ValueError, OverflowError) as e:
+                logger.warning(
+                    f"Skip range_value post-processing for {self.name}: {e}")
             # 智能解析 Range
             # resolved_range = BaseVar._resolve_range_from_set(values, self._range_spec)
         result["range_values"] = resolved_range
@@ -1077,7 +1122,12 @@ class ScalarVar(BaseVar):
         # 使用快速解析逻辑，避免多次调用solver.check()
         resolved_range = BaseVar._resolve_range_fast(py_val, self._range_spec)
         dtype_str = result.get("dtype") if "dtype" in result else self._dtype_arg
-        resolved_range = DataHandleUtil.range_value_post_processing(dtype_str, resolved_range)
+        try:
+            resolved_range = DataHandleUtil.range_value_post_processing(
+                dtype_str, resolved_range)
+        except (TypeError, ValueError, OverflowError) as e:
+            logger.warning(
+                f"Skip range_value post-processing for {self.name}: {e}")
         # 智能解析range
         # resolved_range = self._resolve_range_smartly(
         #     self.solver,

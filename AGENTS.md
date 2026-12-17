@@ -39,13 +39,15 @@ opencode 是顶层运行时；Python 只承担确定性业务（校验、用例�
 > EXTRACT 前强制场景收集（**设备优先三段式，唯一路径**）：场景信息来自
 > `--scenes "<场景描述>"` 预填文本或交互输入。固定顺序：① 先从文档"产品支持情况"
 > **支持（√）的设备中让用户选择设备类型**（硬性必要项；`--scenes` 也只先做设备
-> 对齐）；② 设备确定后确定**该设备下**的量化场景并让用户选择——**算子命中
-> `dim_axes.json` 时直接取其 profile 的 `scenes` 让用户选择（**可多选**）**（生成阶段据此
-> 解析，不引入额外场景参数；多选时 case-count 每平台总数按场景数均分；命中但所选不在
-> profile 场景内会 fail-closed）；渲染 directive 时自动把场景 `layout_param`（如 inputLayout）
-> 收窄为场景 `layouts` 清单，约束格式取值只来自 dim_axes 场景、不再取文档更大枚举
-> （组合格式 `A_B`=输入 A/输出 B，见 `platform_dtype` §format）；未命中才读文档
-> 识别——场景=具体
+> 对齐）；② 设备确定后确定**该设备下**的量化场景并让用户选择——**dim_axes 为 TTK
+> 专属流程**：仅当 `test_framework=ttk` 时，**算子命中 `dim_axes.json` 就直接取其
+> profile 的 `scenes` 让用户选择（可多选）**（生成阶段据此解析，不引入额外场景参数；
+> 多选时 case-count 每平台总数按场景数均分；命中但所选不在 profile 场景内会
+> fail-closed）；渲染 directive 时自动把场景 `layout_param`（如 inputLayout）收窄为
+> 场景 `layouts` 清单，约束格式取值只来自 dim_axes 场景、不再取文档更大枚举
+> （组合格式 `A_B`=输入 A/输出 B，见 `platform_dtype` §format）。**ATK 不走 dim_axes
+> 逻辑**（不运行 `validate_dim_axes --list-scenes`、不按 dim_axes 生成 shape/场景、
+> 不执行 dim_axes 的 FA 用例体检），直接按下文读文档识别——场景=具体
 > 量化模板（非量化/伪量化/全量化-A8W8/K-C量化（A4W4）…，分类词不算场景；其它设备
 > 专属场景不得出现；该设备无任何量化场景→无场景维度，落盘 `null`，不得用"非量化"
 > 代替）；③ 可选参数取值（等值→fix、枚举→expand、大白话闭区间→展开整数序列）。
@@ -60,8 +62,8 @@ opencode 是顶层运行时；Python 只承担确定性业务（校验、用例�
 > 同样强制：认领前先在批次级确认**设备**（`servers.json` 与批次文档设备并集 + 逐文档
 > 支持矩阵），再由 `scripts/batch_scene.py resolve` 校验并提示不支持/未列出的文档；
 > 明确不支持/未列出的文档提示用户后跳过或继续。确认后的设备随 claim 以 `--scenes`
-> 传入每个单算子 run，**每个 run 再确定该设备下的量化场景（命中 `dim_axes.json` 取其
-> `scenes` 多选，否则按文档识别）并征询用户**
+> 传入每个单算子 run，**每个 run 再确定该设备下的量化场景（TTK 命中 `dim_axes.json`
+> 取其 `scenes` 多选；ATK 及未命中一律按文档识别）并征询用户**
 > （批次原文已含唯一匹配场景时只回显确认）。legacy 全量场景扫描管线（scene-scanner
 > Agent + `scan-scenes` Skill + `check_scene_conflicts.py`）**已下线删除，禁止调用**
 > （原实现仅存 git 历史）。
@@ -172,6 +174,7 @@ opencode  # 启动 opencode
 | 约束语义检查（每个新版本） | `constraint-checker` | `check-constraints` | `constraint_check.json` + `relation_examples.json`（脚本产，仅 aclnn） |
 | 约束精准修复（检查发现问题） | `constraint-repairer` | `repair-constraints` | 修改当前 `constraints.json` |
 | 用例生成 | `case-generator` | `generate-cases` | `cases.json` + `generation_summary.json` |
+| FA 用例体检结论判读（GENERATE 后、EXECUTE 前；仅 TTK 且 dim_axes 命中 FA 融合算子） | `fa-case-reviewer` | `review-fa-case-coverage` | `fa_case_review/fa_case_review_decision.json` |
 | 用例执行 | `case-executor` | `execute-cases` | `execution_result.json` + `cases_executor.py` + `cases_expanded.json` |
 | 根因诊断 | `failure-analyst` | `diagnose-failure` | `analysis.json` |
 | 提示词优化（仅离线沉淀） | `prompt-optimizer` | `optimize-prompt` | `prompt_update_proposal.json` |
@@ -181,12 +184,13 @@ opencode  # 启动 opencode
 
 ### opencode 编排层（.opencode/）
 
-- `.opencode/agents/*.md` — 13 个专职子智能体定义（WHO：角色身份、权限白名单、
-  返回契约；流程细节一律在各阶段技能，不重复抄写）
+- `.opencode/agents/*.md` — 专职子智能体定义（WHO：角色身份、权限白名单、
+  返回契约；流程细节一律在各阶段技能，不重复抄写）。除迭代主链子智能体外，另含
+  `fa-case-reviewer`（FA 用例体检判读）
 - `.opencode/skills/<name>/SKILL.md` — 流程与知识技能（HOW：可执行规则、输入清单、
-  校验命令）。手写流程技能 18 个（`iterate-operator`、`iterate-directory`、各阶段技能；
-  其中 `atc-cpu-golden-derivation` 已废弃留档——CPU golden 已在生成时 mock 化，见
-  WORKFLOW.md）
+  校验命令）。手写流程技能含 `iterate-operator`、`iterate-directory`、各阶段技能、
+  `review-fa-case-coverage`（其中 `atc-cpu-golden-derivation` 已废弃留档——CPU golden
+  已在生成时 mock 化，见 WORKFLOW.md）
   + `build_knowledge_skills.py` 生成的知识技能 43 个（`aclnn-*` / `torch-npu-*`，生成物禁止手改）
 - `.opencode/commands/*.md` — 斜杠命令（`/iterate-operator`、`/iterate-directory`、
   `/show-workforce`；前两个是薄壳，正文引导加载同名技能）

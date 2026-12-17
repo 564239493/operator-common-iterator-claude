@@ -128,8 +128,9 @@ EXECUTE 阶段走 4 步融合流程（fusion 走 `_SPECIAL_TEMPLATES` 专属 `.t
    AskUserQuestion 让用户选择（可多选；文档仅 1 个支持设备时回显确认）。**设备未
    选定前不得读取/展示量化场景、不得写 selection.json、不得渲染 directive、不得
    推进 EXTRACT**。与 `servers.json` platforms 并集比对，无执行机仅警示不阻断。
-2. **量化场景（设备确定后）**：先判断算子是否命中 `dim_axes.json`——运行
-   `python scripts/validate_dim_axes.py --operator <算子名> --list-scenes`；`profile`
+2. **量化场景（设备确定后）**：**dim_axes 为 TTK 专属流程**——仅当
+   `test_framework=ttk` 时才判断算子是否命中 `dim_axes.json`（运行
+   `python scripts/validate_dim_axes.py --operator <算子名> --list-scenes`）；`profile`
    非空即命中，**候选场景直接取该输出的 `scenes` 清单**，用 AskUserQuestion 让用户选择
    （**支持多选**），选中的场景名写入 `selection.json`/`run_state.scene.selection`，生成
    阶段据此解析，**不接受额外的 `--dim-axes-scene` 参数**（避免两个场景入口冲突）。多场景时
@@ -140,7 +141,8 @@ EXECUTE 阶段走 4 步融合流程（fusion 走 `_SPECIAL_TEMPLATES` 专属 `.t
    `layout_param`（如 `inputLayout`）取值收窄为「该场景 `layouts` 键清单」写入 `param_modes`；
    EXTRACT 据此产出 `allowed_range_value`（`expand`），**不得再从文档取更大格式枚举**。组合格式
    `A_B` 表示输入 A / 输出 B（如 `BSH_BNSD`=输入 BSH/输出 BNSD，见 `platform_dtype` §format）。
-   未命中 profile 时才走文档识别：主协调器重新读文档，按历史三段式的量化模板规则
+   **ATK 不走 dim_axes 逻辑**（不运行 `validate_dim_axes --list-scenes`、不按 dim_axes 生成
+   shape/场景、不执行 dim_axes 的 FA 用例体检），直接读文档识别：主协调器重新读文档，按历史三段式的量化模板规则
    **只识别已选设备下**的场景：场景=具体量化模板（`非量化`/`伪量化`/
    `全量化-A8W8`/`全量化-A4W4`…，按文档原文用词）；"量化模式"等分类词不是
    场景；无设备标注场景合并到该设备；只保留文档给出参数取值约束的场景；过滤
@@ -303,6 +305,27 @@ tensor 由 `csv-plugin` 写入最终 CSV；`ttk_plugin` 仍仅用于 EXECUTE 的
 插件失败即阻断 GENERATE，不进入 EXECUTE。
 完成条件：`cases.json` 非空；TTK 还要求 CSV 与 audit 结构合法。
 失败策略：不让 LLM 手工“补齐”用例，保留 generator_bug 证据。
+
+#### FA 融合算子用例体检（GENERATE → EXECUTE，仅 TTK + dim_axes）
+
+**dim_axes 为 TTK 专属流程**：ATK 不执行本体检。仅当 `test_framework=ttk`、算子命中
+`agent/generators/configs/dim_axes.json` 且属于 FA 融合家族（`fia_family` /
+`qfa_family` / `smla_family`）时，`validate_artifacts.py cases` 通过后、`flow_control.py
+advance` 进入 EXECUTE 前，必须完成一轮用例体检：
+
+1. `python scripts/fa_case_review.py --run-dir <run-dir>`：确定性产出
+   `<iter>/fa_case_review/{raw_cases.xlsx,coverage_report.xlsx,findings.json,summary.md,apply_manifest.json}`，
+   覆盖域取自 dim_axes 选中场景的 `axes.typical/ranges/layouts`。
+2. 调度子代理 `fa-case-reviewer`（技能 `review-fa-case-coverage`）：逐条判读
+   `summary.md` 的「主要缺口 / 风险」是否合理，写 `fa_case_review_decision.json`；
+   **不合理 → skip**。
+3. `python scripts/apply_fa_case_fix.py --run-dir <run-dir>`：`cases` → 写
+   `case_supplement_request.json`；`dim_axes` → 写 `fa_dim_axes_patch.json`。默认不改全局
+   `dim_axes.json`，仅当 `run_state.allow_fa_dim_axes_patch=true` 或用户确认后加
+   `--apply-dim-axes`（落盘前自动备份）。
+
+`decide_GENERATE` 已内置 `fa_case_review` 门禁：FA 算子缺 decision/apply_result 时 HOLD，
+非 FA 或 dim_axes 读取失败时 fail-open 放行。
 
 长时间生成由脱离会话的 `generation_progress.py launch` 启动。主协调器用 Monitor
 执行单条 `generation_progress.py watch --output-dir <iter-absolute> --interval 60`
@@ -488,8 +511,8 @@ python scripts/batch_scene.py --batch-dir <batch-dir> resolve --scenes "<场景�
 `SKIPPED_UNSUPPORTED_DEVICE`）、“仍然全部执行”或“取消批次”。确认后的**设备**写入
 `batch_state.scene`；claim 返回的 `scenes` 为“该文档设备别名 + 用户场景原文”，
 `iterate-directory` 必须透传 `--scenes`。**量化场景在单算子 run 内确定**：
-算子命中 `dim_axes.json` 时取其 `scenes` 多选；否则按文档识别已选设备下的场景并
-让用户选择（SCENE_SCAN 第 2 段）；批次原文已含唯一匹配场景时只回显确认、不重复询问。
+TTK 命中 `dim_axes.json` 时取其 `scenes` 多选；ATK 及未命中一律按文档识别已选设备下的
+场景并让用户选择（SCENE_SCAN 第 2 段）；批次原文已含唯一匹配场景时只回显确认、不重复询问。
 这样批次级只确认一次设备，场景选择始终发生在设备确定之后。
 
 默认 `continue-on-error`：`SUCCESS` 计为成功，`BLOCKED`、`MAX_ITERATIONS`、

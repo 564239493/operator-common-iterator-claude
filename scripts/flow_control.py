@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -269,8 +270,74 @@ def decide_GENERATE(ctx: Ctx) -> dict[str, Any]:
             "cases_valid", cases_ok,
             "validate_cases 通过" if cases_ok else "; ".join(errors[:3])))
     if total_ok and cases_ok:
-        return _decision("TRANSIT", "EXECUTE", conditions)
+        # 3) FA 融合算子（dim_axes 命中）必须先完成用例体检 + 决策落地
+        fa_ok, fa_note = _fa_review_gate(ctx)
+        conditions.append(_cond("fa_case_review", fa_ok, fa_note))
+        if fa_ok:
+            return _decision("TRANSIT", "EXECUTE", conditions)
+        return _hold(conditions, "FA 用例体检未完成（scripts/fa_case_review.py + fa-case-reviewer）")
     return _hold(conditions, "生成完成但产物未就绪或为空")
+
+
+_FA_PROFILE_IDS = {"fia_family", "qfa_family", "smla_family"}
+_FA_NAME_RE = re.compile(r"(attention|flash_?attn|flash_?mla|quant_flash|mla)", re.I)
+
+
+def _fa_review_gate(ctx: Ctx) -> tuple[bool, str]:
+    """dim_axes 命中的 FA 融合算子需先通过用例体检闭环。
+
+    非 FA / 未命中 dim_axes / 显式 bypass → 直接放行。
+    放行条件：fa_case_review/apply_manifest.json 存在且（applies=false，或
+    fa_case_review_decision.json + apply_result.json 均已产出）。
+    dim_axes 读取失败时 fail-open（不阻断），避免门禁把流程卡死。
+    """
+    if ctx.data.get("fa_case_review_bypass") is True:
+        return True, "bypass"
+    if (ctx.test_framework or "").lower() != "ttk":
+        # dim_axes 是 TTK 专属流程；非 TTK（ATK 等）不做 dim_axes FA 用例体检。
+        return True, f"non-ttk ({ctx.test_framework}); dim_axes FA review disabled"
+    names: list[str] = []
+    for rel in ("generation_summary.json", "constraints.json"):
+        data, _ = ctx.read(f"iter_{ctx.iteration:03d}/{rel}")
+        if isinstance(data, dict) and data.get("operator_name"):
+            names.append(str(data["operator_name"]))
+    if not names:
+        return True, "no operator name"
+    try:
+        from agent.generators.operator_param_models.dim_axes import load_dim_axes
+        cfg = load_dim_axes(strict=False)
+    except Exception as exc:  # fail-open：门禁自身异常不阻断
+        return True, f"dim_axes unavailable ({exc})"
+    if cfg is None:
+        return True, "no dim_axes config"
+    profile_id = None
+    is_fa = False
+    for name in names:
+        profile = cfg.resolve_profile(name)
+        if profile is None:
+            continue
+        profile_id = profile.id
+        if profile.id in _FA_PROFILE_IDS or _FA_NAME_RE.search(name) or any(
+                _FA_NAME_RE.search(s) for s in profile.scenes):
+            is_fa = True
+        break
+    if not is_fa:
+        return True, f"non-FA (profile={profile_id})"
+    review_dir = ctx.iter_dir / "fa_case_review"
+    manifest_path = review_dir / "apply_manifest.json"
+    if not manifest_path.is_file():
+        return False, "先运行 scripts/fa_case_review.py"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    if manifest.get("applies") is False:
+        return True, "fa_case_review applies=false"
+    if not (review_dir / "fa_case_review_decision.json").is_file():
+        return False, "等 fa-case-reviewer 产出 fa_case_review_decision.json"
+    if not (review_dir / "apply_result.json").is_file():
+        return False, "等 apply_fa_case_fix.py 产出 apply_result.json"
+    return True, "fa_case_review closed"
 
 
 def decide_EXECUTE(ctx: Ctx) -> dict[str, Any]:

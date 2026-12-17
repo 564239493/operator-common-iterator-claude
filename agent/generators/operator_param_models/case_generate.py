@@ -1,8 +1,5 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/25 15:19
 功能：根据pict组合数据，生成用例数据，输入为pict结果，即operator_name_combinations.tsv文件
 """
 import ast
@@ -29,10 +26,14 @@ logger = LazyLogger()
 
 class CaseGenerate:
     def __init__(self, operator_name, params_role: Dict[str, str], global_role_definitions: Dict = None,
-                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42):
+                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42, atk_coverage_fixed_values=None):
         self.operator_name = operator_name
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        # ATK 覆盖规则 12 的固定取值（param_name → {"range_values":..., "outlier_values":...}），
+        # 由 combination_input_generate.generate_range_value_property 阶段写入，
+        # 在构造 InputCaseConfig 时覆盖原 param_range。
+        self.atk_coverage_fixed_values = atk_coverage_fixed_values or {}
         self.axis_resolver = None
         if dim_axes_profile is not None and dim_axes_scene is not None:
             from agent.generators.operator_param_models.axis_resolver import AxisShapeResolver
@@ -147,6 +148,7 @@ class CaseGenerate:
         case_config.aclnn_name = self.operator_name
         input_case_list = []
         resolver = self.axis_resolver
+        attr_axis_values = {}
         if resolver is not None:
             row_layout = None
             layout_params = resolver.scene.effective_layout_params
@@ -159,8 +161,31 @@ class CaseGenerate:
                     else:
                         parts.append("")
                 row_layout = "_".join(parts) if len(parts) > 1 else parts[0]
-            resolver.begin_case(case_index, row_layout)
+            case_params = {
+                name: getattr(prop, "range_value_profile", None)
+                for name, prop in param_combination.items()
+            }
+            resolver.begin_case(case_index, row_layout, case_params=case_params)
+            # 场景 attr_axes：把算子标量属性的值取自 dim_axes 轴（如
+            # max_seqlen_q=Q_Smax、max_seqlen_kv=KV_Smax），覆盖原型默认 -1。
+            resolved_values = resolver.axis_values
+            for attr_name, axis_name in (getattr(resolver.scene, "attr_axes", None) or {}).items():
+                try:
+                    if axis_name in resolved_values:
+                        attr_axis_values[attr_name] = int(resolved_values[axis_name])
+                    else:
+                        attr_axis_values[attr_name] = int(
+                            resolver.resolve_axis_expression(axis_name))
+                except Exception as exc:
+                    logger.error(
+                        f"Resolve attr_axes failed, attr : '{attr_name}', axis : "
+                        f"'{axis_name}', error : {exc}")
         for param_name, param_attributes in param_combination.items():
+            if param_name in attr_axis_values:
+                param_attributes = param_attributes.model_copy(update={
+                    "range_value_profile": attr_axis_values[param_name],
+                    "is_present": True,
+                })
             if getattr(param_attributes, "is_present", True) is False:
                 logger.debug(
                     f"Skip absent optional param '{param_name}', operator : '{self.operator_name}'")
@@ -255,6 +280,15 @@ class CaseGenerate:
                                                         param_dtype)
                 input_case_config = InputCaseConfig(name=param_name, type=param_type, dtype=param_dtype,
                                                     range_values=param_range, length=param_length)
+            # ATK 覆盖规则 12：浮点 dtype 的 Tensor 参数覆盖为 4 档固定取值
+            if param_name in self.atk_coverage_fixed_values:
+                fixed = self.atk_coverage_fixed_values[param_name]
+                input_case_config.range_values = fixed["range_values"]
+                input_case_config.outlier_values = fixed["outlier_values"]
+                logger.debug(
+                    f"ATK coverage range_distribution injected, operator : '{self.operator_name}', "
+                    f"param : '{param_name}', range_values : '{fixed['range_values']}', "
+                    f"outlier_values : '{fixed['outlier_values']}'")
             input_case_list.append(input_case_config)
         case_config.inputs = input_case_list
         return case_config

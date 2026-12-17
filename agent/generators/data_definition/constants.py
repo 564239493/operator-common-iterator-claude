@@ -34,6 +34,8 @@ class GlobalConfig:
     LENGTH_WITNESS_COMBO_MAX = 2000
     # 组合阶段是否按约束推导未声明列表的长度候选；关闭后这类列表一律不建 length 列。
     LENGTH_DERIVE_ENABLED = True
+    # 由 dim_axes.json 匹配到场景的算子，shape 乘积不再受上限限制；其它算子照常受限。
+    DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
     # 不区分平台时，代码通用平台的关键字
     COMMON_PLATFORM = "common"
 
@@ -188,7 +190,11 @@ class DataMatchMap:
                                      "ACL_FLOAT6_E3M2": "float6_e3m2", "FLOAT6_E2M3": "float6_e2m3",
                                      "ACL_FLOAT6_E2M3": "float6_e2m3", "FLOAT4_E2M1": "float4_e2m1",
                                      "ACL_FLOAT4_E2M1": "float4_e2m1", "FLOAT4_E1M2": "float4_e1m2",
-                                     "ACL_FLOAT4_E1M2": "float4_e1m2"}
+                                     "ACL_FLOAT4_E1M2": "float4_e1m2",
+                                     "float8_e4m3fn": "float8_e4m3fn", "float8_e5m2": "float8_e5m2",
+                                     "float8_e8m0": "float8_e8m0", "hifloat8": "hifloat8",
+                                     "float6_e3m2": "float6_e3m2", "float6_e2m3": "float6_e2m3",
+                                     "float4_e2m1": "float4_e2m1", "float4_e1m2": "float4_e1m2"}
 
     # 在case_config中只生成数据生成方法字段，不生成实际数据时使用，用于适配ATK框架
     ACL_DTYPE_TRANSFER_SCALAR_MAP = {"INT4": "int4", "int4": "int4", "INT8": "int8", "int8": "int8", "int8_t": "int8",
@@ -213,7 +219,11 @@ class DataMatchMap:
                                      "ACL_FLOAT6_E3M2": "float6_e3m2", "FLOAT6_E2M3": "float6_e2m3",
                                      "ACL_FLOAT6_E2M3": "float6_e2m3", "FLOAT4_E2M1": "float4_e2m1",
                                      "ACL_FLOAT4_E2M1": "float4_e2m1", "FLOAT4_E1M2": "float4_e1m2",
-                                     "ACL_FLOAT4_E1M2": "float4_e1m2"}
+                                     "ACL_FLOAT4_E1M2": "float4_e1m2",
+                                     "float8_e4m3fn": "float8_e4m3fn", "float8_e5m2": "float8_e5m2",
+                                     "float8_e8m0": "float8_e8m0", "hifloat8": "hifloat8",
+                                     "float6_e3m2": "float6_e3m2", "float6_e2m3": "float6_e2m3",
+                                     "float4_e2m1": "float4_e2m1", "float4_e1m2": "float4_e1m2"}
 
 
 

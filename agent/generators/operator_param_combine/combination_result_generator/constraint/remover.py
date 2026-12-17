@@ -41,7 +41,6 @@ Responsibility:
 """
 
 import ast
-import copy
 
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.operator_param_combine.combination_result_generator.constraint.dependency import \
@@ -53,20 +52,6 @@ def _params_of(node: ast.AST) -> set[str]:
     analyzer = DependencyAnalyzer()
     deps = analyzer.analyze(node)
     return {d.split(".")[0] for d in deps}
-
-
-class _PresenceMasker(ast.NodeTransformer):
-    """把 `p is None` / `p is not None` 整体换成 True，用于判断测试式里
-    是否还有“非存在性判断”的缺失参数引用（那些引用无法判定真假）。"""
-
-    def visit_Compare(self, node: ast.Compare):
-        if len(node.ops) == 1:
-            op = node.ops[0]
-            comp = node.comparators[0]
-            if isinstance(comp, ast.Constant) and comp.value is None \
-                    and isinstance(op, (ast.Is, ast.IsNot)):
-                return ast.copy_location(ast.Constant(value=True), node)
-        return node
 
 
 class _SubExprRemover(ast.NodeTransformer):
@@ -127,22 +112,76 @@ class _SubExprRemover(ast.NodeTransformer):
         node.values = values
         return node
 
+    def _simplify_static(self, node):
+        """三值化简 + 残差：返回 ``(verdict, residual)``。
+
+        verdict 为 True/False 表示测试式可完全判定；为 None 时 residual
+        是去掉恒真/恒假子式后的剩余测试式。只有存在性比较（按
+        existing_params）与 And/Or/Not 常量折叠能判定，其余节点原样保留。
+
+        保留残差是为了区分“缺失参数只出现在已被短路掉的死分支里”与
+        “缺失参数仍决定结果”：前者不应把整条 IfExp 折成 True（例如
+        `(A) if (p is None and opt is not None) or (p is not None and p.x==1) else B`
+        在 p 存在、opt 缺失时，第一支已恒假，opt 缺失不应丢弃第二支）。
+        """
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            op = node.ops[0]
+            comp = node.comparators[0]
+            if isinstance(comp, ast.Constant) and comp.value is None \
+                    and isinstance(op, (ast.Is, ast.IsNot)):
+                exists = not self._references_missing(node.left)
+                verdict = exists if isinstance(op, ast.IsNot) else not exists
+                return verdict, None
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            return node.value, None
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            verdict, residual = self._simplify_static(node.operand)
+            if verdict is not None:
+                return not verdict, None
+            return None, ast.copy_location(
+                ast.UnaryOp(op=ast.Not(), operand=residual), node)
+        if isinstance(node, ast.BoolOp) \
+                and isinstance(node.op, (ast.And, ast.Or)):
+            is_and = isinstance(node.op, ast.And)
+            residuals = []
+            for value in node.values:
+                verdict, residual = self._simplify_static(value)
+                if is_and:
+                    if verdict is False:
+                        return False, None
+                    if verdict is True:
+                        continue
+                else:
+                    if verdict is True:
+                        return True, None
+                    if verdict is False:
+                        continue
+                residuals.append(residual)
+            if not residuals:
+                return is_and, None
+            if len(residuals) == 1:
+                return None, residuals[0]
+            return None, ast.copy_location(
+                ast.BoolOp(op=node.op, values=residuals), node)
+        return None, node
+
     def visit_IfExp(self, node: ast.IfExp):
         # 旧实现“测试式引用缺失参数就直接返回 body”会取错分支：
         # `A if p is not None else B` 在 p 缺失时应取 B，旧代码取 A，
         # 常把整条约束折成字面量 False（该组合行必然 unsat，整轮 0 用例）。
         # 新规则：
-        # 1) 测试式除存在性判断（is None / is not None）外没有别的缺失参数引用
-        #    → 先按存在性化简，能定成常量就取对应分支；
-        # 2) 测试式还引用了缺失参数的取值（无法判定真假）
-        #    → 整条折成 True（空泛满足，同本模块既有约定）。
-        masked = _PresenceMasker().visit(copy.deepcopy(node.test))
-        if self._references_missing(masked):
+        # 1) 测试式先做三值化简（含 And/Or 短路），能定死就直接取分支；
+        # 2) 只在“剩余测试式”仍引用缺失参数取值时才整条折成 True
+        #    （空泛满足，同本模块既有约定）——死分支里的缺失引用不再误伤；
+        # 3) 无缺失引用 → 保留 IfExp，分支各自化简。
+        verdict, residual = self._simplify_static(node.test)
+        if verdict is True:
+            return self.visit(node.body)
+        if verdict is False:
+            return self.visit(node.orelse)
+        if self._references_missing(residual):
             return ast.copy_location(ast.Constant(value=True), node)
-        test = self.visit(node.test)
-        if isinstance(test, ast.Constant) and isinstance(test.value, bool):
-            return self.visit(node.body if test.value else node.orelse)
-        node.test = test
+        node.test = self.visit(residual)
         node.body = self.visit(node.body)
         node.orelse = self.visit(node.orelse)
         return node

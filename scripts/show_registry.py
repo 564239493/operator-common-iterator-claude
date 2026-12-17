@@ -69,11 +69,12 @@ def main() -> int:
         print(f"  *{name:<28} {clipped(description, 60)}")
 
     print("\nAgents")
-    for path in sorted((ROOT / ".opencode" / "agent").glob("*.md")):
-        meta = frontmatter(path)
-        name = str(meta.get("name") or path.stem)
-        skills = preload_skill(path)
-        print(f"  @{name:<22} skill={skills:<22} {clipped(meta.get('description'), 44)}")
+    for base in (ROOT / ".opencode" / "agent", ROOT / ".opencode" / "agents"):
+        for path in sorted(base.glob("*.md")):
+            meta = frontmatter(path)
+            name = str(meta.get("name") or path.stem)
+            skills = preload_skill(path)
+            print(f"  @{name:<28} skill={skills:<28} {clipped(meta.get('description'), 44)}")
 
     print("\nCommands")
     for path in sorted((ROOT / ".opencode" / "command").glob("*.md")):
@@ -89,6 +90,8 @@ def main() -> int:
     print("       -> mixed failures -> REVIEW | generator_bug/executor_bug -> STOP")
     print("  [终态沉淀可选] prompt-optimizer（root_cause=constraint_extraction 时提案）")
     print("  [EXTRACT 并行可选] source-analyst 源码分析域")
+    print("  [GENERATE→EXECUTE 强制] FA 融合算子(dim_axes 命中) -> scripts/fa_case_review.py"
+          " -> fa-case-reviewer -> apply_fa_case_fix.py")
     print(
         "\nLive views: /show-workforce (registry) | "
         "/iterate-operator (run) | /iterate-directory (batch)"

@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from agent.generators.atk_common_utils.case_config import CaseConfig
 from agent.generators.common_model_definition import InterParamConstraint, OperatorRule
 from agent.generators.common_utils.common_dispatcher import CommonDispatcher
+from agent.generators.common_utils import dtype_trace
 from agent.generators.common_utils.data_handle_utils import DataHandleUtil
 from agent.generators.common_utils.expression_analysis import ExpressionPreprocessor
 from agent.generators.common_utils.logger_util import LazyLogger
@@ -563,8 +564,12 @@ class ParamConstraintUtils(CommonDispatcher):
                  inter_param_constraints: List[InterParamConstraint], operator_rule_data: OperatorRule,
                  param_combinations: Dict[str, ParameterPropertyData] = None,
                  param_domain_data: Dict[str, Any] = None,
-                 is_generate_real_data: bool = False):
+                 is_generate_real_data: bool = False,
+                 dim_axes_scene=None):
         self.inter_param_constraints = inter_param_constraints
+        # dim_axes 场景：其 layout 参数与 shape_key_params 是“布局计划”的驱动属性，
+        # 求解阶段必须与轴计划 shape 一起钉死，不能被 Z3 改写（否则 shape 与属性失配）。
+        self.dim_axes_scene = dim_axes_scene
         # 形如{'x1': {'DType': 'BFLOAT16', 'DataProfile': 'NaN', 'DimCount': '2', 'DimProperty': 'Has_Large_Size',
         # 'DataProfile': 'SubNormal', 'Memory': 'Contiguous'}, 'epsilon': {'Value': '1e-5'},
         # 'additionalOutput': {'Mode': 'True'}}
@@ -1400,6 +1405,52 @@ class ParamConstraintUtils(CommonDispatcher):
             exprs.append(f"len({param_name}.shape) == {len(shape)}")
             for index, value in enumerate(shape):
                 exprs.append(f"{param_name}.shape[{index}] == {int(value)}")
+        exprs.extend(self._build_layout_plan_pin_exprs(builder))
+        return exprs
+
+    def _build_layout_plan_pin_exprs(self, builder: Z3ConstraintBuilder) -> List[str]:
+        """把 dim_axes 布局计划的驱动属性钉死到初值。
+
+        layout 参数（如 layout_q/layout_kv）与 shape_key_params（如 quant_mode）
+        是 shape 的驱动属性：轴计划已经按初值建好 shape，求解阶段若再改写这些
+        属性，就会出现“shape 用 A 布局、属性写 B 布局”的自相矛盾用例（PA 场景
+        block_size/KV_N 错位、MxFP8 descale 被写成 per-tensor 等）。这里像 shape
+        一样把它们作为硬等式断言；与该计划冲突的组合会被判 UNSAT 并在上层换下一
+        个组合，而不是静默改写布局。
+        """
+        scene = getattr(self, "dim_axes_scene", None)
+        if scene is None:
+            return []
+        driver_names: List[str] = []
+        for name in list(scene.effective_layout_params) + list(scene.shape_key_params):
+            if name not in driver_names:
+                driver_names.append(name)
+        for variant in scene.shape_variants:
+            for name in variant.when:
+                if name not in driver_names:
+                    driver_names.append(name)
+        # attr_axes（如 max_seqlen_q=Q_Smax）由轴计划派生，必须钉死，避免被求解器改写。
+        for name in getattr(scene, "attr_axes", None) or {}:
+            if name not in driver_names:
+                driver_names.append(name)
+        # layout_out / layout_q_descale 等也是按布局计划固定的结构性属性，
+        # 一起钉住，避免只钉 q/kv 时输出/descale 的 layout 与 shape 失配。
+        for name in self.case_input_map:
+            if "layout" in str(name).lower() and name not in driver_names:
+                driver_names.append(name)
+        exprs: List[str] = []
+        for name in driver_names:
+            case_input = self.case_input_map.get(name)
+            if case_input is None or name not in builder.var_map:
+                continue
+            value = getattr(case_input, "range_values", None)
+            if isinstance(value, list):
+                if not value:
+                    continue
+                value = value[0]
+            if not isinstance(value, (bool, int, float, str)):
+                continue
+            exprs.append(f"{name}.range_value == {value!r}")
         return exprs
 
     def build_param_format_constraint(self, constraint_exprs: List[str],
@@ -1511,6 +1562,10 @@ class ParamConstraintUtils(CommonDispatcher):
         每个 tensor 只写一条 all(...)、不按维拆开：按维拆开在高维算子上条件数太多，会明显拖慢求解。
         """
         cap = ParamModelConfig.TENSOR_SHAPE_MAX_VALUE
+        if GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+            # dim_axes 命中算子：张量维由场景决定，可合法超过 65535（如 Q_T=B*Q_S）。
+            # 跳过每维 65535 兜底，避免与场景固定维（perm_domain）冲突导致 unsat。
+            return
         constraint_exprs.extend(
             f"all(d <= {cap} for d in {name}.shape)"
             for name, var in builder.var_map.items()
@@ -1956,7 +2011,7 @@ class ParamConstraintUtils(CommonDispatcher):
                     f"Post-check tensor elements skipped (fail-open), param name : '{param_name}', "
                     f"shape : {case_param_shape}, err msg : '{str(e)}'")
                 continue
-            if product > element_limit:
+            if not GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT and product > element_limit:
                 logger.error(
                     f"Post-check tensor elements exceeded limit, operator name : '{self.operator_name}', "
                     f"param name : '{param_name}', shape : {case_param_shape}, "
@@ -2218,6 +2273,9 @@ class ParamConstraintUtils(CommonDispatcher):
                     self.inter_param_constraints, set(self.case_input_map.keys())),
                 param_names=self._expr_param_names,
                 repair=static_prefilter_repair_enabled()).static_exprs
+            dtype_trace.trace("prefilter", logger, case=self.case,
+                              key="case:{}".format(getattr(self.case, "id", "")),
+                              extra="statics_left={}".format(len(all_static)))
 
         if all_static:
             self.choice_no_conflicts_expr_core(builder=builder, param_union_expr=expr_list,
@@ -2278,6 +2336,27 @@ class ParamConstraintUtils(CommonDispatcher):
                         self.case_input_map[param_name].__setattr__(field_name, attr_value)
                 elif param_attr_ori_status and attr_value is not None:
                     self.case_input_map[param_name].__setattr__(field_name, attr_value)
+        # dtype 可能在冲突消解中被改写，而 range_values 未被约束引用时不回写；
+        # 统一按最终 dtype 再裁剪一次（支持标量与 [min,max]）。
+        for _name, _inp in self.case_input_map.items():
+            _rv = getattr(_inp, "range_values", None)
+            _dt = getattr(_inp, "dtype", None)
+            if _rv is None or _dt is None:
+                continue
+            try:
+                _dt_key = DataMatchMap.ACL_DTYPE_TRANSFER_TENSOR_MAP.get(
+                    str(_dt), str(_dt)).lower()
+                _new_rv = DataHandleUtil.range_value_post_processing(_dt_key, _rv)
+            except (TypeError, ValueError, OverflowError) as e:
+                # range 可能是 [None] / NaN / inf / 嵌套列表 / 非数值，无法按 dtype
+                # 收窄；跳过该参数而不是中断整轮生成。
+                logger.warning(
+                    f"[dtype-range-reconcile] skip {self.operator_name}.{_name}: {e}")
+                continue
+            if _new_rv != _rv:
+                logger.warning(f"[dtype-range-reconcile] {self.operator_name}.{_name}: "
+                               f"dtype={_dt_key}, range {_rv} -> {_new_rv}")
+                _inp.range_values = _new_rv
         # reduce 类算子：out 是派生输出，不把 out.shape 当自由变量；按 self/dim/keepDim
         # 确定性派生（keepDim=false 去轴 / true 置 1），并就地归一化 dim（去重 + 负轴转正），
         # 从源头消除 CheckShape（out 轴任意）与 CheckDimValid（重复轴）失败。派生先于下方
@@ -2311,9 +2390,6 @@ class ParamConstraintUtils(CommonDispatcher):
                     f"Post-check relation violated, operator name : "
                     f"'{self.operator_name}', expr : '{relation.expr}', err : '{err}'")
                 return False
-            if ok is None:
-                # 求值失败的约束这条复核没有查到，留一行日志便于事后追查
-                logger.warning(
-                    f"Post-check relation eval skipped (fail-open), operator name : "
-                    f"'{self.operator_name}', expr : '{relation.expr}', err : '{err}'")
+        dtype_trace.trace("z3_done", logger, case=self.case,
+                          key="case:{}".format(getattr(self.case, "id", "")))
         return True

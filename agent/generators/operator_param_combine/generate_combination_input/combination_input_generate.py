@@ -26,6 +26,8 @@ from agent.generators.operator_param_combine.generate_combination_input.combinat
 
 logger = LazyLogger()
 
+_NO_DEFAULT = object()
+
 
 class CombinationInputDataModel(BaseModel):
     dtype: List[str]
@@ -39,7 +41,7 @@ class CombinationInputDataModel(BaseModel):
 
 class CombinationInputGenerate:
     def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, json_save_path: str = None,
-                 dim_axes_profile=None, dim_axes_scene=None):
+                 dim_axes_profile=None, dim_axes_scene=None, atk_coverage_sampler=None):
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
         self.choose_dtype_map_combination = None
@@ -47,6 +49,11 @@ class CombinationInputGenerate:
         self.json_save_path = json_save_path
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        self.atk_coverage_sampler = atk_coverage_sampler
+        # ATK 覆盖规则 12 的固定取值（profile_name → range_values/outlier_values），
+        # 在 generate_range_value_property_by_dtype 阶段写入，
+        # 在 case_generate.py 阶段读取注入 InputCaseConfig。
+        self.atk_coverage_fixed_values: Dict[str, Dict[str, Any]] = {}
         self.constraint_generate = CombinationConstraintGenerate(operator_rule_data)
 
     @staticmethod
@@ -118,6 +125,25 @@ class CombinationInputGenerate:
         """
         logger.debug(f"Start generate parameter length, "
                      f"operator name: '{self.operator_rule_data.operator_name}', param name: '{param_name}'")
+        # ATK 覆盖规则 14：长度域 1..128 均匀划分为 8 个等价类，等权抽样（ATK 流程）
+        if self.atk_coverage_sampler is not None:
+            # 读取算子声明的 array_length 约束区间用于夹取
+            array_length_constraint = None
+            param_attribute = self.get_param_attribute(param_name)
+            if param_attribute is not None:
+                length_value, _ = DataHandleUtil.get_relevant_attribute_value(
+                    param_name, param_attribute.array_length, "array_length")
+                if length_value:
+                    for length in length_value:
+                        if isinstance(length, list) and len(length) >= 2:
+                            array_length_constraint = (length[0], length[1])
+                            break
+            length = self.atk_coverage_sampler.sample_list_length(array_length_constraint)
+            if length is not None:
+                logger.debug(
+                    f"ATK coverage list_length sampled, operator name : '{self.operator_rule_data.operator_name}', "
+                    f"param name : '{param_name}', length : '{length}'")
+                return [length]
         param_attribute = self.get_param_attribute(param_name)
         if param_attribute is None:
             return None
@@ -301,6 +327,14 @@ class CombinationInputGenerate:
         logger.debug(
             f"Start generate parameter shape property, "
             f"operator name : '{self.operator_rule_data.operator_name}', param name : '{param_name}'")
+        # ATK 覆盖规则 5：ndim 按 5/20/20/20/20/1/1/1 权重抽样（ATK 流程，dim_axes 为 None 时生效）
+        if self.atk_coverage_sampler is not None and self.dim_axes_profile is None:
+            ndim = self.atk_coverage_sampler.sample_ndim()
+            if ndim is not None:
+                logger.debug(
+                    f"ATK coverage ndim sampled, operator name : '{self.operator_rule_data.operator_name}', "
+                    f"param name : '{param_name}', ndim : '{ndim}'")
+                return [ndim]
         param_attribute = self.get_param_attribute(param_name)
         if param_attribute is None:
             return None
@@ -476,6 +510,28 @@ class CombinationInputGenerate:
             dtype_list: dtype_list
         Returns: 所有关联的data_profile
         """
+        # ATK 覆盖规则 12：浮点 dtype 的 Tensor 参数按 8/16/24/32 权重抽 4 档之一。
+        # 一条用例（PICT 组合）里同一参数的所有 dtype 共用同一档位，
+        # 避免 fp16 走 uniform_small 而 fp32 走 normal 的不一致。
+        if self.atk_coverage_sampler is not None and data_type in ParamModelConfig.TENSOR_ATK_TYPE:
+            # 检查 dtype_list 是否全部是浮点类型
+            all_float = all(
+                self.atk_coverage_sampler.is_float_dtype(
+                    DataHandleUtil.data_dtype_map(data_type, d))
+                for d in dtype_list if d is not None
+            ) if dtype_list else False
+            if all_float and dtype_list:
+                # 用第一个 dtype 做抽样判定（所有浮点 dtype 共用同一档）
+                first_dtype = DataHandleUtil.data_dtype_map(data_type, dtype_list[0])
+                profile_name, fixed = self.atk_coverage_sampler.sample_range_distribution(first_dtype)
+                if profile_name is not None:
+                    # 记录固定取值，case_generate 阶段读取注入 InputCaseConfig
+                    self.atk_coverage_fixed_values[param_name] = fixed
+                    logger.debug(
+                        f"ATK coverage range_distribution sampled, operator : '{self.operator_rule_data.operator_name}', "
+                        f"param : '{param_name}', profile : '{profile_name}', dtype_list : '{dtype_list}'")
+                    return [profile_name]
+
         total_range_value_data = []
         for dtype_value in dtype_list:
             range_value_profile = self.generate_range_value_property_by_dtype(param_name, data_type=data_type,
@@ -561,6 +617,94 @@ class CombinationInputGenerate:
             f"param name : '{param_name}', is optional : '{is_optional_set}', is present set : '{is_present_set}'")
         return is_present_set
 
+    def _resolve_scalar_default(self, param_name, input_attribute, range_value_profile):
+        """解析可选标量默认值：优先 constraints.default_value 字段，其次 allowed_range 单值回退。"""
+        raw = getattr(input_attribute, "default_value", None)
+        if raw is not None:
+            try:
+                val, _ = DataHandleUtil.get_relevant_attribute_value(param_name, raw, "default_value")
+            except Exception:
+                val = None
+            if not (val is None or val == "" or val == "N/A" or val == [] or val == {}):
+                return val
+        if isinstance(range_value_profile, list) and len(range_value_profile) == 1:
+            only = range_value_profile[0]
+            if only is not None:
+                return only
+        return _NO_DEFAULT
+
+    @staticmethod
+    def _same_scalar(left, right) -> bool:
+        """类型敏感的标量相等（避免 Python ``False == 0`` 把 bool/int 混为一谈）。"""
+        return type(left) is type(right) and left == right
+
+    def _fallback_scalar_default(self, dtype_norm, range_value_profile):
+        """可选标量缺 default_value 时的兜底默认值（保证"不传"也带合法显式值）。
+
+        - 有候选域且 dtype 零值（int→0 / bool→False / float→0.0 / string→""）
+          在域内：取零值；
+        - 有候选域但零值不在域内：取域内第一个标量候选，避免写出非法值；
+        - 无候选域：按 dtype 取零值。
+        """
+        candidates = [
+            value for value in (range_value_profile or [])
+            if not isinstance(value, (list, dict, tuple, set))
+        ]
+        dtype_text = str(dtype_norm or "").lower()
+        if dtype_text in ParamModelConfig.BOOL_DTYPE:
+            zero = False
+        elif dtype_text in ParamModelConfig.INT_DTYPE:
+            zero = 0
+        elif dtype_text in ParamModelConfig.FLOAT_DTYPE:
+            zero = 0.0
+        elif dtype_text in ParamModelConfig.STRING_DTYPE:
+            zero = ""
+        else:
+            zero = 0
+        if not candidates:
+            return zero
+        if any(self._same_scalar(candidate, zero) for candidate in candidates):
+            return zero
+        return candidates[0]
+
+    @staticmethod
+    def _split_composite_layout(layout_key: str, param_count: int) -> List[str]:
+        """按 layout_params 顺序把复合布局键拆成各参数对应的布局段。"""
+        text = str(layout_key)
+        if param_count <= 1:
+            return [text]
+        segments = text.split("_")
+        head = segments[: param_count - 1]
+        tail = "_".join(segments[param_count - 1:])
+        return head + [tail]
+
+    def _narrow_layout_values(self, param_name, layout_param_names, range_value_profile):
+        """按 dim_axes 场景已配置的 layouts 收窄 layout 参数取值域。
+
+        单 layout 参数（layout_param）：layouts 键即该参数取值（如 BSND/TND）。
+        多 layout 参数（layout_params）：layouts 键为按声明顺序拼接的组合键（如
+        TND_PA_BBND），取对应位置分段作为该参数的合法取值；组合级配对合法性由
+        生成组合按场景 layouts 键过滤（见 batch_case_generate）。
+        """
+        layouts = self.dim_axes_scene.layouts
+        count = len(layout_param_names)
+        if count <= 1:
+            valid_values = list(layouts.keys())
+        else:
+            idx = layout_param_names.index(param_name)
+            valid_values = []
+            for layout_key in layouts:
+                segments = self._split_composite_layout(layout_key, count)
+                if idx < len(segments) and segments[idx] not in valid_values:
+                    valid_values.append(segments[idx])
+        raw_values = (
+            range_value_profile
+            if isinstance(range_value_profile, (list, tuple))
+            else ([range_value_profile] if range_value_profile is not None else [])
+        )
+        candidates = [value for value in raw_values if value in valid_values]
+        return candidates or valid_values
+
     def generate_combination_input_data(self):
         """
         获取组合覆盖算法需要输入数据
@@ -583,16 +727,45 @@ class CombinationInputGenerate:
             param_type_dict[param_name] = param_type
             range_value_profile = self.generate_range_value_property(param_name, param_type, param_dtype)
 
-            if (self.dim_axes_scene is not None
-                    and self.dim_axes_scene.layout_param
-                    and param_name == self.dim_axes_scene.layout_param):
-                allowed_layouts = [
-                    value for value in (range_value_profile or [])
-                    if value in self.dim_axes_scene.layouts
-                ]
-                if not allowed_layouts:
-                    allowed_layouts = list(self.dim_axes_scene.layouts.keys())
-                range_value_profile = allowed_layouts
+            if self.dim_axes_scene is not None:
+                layout_param_names = self.dim_axes_scene.effective_layout_params
+                if param_name in layout_param_names:
+                    range_value_profile = self._narrow_layout_values(
+                        param_name, layout_param_names, range_value_profile)
+
+            # 可选标量默认值：即使选择"不传"也强制以默认值写入用例（避免下游把缺席当 None）。
+            is_optional_val, _ = DataHandleUtil.get_relevant_attribute_value(
+                param_name, input_attribute.is_optional, "is_optional")
+            is_scalar_param = param_type not in ParamModelConfig.TENSOR_ATK_TYPE
+            # 单个标量（aclScalar/torch 标量 attr）——不含 aclIntArray/aclScalarList 这类列表。
+            is_single_scalar = param_type in ParamModelConfig.SCALAR_ATK_TYPE
+            dtype_head = param_dtype[0] if isinstance(param_dtype, list) and param_dtype else param_dtype
+            dtype_norm = DataHandleUtil.data_dtype_map(param_type, dtype_head) if dtype_head else None
+            default_value = self._resolve_scalar_default(param_name, input_attribute, range_value_profile)
+            # 非必传的单个标量不能"缺席"：缺 default_value 时补 dtype 零值兜底，
+            # 保证 cases.json 里一定有该标量且带显式值（下游 TTK 调用不接受 None）。
+            if bool(is_optional_val) and is_single_scalar and default_value is _NO_DEFAULT:
+                default_value = self._fallback_scalar_default(dtype_norm, range_value_profile)
+            force_default_present = False
+            if bool(is_optional_val) and is_scalar_param and default_value is not _NO_DEFAULT:
+                # 有显式 allowed_range（enum/range，多取值）→ 把默认值并入原取值域，
+                # 既保证"不传时带默认值"，又保留其它合法取值（如 mask_mode 的 3、
+                # return_softmax_lse 的 True）的覆盖；无显式域（只有默认值）→ 收成默认值。
+                # 同时剔除 None 候选，确保强制 present 时不会生成"present 但值为 None"的行。
+                allowed_vals, _vt = DataHandleUtil.get_relevant_attribute_value(
+                    param_name, input_attribute.allowed_range_value, "allowed_range_value")
+                if allowed_vals and isinstance(range_value_profile, list):
+                    merged = [value for value in range_value_profile if value is not None]
+                    if not any(self._same_scalar(value, default_value) for value in merged):
+                        merged.append(default_value)
+                    range_value_profile = merged or [default_value]
+                else:
+                    range_value_profile = [default_value]
+                force_default_present = True
+            # layout/格式等结构性 string 参数必须始终携带（否则用例缺 layout、shape/约束对不上），
+            # 仅强制 present、不改其取值域。
+            force_structure_present = is_scalar_param and ("layout" in param_name.lower())
+            force_present = force_default_present or force_structure_present
 
             is_range_value_all_none = len(range_value_profile) > 0 and all(x is None for x in range_value_profile)
 
@@ -603,7 +776,7 @@ class CombinationInputGenerate:
                     f"param : '{param_name}', range value only has None")
                 continue
 
-            is_present = self.generate_is_present_property(param_name)
+            is_present = [True] if force_present else self.generate_is_present_property(param_name)
             if is_present is None:
                 continue
             input_data = CombinationInputDataModel(dtype=param_dtype, range_value=range_value_profile,

@@ -100,6 +100,14 @@ reviewed candidates）→ `finalize_value_constraints.py --confirm` 或 `prepare
 3. 至少检查：参数存在性、dtype、format、shape/dimensions、值域、平台、确定性标记、
    跨参数关系、约束条目 `id`（每条存在、全局唯一、`C-<NNN>` 格式、编号连续），
    以及遗漏、错提和无依据新增。
+   **条款级覆盖审计（强制）**：逐个参数表的每个 `<li>`（尤其是「存在性校验」「特性
+   交叉校验」两列）检查是否落库或给出不可形式化理由；不得只核对已抽取的约束。
+   对「当 C 时开启/进入 X」类定义句与后续「X 开启/关闭时…」引用句，核对 X 是否已归一为
+   显式参数条件且各引用处条件一致；若条款代换后成为同义反复，不得当作“无需约束”跳过，
+   必须回溯真正判据并检查关联参数之间是否有交叉约束（典型反例：flash_attn 586 行把
+   `block_table` 非空定义为 PA 开启，620 行“PA 开启时 block_table 必须不为空”被当作
+   恒真丢弃，`layout_kv=PA_*` 与 `block_table` 存在性无任何关联约束）。条款级覆盖
+   结论写入报告 `evidence.clause_coverage`（每条 `<li>` 对应 constraint id 或豁免理由）。
    同时核对每条 `constraints_in_parameters` 条目的 `src_txt_line`：字段存在、升序非空、
    且行号处的文档快照原文与该条目 `src_text` 摘录一致；缺失、行号错位或摘录与原文
    不符都记为 issue（`src_txt_line` 缺失/错位按普通 issue 报告，由 repairer 补正）。
@@ -146,6 +154,10 @@ reviewed candidates）→ `finalize_value_constraints.py --confirm` 或 `prepare
       界与 expr 同源，语义正确不记 issue，**不得因此删除或改写该约束**——它是
       `sum()`/`range(len(p))` 展开窗口的上界来源，删除会使生成期转换失败；
       表达式写法本身恒真（与取值域无关）记 open issue；
+      **同义反复/循环定义导致的恒真不豁免**：若条款因“场景定义被回代成 presence
+      条件”而退化为恒真（如“PA 开启⇒block_table 非空”在“PA 开启=block_table 非空”
+      定义下恒真），必须回溯文档中真正可观测的场景判据（布局/枚举）并在
+      `evidence.clause_coverage` 记录该条款的落库位置；找不到落库条目即记 open issue；
     - `unsatisfiable`（参数卡域内不可满足）、`bucket_status=contradiction`
       （整桶矛盾，引用 `unsat_core`）→ open issue；
     - `unconvertible`：按 `error` 归因。error 为 `'NoneType' object has no
@@ -186,6 +198,45 @@ reviewed candidates）→ `finalize_value_constraints.py --confirm` 或 `prepare
     调用示例或默认值，如 `enum [0]`），**不得为空**。为空 → 记 open issue（空域会让
     生成器按角色随机取值，产出非法非 0 值）；`suggestion` 给出应钉的具体值
     （如 `antiquantMode` → `0`）。
+
+14. **presence 方向核对（条件必传/不支持传入）**：必须运行
+    `python scripts/normalize_presence_semantics.py <iter-dir>/constraints.json --json`
+    把每条 `presence_dependency` 翻译成「p is present iff (条件) / absent iff (条件)」，
+    再对照文档“当 X 必须传入 / 不支持传入 / 必须不为空 / 必须为空”原文核对方向：
+    - 文档“当 X 必须传入” → 语义必须是 `p is present iff (X)`；若出现
+      `p is present iff (not X)`（即 `present iff layout != ...` 这类反向）→ open issue；
+    - 文档“当 X 不支持传入” → 语义必须是 `p is present iff (not X)`；
+    - 只有单向要求时，核对 `required present when (...)` / `required absent when (...)`
+      的触发条件是否与文档一致；
+    - 存在性条件不得用另一条 presence 条件代换造成自指（如文档 `PA开启→seqused_kv
+      必传` 与 `PA开启→block_table 不为空` 一条用 `block_table is not None` 做条件、
+      另一条用 `layout_kv in PA_*` 做条件）→ 记 open issue，要求统一归一到显式参数
+      条件并补齐交叉约束。
+    典型高危：`cu_seqlens_q/kv`（TND/NTD 必传、其它不支持）、PA 的
+    `block_table/seqused_kv`（PA 必传）。方向反了会让组合/PICT 在应该传的行生成缺席、
+    在不该传的行生成 present，必须记 blocking/open issue 并给出正确表达式。
+    **无 presence 关联的 Optional 参数**：运行
+    `python scripts/check_presence_binding.py <iter-dir>/constraints.json`，对每个
+    “presence 不受其他参数条件约束”的 Optional 参数，逐参数核对文档是否规定了它
+    的出现条件（必须传/不得传/必须不为空）；文档有规定但 constraints 没有对应约束 →
+    记 blocking/open issue（若该参数在本轮用例中已出现 presence 组合违规，同时在报告中
+    列出违规 case id）。典型反例：`block_table` 仅在值域守卫里出现、与任何 layout 条件
+    都不关联，生成器随机产出 38 条 PA_NZ 缺 `block_table` + 14 条非 PA 多 `block_table`。
+    **证据要求**：`evidence.presence_audit` 必须记录上述两个脚本的实际命令、exit code
+    与关键输出摘要；禁止以“脚本不存在/无法运行”或纯人工翻译替代（脚本缺失时先如实
+    报告阻断，不得宣称通过）。
+
+15. **场景别名条件一致性**：收集 `src_text` 中引用同一场景名/模式名（如“PA 开启 /
+    PagedAttention 开启 / layout_kv 为 PA”）的全部约束条目，逐条列出它们使用的触发
+    条件：
+    - 同一场景名被翻译成不同触发条件（如一条用 `block_table is not None`，另一条用
+      `layout_kv.range_value in [PA_BBND, PA_BNBD, PA_NZ]`）且没有约束表达这两个条件的
+      关联 → 记 open issue（blocking），说明该场景触发条件未归一，要求按文档中真正
+      可观测的参数判据统一并补齐等价/关联约束；
+    - 若文档对同一场景给出循环/不同定义（如“block_table 非空开启 PA”与“layout_kv 为
+      PA”），以参数表中实际限定行为的判据为准，并把别名映射与关联约束落库；文档缺失的
+      反向规则标为文档缺口，不得静默忽略条款。
+    该审计的逐条映射表写入 `evidence.scenario_alias_audit`。
 
 ## 唯一报告
 
