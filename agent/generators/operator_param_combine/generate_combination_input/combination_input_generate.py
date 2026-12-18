@@ -336,6 +336,38 @@ class CombinationInputGenerate:
                 logger.info("length derive: no feasible length within 1..%d for '%s', length left open",
                             max_length, name)
 
+    def _ndim_coupled_with_other_params(self, param_name) -> bool:
+        """规则 5 门控：该参数的 dimension 是否出现在跨参数 shape 约束里。
+
+        如 len(out.shape) >= len(x.shape) 会在 PICT 层翻译为
+        out_dimension >= x_dimension ——两参数的 dimension 都被跨参数引用。
+        这类参数的 ndim 不能被 v2 单值钉死（单值会砍掉 PICT 组合空间，
+        恒假断言 → over_constrained 0 组合，2026-12-18 ForeachMaximumScalarV2
+        实证：x_dimension=4、out_dimension=2 违反 >= 关系整轮失败）。
+        只识别"单条表达式同时提及两个及以上参数的 shape/len/dimension"；
+        单参数自约束（如 x.shape[1]%16==0）不影响组合空间，不在此列。
+        """
+        try:
+            constraints = self.operator_rule_data.constraints_in_parameters or []
+            param_pat = re.compile(r"(?<![\w.])%s\s*\.\s*shape\b|(?<![\w.])len\s*\(\s*%s\s*\.\s*shape\s*\)"
+                                   % (re.escape(param_name), re.escape(param_name)))
+            for constraint in constraints:
+                expr = getattr(constraint, "expr", None)
+                if not isinstance(expr, str) or not expr.strip():
+                    continue
+                if not param_pat.search(expr):
+                    continue
+                # 该参数 shape 被提及；再看表达式是否还提及其它参数的 shape/len
+                other_pat = re.compile(
+                    r"(?<![\w.])(?P<p>[A-Za-z_]\w*)\s*\.\s*shape\b|len\s*\(\s*(?P<q>[A-Za-z_]\w*)\s*\.\s*shape\s*\)")
+                for match in other_pat.finditer(expr):
+                    for name in (match.group("p"), match.group("q")):
+                        if name and name != param_name:
+                            return True
+            return False
+        except Exception:
+            return False
+
     def generate_dimension_property(self, param_name) -> List[int] | None:
         """
         生成参数的shape属性包含的数据全集，用于构建combination，包含shape的维度以及生成其中取值的模型名称：
@@ -348,7 +380,11 @@ class CombinationInputGenerate:
         # ATK 覆盖规则 5：在参数声明的 ndim 域内按权重比例抽样（ATK 流程，dim_axes 为 None 时生效）。
         # 权重表 5/20/20/20/20/1/1/1 是全量参考比例；参数域是子集时（如 [5,6]）
         # 按子集内权重比例划分（20:1），不是对全量 1..8 抽样。
-        if self.atk_coverage_sampler is not None and self.dim_axes_profile is None:
+        # 跨参数 shape 约束参与的参数除外：其 dimension 会被 PICT 翻成跨参数断言
+        # （out_dimension >= x_dimension），单值钉死会砍掉组合空间 → over_constrained；
+        # 这类参数退回声明域/默认域等权组合，交 PICT+Z3 联合求解。
+        if (self.atk_coverage_sampler is not None and self.dim_axes_profile is None
+                and not self._ndim_coupled_with_other_params(param_name)):
             declared_dims = None
             param_attribute = self.get_param_attribute(param_name)
             if param_attribute is not None:
