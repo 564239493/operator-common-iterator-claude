@@ -418,25 +418,6 @@ class OperatorCaseGenerator:
             logger.debug(
                 f"Operator solve constraint running, solve time : {solve_time}, solve status : {correct_status}")
             if correct_status:
-                # Z3 全程按逻辑视图 L 求解；storage_layout 先按 L 求值 storage_shape，
-                # 再一次性还原物理 shape 并填转置字段
-                self.apply_storage_shapes(correct_case, operator_constraint_data)
-                self.apply_derived_scalar_values(correct_case, operator_constraint_data)
-                self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
-                correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
-                correct_case.id = case_index
-                dtype_trace.trace("final", logger, case=correct_case,
-                                  key="case:{}".format(case_index),
-                                  extra="case_index={}".format(case_index))
-                final_case_list.append(correct_case)
-                if jsonl_fp is not None:
-                    jsonl_fp.write(correct_case.model_dump_json() + "\n")
-                    jsonl_fp.flush()
-                case_index += 1
-                solve_time = 0
-                logger.debug(
-                    f"###### Operator constraint solve running, correct case index : '{case_index}/{case_num}' "
-                    f"| use time : {t_end - t_start}s ######")
                 # dim_axes plan 一致性硬校验：shape 驱动属性不能漂移；tensor.layout
                 # 拆分出的布局属性必须与求解后的标量 layout 属性一致。否则丢弃该 case。
                 drift_errors = self._shape_driver_drift_errors(correct_case, plan_driver_values)
@@ -459,6 +440,9 @@ class OperatorCaseGenerator:
                     self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
                     correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
                     correct_case.id = case_index
+                    dtype_trace.trace("final", logger, case=correct_case,
+                                      key="case:{}".format(case_index),
+                                      extra="case_index={}".format(case_index))
                     final_case_list.append(correct_case)
                     if jsonl_fp is not None:
                         jsonl_fp.write(correct_case.model_dump_json() + "\n")
