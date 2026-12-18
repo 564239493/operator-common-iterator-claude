@@ -847,6 +847,7 @@ def generate_hs_scenario_outputs(
     seed: int,
     jsonl_save_path: Path,
     output_dir: Path,
+    args: argparse.Namespace | None = None,
 ) -> tuple[dict[str, Path], dict[str, int], dict[str, Path], dict[str, Any]]:
     """Generate HS cases scenario-by-scenario through the retained generator."""
     from agent.generators.data_definition.param_models_def import RunPlatform
@@ -1068,6 +1069,19 @@ def _main() -> int:
         ),
     )
     parser.add_argument(
+        "--atk-coverage",
+        action="store_true",
+        default=False,
+        help=(
+            "启用 ATK 用例覆盖规则（docs/用例覆盖规则规范v2.md）。"
+            "仅 ATK 流程生效（TTK 走 dim_axes 不受影响）。"
+            "生成侧：规则5 ndim 域内权重抽样；规则12 浮点 Tensor 4 档分布；"
+            "规则14 list 长度 8 档；规则3 优选轴值预算；规则10 标量前置落值。"
+            "生成完成后自动跑 validate_atk_coverage.py（advisory），GAP 摘要"
+            "写入 generation_summary.json 的 atk_coverage 字段。"
+        ),
+    )
+    parser.add_argument(
         "--platform",
         default=None,
         help=(
@@ -1200,6 +1214,7 @@ def _main() -> int:
         pict_enabled=not getattr(args, "disable_pict", False),
         row_completion_mode=getattr(args, "row_completion", "off"),
         row_completion_target_columns=_row_completion_targets(args),
+        atk_coverage_enabled=getattr(args, "atk_coverage", False) and args.test_framework == "atk",
     )
     output_dir = output_path.parent
     generation_status_path = output_dir / "generation_status.json"
@@ -1262,6 +1277,7 @@ def _main() -> int:
                 dim_axes_enabled=dim_axes_enabled,
                 row_completion_mode=getattr(args, "row_completion", "off"),
                 row_completion_target_columns=_row_completion_targets(args),
+                atk_coverage_enabled=getattr(args, "atk_coverage", False),
             ),
         )]
     generator = scene_generators[0][1]
@@ -1300,7 +1316,7 @@ def _main() -> int:
                 checkpoint_paths,
                 scenario_generation,
             ) = generate_hs_scenario_outputs(
-                constraints, args.count, args.seed, jsonl_save_path, output_dir
+                constraints, args.count, args.seed, jsonl_save_path, output_dir, args=args
             )
         else:
             per_platform_paths, per_platform_counts, checkpoint_paths = generate_platform_outputs(
@@ -1596,11 +1612,11 @@ def _main() -> int:
     )
 
     if (
-        args.test_framework == "ttk"
-        and csv_plugin_path is None
-        and any(
-            spec.get("value_kind") == "tensor_values" for spec in specs
-        )
+            args.test_framework == "ttk"
+            and csv_plugin_path is None
+            and any(
+        spec.get("value_kind") == "tensor_values" for spec in specs
+    )
     ):
         try:
             from scripts.operator_aux_params import apply_plugin_case_contract
@@ -1624,7 +1640,7 @@ def _main() -> int:
                 str(spec["target_param"]).casefold()
                 for spec in specs
                 if spec.get("target_param")
-                and spec.get("value_kind") == "tensor_values"
+                   and spec.get("value_kind") == "tensor_values"
             }
             if csv_plugin_path is not None:
                 # Values come from the external plugin, but the *shape* of the
@@ -2017,6 +2033,11 @@ def _main() -> int:
     )
     if dim_axes_coverage is not None:
         summary["dim_axes"] = dim_axes_coverage
+    # ATK 覆盖规则闭环：--atk-coverage 启用时生成完自动跑 Validator（advisory），
+    # GAP 摘要写入 generation_summary，报告落盘 cases 同目录 atk_coverage_report.json
+    if getattr(args, "atk_coverage", False) and args.test_framework == "atk":
+        summary["atk_coverage"] = _run_atk_coverage_validation(
+            cases_json_path, constraints_path)
     summary["artifact_hashes"] = {
         "selected_execution_file": _sha256(selected_source),
         "cases_json": _sha256(cases_json_path),
@@ -2044,6 +2065,54 @@ def _main() -> int:
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 
+def _run_atk_coverage_validation(
+        cases_path: Path,
+        constraints_path: Path | None,
+        sys_executable: str | None = None,
+) -> dict | None:
+    """生成后自动跑 ATK 用例覆盖规则 Validator（advisory，不阻断生成）。
+
+    仅 --atk-coverage 启用时调用；GAP 摘要返回给调用方写入 generation_summary
+    的 atk_coverage 字段，报告落盘 cases.json 同目录 atk_coverage_report.json
+    （validator 默认行为）。校验失败时返回 {"error": ...}，不抛出——闭环是
+    锦上添花不是必经门禁。
+    """
+    try:
+        import subprocess
+        import sys as _sys
+
+        report_path = cases_path.parent / "atk_coverage_report.json"
+        cmd = [
+            sys_executable or _sys.executable,
+            str(Path(__file__).resolve().parent / "validate_atk_coverage.py"),
+            "--cases", str(cases_path),
+            "--output", str(report_path),
+        ]
+        if constraints_path and Path(constraints_path).is_file():
+            cmd += ["--constraints", str(constraints_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if report_path.is_file():
+            with open(report_path, "r", encoding="utf-8") as f:
+                report = json.load(f)
+            summary = report.get("summary", {})
+            return {
+                "report_path": str(report_path),
+                "summary": summary,
+                "gap_rules": [
+                    r.get("rule_id") for r in report.get("rules", [])
+                    if r.get("status") == "GAP"
+                ],
+                "gap_details": [
+                    line for r in report.get("rules", [])
+                    if r.get("status") == "GAP"
+                    for line in (r.get("gap_detail") or [])
+                ],
+                "validator_stdout_tail": proc.stdout.strip().splitlines()[-8:],
+            }
+        return {"error": f"validator exit={proc.returncode}, no report"}
+    except Exception as exc:
+        logger.warning("atk-coverage validation failed (advisory, skipped): %s", exc)
+        return {"error": str(exc)}
 
 def _record_generation_failure(argv: list[str], exc: BaseException) -> None:
     """Best-effort terminal status for a failed TTK generation attempt."""
@@ -2076,7 +2145,6 @@ def _record_generation_failure(argv: list[str], exc: BaseException) -> None:
     except OSError:
         logger.exception("failed to persist generation failure status: %s", status_path)
 
-
 def _row_completion_targets(args) -> list[str] | None:
     """解析 --row-completion-target-columns。
 
@@ -2088,7 +2156,6 @@ def _row_completion_targets(args) -> list[str] | None:
         return None
     return [item.strip() for item in str(raw).split(",") if item.strip()]
 
-
 def main() -> int:
     _configure_utf8_stdio()
     try:
@@ -2096,7 +2163,6 @@ def main() -> int:
     except BaseException as exc:
         _record_generation_failure(sys.argv[1:], exc)
         raise
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
