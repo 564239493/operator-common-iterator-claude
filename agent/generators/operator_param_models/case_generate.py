@@ -351,6 +351,29 @@ class CaseGenerate:
             param_shape_model = ParamShapeRoleRules.DEFAULT.value
             param_shape_data = self.param_shape_instance.dispatch(param_shape_model, param_shape_dim_count, param_name,
                                                              target_type=DispatcherTargetType.METHOD.value)
+
+        # ATK 覆盖规则 2 前置保证：指纹碰撞重采样。每个参数维护已用指纹集合，
+        # 生成的 shape 指纹撞了已用记录 → 重跑策略最多 3 次；仍撞则接受（退化
+        # 池如 Has_Large_Size+ndim=1 恒 [65534]，重试无解，交 Validator 统计）。
+        # 仅 --atk-coverage 启用时生效；唯一率本意按"参数实际出现"的用例统计，
+        # Z3 丢弃属于生成内部，此处计数与最终统计的偏差由 Validator 兜底。
+        if self.atk_coverage_sampler is not None and isinstance(param_shape_data, list):
+            seen = self.param_shape_instance.used_fingerprints.setdefault(param_name, set())
+            fingerprint = tuple(param_shape_data)
+            if fingerprint in seen:
+                for _ in range(3):
+                    try:
+                        candidate = self.param_shape_instance.dispatch(
+                            param_shape_model, param_shape_dim_count, param_name,
+                            target_type=DispatcherTargetType.METHOD.value)
+                    except ValueError:
+                        break
+                    if isinstance(candidate, list):
+                        param_shape_data = candidate
+                        fingerprint = tuple(param_shape_data)
+                        if fingerprint not in seen:
+                            break
+            seen.add(fingerprint)
         logger.debug("End %s, operator name: %s, param name: %s, param shape: %s", task_name, self.operator_name,
                      param_name, param_shape_data)
         return param_shape_data

@@ -350,6 +350,7 @@ class OperatorCaseGenerator:
                                               atk_coverage_sampler=atk_coverage_sampler,
                                               axis_constraints=axis_constraints)
         jsonl_fp = None
+        jsonl_file = None
         if jsonl_save_path is not None:
             os.makedirs(jsonl_save_path, exist_ok=True)
             if json_file_name is not None:
@@ -460,10 +461,198 @@ class OperatorCaseGenerator:
                 break
         if jsonl_fp is not None:
             jsonl_fp.close()
+
+        # ATK 覆盖规则 9 修复通道：可选参数出现数 < ceil(N/2) 时（PICT 等权 50/50
+        # 贴线 + Z3 丢弃偏斜会压到线下，实测 N=10 曾 3/10），取缺席用例以"该参数
+        # 出现"的等价组合重生成并替换（重走 Z3 校验；失败保留原用例交 Validator）。
+        # 仅 --atk-coverage 启用时生效；修复后重写 jsonl 保持产物一致。
+        # 规则 9 修复通道（--atk-coverage 且有 jsonl 落盘时启用）
+        if atk_coverage_sampler is not None and jsonl_save_path is not None and final_case_list:
+            repaired = self._repair_optional_presence(
+                final_case_list=final_case_list,
+                case_num=case_num,
+                case_generate_instance=case_generate_instance,
+                operator_constraint_data=operator_constraint_data,
+                param_combination_list=param_combination_list,
+                param_domain_data=param_domain_data,
+                dim_axes_scene=dim_axes_scene,
+                operator_name=operator_name,
+            )
+            if repaired and jsonl_file:
+                try:
+                    with open(jsonl_file, "w", encoding="utf-8") as f:
+                        for fixed_case in final_case_list:
+                            f.write(fixed_case.model_dump_json() + "\n")
+                except OSError as rewrite_err:
+                    logger.error("Rewrite jsonl after presence repair failed: %s", rewrite_err)
+
         logger.info(
             f"End generate cases, operator name : {operator_name}, "
             f"case num : {case_num}, target platform : {target_platform}, actual case num : {len(final_case_list)}")
         return final_case_list
+
+    def _repair_optional_presence(self, final_case_list, case_num, case_generate_instance,
+                                  operator_constraint_data, param_combination_list,
+                                  param_domain_data, dim_axes_scene, operator_name):
+        """规则 9 修复通道（单调改进版）：把缺席用例用可选参数强制出现的组合重生成替换。
+
+        收敛保证：
+        - 单调改进门：每次替换前模拟全局缺口（Σ max(0, required-出现数)），
+          候选替换必须使全局缺口**严格减小**才被接受——修 A 打回 B 的替换
+          （缺口不降或反升）直接拒绝，杜绝原地打转；
+        - 全局缺口是非负整数且严格递减 ⇒ 替换次数 ≤ 初始总缺口，数学上必然终止；
+        - 结构性止损：候选组合尝试穷尽仍无法改进时停止，残余缺口写日志交
+          Validator 豁免口径（repair_exhausted），不再无限重试。
+        返回是否有修复发生。
+        """
+        optional_names = []
+        for section in ("inputs", "outputs"):
+            for param_name, attr in (getattr(operator_constraint_data, section) or {}).items():
+                is_opt = getattr(attr, "is_optional", None)
+                if getattr(is_opt, "value", is_opt) is True:
+                    optional_names.append(param_name)
+        if not optional_names:
+            return False
+
+        required_min = (case_num + 1) // 2
+        repaired_any = False
+
+        def _case_present_params(case):
+            return {getattr(inp, "name", None) for inp in case.inputs}
+
+        def _presence_count(param):
+            return sum(1 for c in final_case_list
+                       if param in _case_present_params(c))
+
+        def _total_deficit():
+            return sum(max(0, required_min - _presence_count(p))
+                       for p in optional_names)
+
+        def _combo_presence_names(combo):
+            return {prop.param_name for prop in combo.parameter_property
+                    if getattr(prop, "is_present", False) is True}
+
+        current_deficit = _total_deficit()
+        if current_deficit == 0:
+            return False
+        logger.info(
+            "Presence repair start: total deficit=%s across %s optional params",
+            current_deficit, len(optional_names))
+
+        # 已达标参数保护集：候选组合按"包含保护参数数"降序优先（软偏好，
+        # 不做硬过滤——全部同时出现的组合在多可选参数下可能不存在）
+        protected_params = {p for p in optional_names
+                            if _presence_count(p) >= required_min}
+
+        rejected_no_improve = 0
+        REJECT_BUDGET = 40   # 连续无改进的候选数上限（结构性止损信号）
+
+        for param_name in optional_names:
+            present = _presence_count(param_name)
+            deficit = required_min - present
+            if deficit <= 0:
+                continue
+            present_combos = []
+            for combo in param_combination_list:
+                names = _combo_presence_names(combo)
+                if param_name not in names:
+                    continue
+                present_combos.append((len(protected_params & names), combo))
+            if not present_combos:
+                logger.warning(
+                    "Presence repair: no usable present-row combination for optional param '%s'",
+                    param_name)
+                continue
+            present_combos.sort(key=lambda pair: pair[0], reverse=True)
+            absent_indices = [
+                i for i, c in enumerate(final_case_list)
+                if param_name not in _case_present_params(c)
+            ]
+            combo_cursor = 0
+            for idx in reversed(absent_indices):
+                if deficit <= 0 or rejected_no_improve >= REJECT_BUDGET:
+                    break
+                old_case = final_case_list[idx]
+                old_present_set = _case_present_params(old_case)
+                for attempt in range(len(present_combos)):
+                    if rejected_no_improve >= REJECT_BUDGET:
+                        break
+                    _, combo = present_combos[(combo_cursor + attempt) % len(present_combos)]
+                    combo_dict = {each.param_name: each for each in combo.parameter_property}
+                    try:
+                        new_case = case_generate_instance.generate_case(
+                            combo_dict, case_index=getattr(old_case, "id", idx))
+                    except Exception as regen_err:
+                        logger.debug(
+                            "Presence repair regen failed for '%s' case %s: %s",
+                            param_name, idx, regen_err)
+                        continue
+                    if new_case is None:
+                        continue
+                    correct_status, correct_case = self.correct_case(
+                        case=new_case,
+                        operator_rule_instance=operator_constraint_data,
+                        param_combinations=combo_dict,
+                        param_domain_data=param_domain_data,
+                        dim_axes_scene=dim_axes_scene,
+                    )
+                    if not correct_status or correct_case is None:
+                        continue
+                    # 该参数必须真出现
+                    if param_name not in _case_present_params(correct_case):
+                        continue
+                    # ★ 单调改进门：模拟替换后的全局缺口必须严格减小
+                    candidate_present_set = _case_present_params(correct_case)
+                    delta = 0
+                    for p in optional_names:
+                        in_old = p in old_present_set
+                        in_new = p in candidate_present_set
+                        if in_new and not in_old:
+                            cnt = _presence_count(p)
+                            if cnt < required_min:
+                                delta += 1     # 补了一个缺口的参数
+                        elif in_old and not in_new:
+                            cnt = _presence_count(p)
+                            if cnt <= required_min:
+                                delta -= 1     # 打掉了一个本来就不富余的参数
+                    if delta <= 0:
+                        # 不改进（或倒退）：拒绝该替换，换下一个候选
+                        rejected_no_improve += 1
+                        logger.debug(
+                            "Presence repair rejected non-improving candidate "
+                            "for '%s' case %s (delta=%s)", param_name, idx, delta)
+                        continue
+                    # 接受替换
+                    correct_case.id = getattr(old_case, "id", idx)
+                    final_case_list[idx] = correct_case
+                    deficit -= 1
+                    current_deficit = _total_deficit()
+                    repaired_any = True
+                    combo_cursor += attempt + 1
+                    logger.info(
+                        "Presence repair: replaced case %s (deficit %s→%s, param '%s')",
+                        idx, current_deficit + 1, current_deficit, param_name)
+                    break
+                if rejected_no_improve >= REJECT_BUDGET:
+                    break
+            remaining = _presence_count(param_name)
+            logger.info(
+                "Presence repair for '%s': present %s -> %s (required ≥ %s)",
+                param_name, present, remaining, required_min)
+            if remaining >= required_min:
+                protected_params.add(param_name)
+
+        final_deficit = _total_deficit()
+        if final_deficit > 0:
+            logger.warning(
+                "Presence repair exhausted (rejected=%s): structural deficit=%s remains "
+                "for %s; left to Validator exemption",
+                rejected_no_improve, final_deficit,
+                {p: _presence_count(p) for p in optional_names
+                 if _presence_count(p) < required_min})
+        else:
+            logger.info("Presence repair converged: all optional params meet ≥ %s", required_min)
+        return repaired_any
 
     def dump_case_param(self, case: CaseConfig, operator_rule_instance: OperatorRule,
                         param_combinations: Dict[str, ParameterPropertyData] = None):

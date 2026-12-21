@@ -37,6 +37,8 @@ class ParamShapeModel(CommonDispatcher):
         # ATK 覆盖规则 3：优选轴值感知采样（约束优先 → 优选 → 探索）
         self.atk_coverage_sampler = atk_coverage_sampler
         self.axis_constraints = axis_constraints or {}
+        # ATK 覆盖规则 2：逐参数已用 shape 指纹（碰撞重采样用）
+        self.used_fingerprints: Dict[str, set] = {}
         # 逐参数轴槽位统计：{param: {"slots": n, "non_preferred": m, "constrained": k}}
         # constrained = 约束把优选值全排除、只能取非优选的槽位（豁免登记）
         self.axis_stats: Dict[str, Dict[str, int]] = defaultdict(
