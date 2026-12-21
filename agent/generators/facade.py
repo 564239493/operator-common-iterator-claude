@@ -129,6 +129,7 @@ class TestCaseGenerator:
         dim_axes_config_path: str | None = None,
         dim_axes_scene: str | None = None,
         dim_axes_enabled: bool = True,
+        atk_coverage_enabled: bool = False,
     ) -> None:
         if not isinstance(json_constraints, dict):
             raise TypeError(
@@ -145,6 +146,7 @@ class TestCaseGenerator:
         self._dim_axes_config_path = dim_axes_config_path
         self._dim_axes_scene = dim_axes_scene
         self._dim_axes_enabled = dim_axes_enabled
+        self._atk_coverage_enabled = atk_coverage_enabled
         logger.debug(
             "TestCaseGenerator: operator=%s count_default=%d seed=%s platforms=%d",
             self._operator_name, DEFAULT_COUNT, seed, len(self._supported_platforms),
@@ -219,6 +221,7 @@ class TestCaseGenerator:
                     dim_axes_scene=self._dim_axes_scene,
                     dim_axes_enabled=self._dim_axes_enabled,
                     seed=self._seed if self._seed is not None else 42,
+                    atk_coverage_enabled=self._atk_coverage_enabled,
                 )
             except Exception as gen_err:
                 platform_logger.exception(

@@ -1,0 +1,65 @@
+{
+  "__comment__": "ATK 用例覆盖规则候选集与权重（ATK 流程专用，TTK 走 dim_axes 不读此文件）",
+  "range_distribution": {
+    "__comment__": "规则12：浮点 dtype 的 Tensor 参数 range_value 强制走 4 档，按 8/16/24/32 权重抽样",
+    "candidates": [
+      {
+        "name": "uniform_small",
+        "weight": 8,
+        "range_values": [-0.001, 0.001],
+        "outlier_values": null
+      },
+      {
+        "name": "outlier",
+        "weight": 16,
+        "range_values": [-5, 5],
+        "outlier_values": [0.001, 1000]
+      },
+      {
+        "name": "uniform_medium",
+        "weight": 24,
+        "range_values": [-5, 5],
+        "outlier_values": null
+      },
+      {
+        "name": "normal",
+        "weight": 32,
+        "range_values": {
+          "name": "nd",
+          "mean": [-100, 100],
+          "std": [1, 25]
+        },
+        "outlier_values": null
+      }
+    ],
+    "applicable_dtypes": [
+      "fp16", "fp32", "fp64", "bf16", "hf32", "float", "double",
+      "hifloat8", "float8_e5m2", "float8_e4m3fn", "float8_e8m0",
+      "float6_e3m2", "float6_e2m3", "float4_e2m1", "float4_e1m2"
+    ]
+  },
+  "ndim": {
+    "__comment__": "规则5：ndim 权重 5/20/20/20/20/1/1/1",
+    "candidates": [1, 2, 3, 4, 5, 6, 7, 8],
+    "weights": [5, 20, 20, 20, 20, 1, 1, 1]
+  },
+  "tensorlist_length": {
+    "__comment__": "规则14：长度域 1..128 均匀划分为 8 个等价类，等权抽样",
+    "buckets": [
+      {"range": [1, 16],   "weight": 1},
+      {"range": [17, 32],  "weight": 1},
+      {"range": [33, 48],  "weight": 1},
+      {"range": [49, 64],  "weight": 1},
+      {"range": [65, 80],  "weight": 1},
+      {"range": [81, 96],  "weight": 1},
+      {"range": [97, 112], "weight": 1},
+      {"range": [113, 128], "weight": 1}
+    ],
+    "sampling": "midpoint"
+  },
+  "preferred_axis_values": {
+    "__comment": "规则3：39 个优选轴值；轴槽位取值应有不低于 80% 落在优选值内（硬门槛无容差）。采样时先经约束过滤，再在约束满足域内优先取优选值",
+    "values": [1, 2, 4, 7, 8, 9, 15, 17, 31, 33, 40, 48, 56, 63, 64, 65, 72, 127, 129, 192, 255, 257, 320, 448, 511, 513, 576, 1023, 1024, 1025, 3072, 5120, 7168, 9216, 16385, 32769, 65537, 131073, 262145],
+    "non_preferred_budget": 0.2
+  }
+}

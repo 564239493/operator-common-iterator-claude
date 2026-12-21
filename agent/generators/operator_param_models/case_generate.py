@@ -1,8 +1,5 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/25 15:19
 功能：根据pict组合数据，生成用例数据，输入为pict结果，即operator_name_combinations.tsv文件
 """
 import ast
@@ -29,10 +26,18 @@ logger = LazyLogger()
 
 class CaseGenerate:
     def __init__(self, operator_name, params_role: Dict[str, str], global_role_definitions: Dict = None,
-                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42):
+                 dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42, atk_coverage_fixed_values=None,
+                 atk_coverage_sampler=None, axis_constraints=None):
         self.operator_name = operator_name
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
+        # ATK 覆盖规则 12 的固定取值（param_name → {"range_values":..., "outlier_values":...}），
+        # 由 combination_input_generate.generate_range_value_property 阶段写入，
+        # 在构造 InputCaseConfig 时覆盖原 param_range。
+        self.atk_coverage_fixed_values = atk_coverage_fixed_values or {}
+        # ATK 覆盖规则 3：优选轴值采样器 + 静态轴约束（约束优先 → 优选 → 探索）
+        self.atk_coverage_sampler = atk_coverage_sampler
+        self.axis_constraints = axis_constraints or {}
         self.axis_resolver = None
         if dim_axes_profile is not None and dim_axes_scene is not None:
             from agent.generators.operator_param_models.axis_resolver import AxisShapeResolver
@@ -52,7 +57,9 @@ class CaseGenerate:
             self.global_role_definitions = CaseGenerate.get_global_role_definitions()
         else:
             self.global_role_definitions = global_role_definitions
-        self.param_shape_instance = ParamShapeModel(self.operator_name)
+        self.param_shape_instance = ParamShapeModel(self.operator_name,
+                                                    atk_coverage_sampler=atk_coverage_sampler,
+                                                    axis_constraints=self.axis_constraints)
 
     @staticmethod
     def parse_role_rules(role_rules: List[Dict]):
@@ -269,16 +276,25 @@ class CaseGenerate:
                         param_name, param_attributes.shape_property.dim_count,
                         param_attributes.shape_property.dim_value_profile)
                 param_range = self.generate_param_range(param_name, param_attributes.range_value_profile, param_dtype,
-                                                        param_shape)
+                                                        param_shape, param_type=param_type)
                 input_case_config = InputCaseConfig(name=param_name, type=param_type, dtype=param_dtype,
                                                     shape=param_shape, range_values=param_range,
                                                     format=param_attributes.format, length=param_length,
                                                     axis_values=axis_values, layout=layout_name)
             else:
                 param_range = self.generate_param_range(param_name, param_attributes.range_value_profile,
-                                                        param_dtype)
+                                                        param_dtype, param_type=param_type)
                 input_case_config = InputCaseConfig(name=param_name, type=param_type, dtype=param_dtype,
                                                     range_values=param_range, length=param_length)
+            # ATK 覆盖规则 12：浮点 dtype 的 Tensor 参数覆盖为 4 档固定取值
+            if param_name in self.atk_coverage_fixed_values:
+                fixed = self.atk_coverage_fixed_values[param_name]
+                input_case_config.range_values = fixed["range_values"]
+                input_case_config.outlier_values = fixed["outlier_values"]
+                logger.debug(
+                    f"ATK coverage range_distribution injected, operator : '{self.operator_name}', "
+                    f"param : '{param_name}', range_values : '{fixed['range_values']}', "
+                    f"outlier_values : '{fixed['outlier_values']}'")
             input_case_list.append(input_case_config)
         case_config.inputs = input_case_list
         return case_config
@@ -340,6 +356,7 @@ class CaseGenerate:
         return param_shape_data
 
     def generate_param_range(self, param_name: str, param_range_model: str, data_dtype: str, data_size=None,
+                             param_type: str = None,
                              is_generate_real_data=False):
         """
         生成参数的具体取值
@@ -397,17 +414,83 @@ class CaseGenerate:
         #                                            param_range_rule=param_rule)
         # param_range_data = param_range_instance.model_dump()
 
+        # ATK 覆盖规则 10 前置落值：标量参数的区间/正态声明在生成侧随机成具体值，
+        # 执行侧 ATK 按单值直接使用（gen_boundary_scalar_data 对数值单值即原值），
+        # 使 cases.json 携带实际数值供唯一率评估；仅 --atk-coverage 启用时生效。
+        # 必须放在下方 int 化之前：浮点区间 [0.01,0.5] 先过 int 化会被截成 [0,0]。
+        param_range_data = self._materialize_scalar_value(
+            param_name, param_type, data_dtype, param_range_data)
+        materialized = isinstance(param_range_data, float) and \
+            not float(param_range_data).is_integer()
+
         if isinstance(param_range_data, list):
             param_range_data = [int(each) for each in param_range_data]
             if len(set(param_range_data)) <= 1:
                 param_range_data = param_range_data[0]
-        if isinstance(param_range_data, float):
+        if isinstance(param_range_data, float) and not materialized:
+            # 落值产出的小数（如 0.237）保留 float；存量整数 float（如 2.0）
+            # 维持 int 化（不改变旧口径，仅保护新落值路径）
             param_range_data = int(param_range_data)
 
         logger.debug(
             "End generate param range, operator name: %s, param name: %s, is generate real data: %s, param dtype : %s"
             "param range data: %s", self.operator_name, param_name, is_generate_real_data, data_dtype, param_range_data)
         return param_range_data
+
+    def _materialize_scalar_value(self, param_name, param_type, data_dtype, param_range_data):
+        """规则 10 前置落值：scalar/attr 的二元数值区间/正态 dict → 具体随机值。
+
+        仅 atk_coverage_sampler 启用时生效（None 时原样返回，存量行为不变）：
+        - 二元数值区间 [lo, hi] → random.uniform 落值，round 6 位；
+        - 正态 dict {"name":"nd","mean":[lo,hi],"std":[lo,hi]} → 各自区间随机取
+          均值/标准差后 random.gauss 落值，round 6 位；
+        - Tensor 参数（tensor/tensors）与特殊值字符串（nan/inf/null 等）不动——
+          张量区间是分布声明（执行侧逐元素采样），特殊值是 SPECIAL_VALUE 地盘。
+        """
+        sampler = self.atk_coverage_sampler
+        if sampler is None:
+            return param_range_data
+        if param_type not in ParamModelConfig.SCALAR_ATK_TYPE:
+            return param_range_data
+        try:
+            if (isinstance(param_range_data, (list, tuple)) and len(param_range_data) == 2
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                            for v in param_range_data)):
+                lo, hi = float(param_range_data[0]), float(param_range_data[1])
+                if lo > hi:
+                    lo, hi = hi, lo
+                value = round(random.uniform(lo, hi), 6)
+                logger.debug(
+                    "ATK coverage scalar value materialized (uniform), operator : '%s', "
+                    "param : '%s', interval : [%s, %s], value : %s",
+                    self.operator_name, param_name, lo, hi, value)
+                return value
+            if (isinstance(param_range_data, dict)
+                    and param_range_data.get("name") == "nd"):
+                mean = self._rand_from_pair(param_range_data.get("mean"))
+                std = self._rand_from_pair(param_range_data.get("std"))
+                if mean is not None and std is not None and std > 0:
+                    value = round(random.gauss(mean, std), 6)
+                    logger.debug(
+                        "ATK coverage scalar value materialized (normal), operator : '%s', "
+                        "param : '%s', mean : %s, std : %s, value : %s",
+                        self.operator_name, param_name, mean, std, value)
+                    return value
+        except Exception as mat_err:
+            logger.warning(
+                "ATK coverage scalar value materialization failed, keep original: %s", mat_err)
+        return param_range_data
+
+    @staticmethod
+    def _rand_from_pair(pair):
+        """nd 配置里的标量或 [lo,hi] → 随机取值（ATK get_mean_and_std 同语义）。"""
+        if isinstance(pair, (list, tuple)) and len(pair) == 2 \
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in pair):
+            lo, hi = float(pair[0]), float(pair[1])
+            return random.uniform(min(lo, hi), max(lo, hi))
+        if isinstance(pair, (int, float)) and not isinstance(pair, bool):
+            return float(pair)
+        return None
 
 
 # ==================== storage_layout 安全求值（分块存储通用通道） ====================

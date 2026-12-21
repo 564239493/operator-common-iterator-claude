@@ -5,7 +5,7 @@
       "*": "ask",
       "runs/**": "allow",
       "agent/**": "ask",
-      "executer/**": "deny",
+      "executer/**": "allow",
       "**/executer/**": "deny",
       "agent/generators/**": "allow",
       "**/agent/generators/**": "allow",

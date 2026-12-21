@@ -1393,3 +1393,21 @@ class TestSparseDisjunctionJudgement:
         assert simple in model.constraint_map
         unenforced = collect_unenforced_origins(model, set())
         assert unenforced.get(sparse) == "pict_unsolvable"
+
+
+class TestDroppedConstraintWarning:
+    """能正常翻译的约束不应带任何告警（有告警就说明翻译有损失）。"""
+
+    COLUMNS = {"x_dimension", "x_length", "x_range_value", "y_range_value", "group_range_value", "out_dimension"}
+    DOMAINS = {
+        "x_dimension": [1, 2, 3], "x_length": [1, 2], "x_range_value": [1, 2], "y_range_value": [1, 2],
+        "group_range_value": ["None"], "out_dimension": [1, 2, 3],
+    }
+
+    def _translate(self, expr: str):
+        return _translate_constraint(expr, self.COLUMNS, self.DOMAINS, [])
+
+    def test_translated_constraint_has_no_warning(self) -> None:
+        text, warnings = self._translate("x.dimension == out.dimension and x.length == 1")
+        assert text == "([x_dimension] = [out_dimension]);\n([x_length] = 1);"
+        assert warnings == []

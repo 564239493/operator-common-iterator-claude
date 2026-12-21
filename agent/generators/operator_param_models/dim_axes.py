@@ -533,7 +533,7 @@ class SceneSpec:
         if row_layout not in (None, ""):
             if row_layout not in self.layouts:
                 raise DimAxesError(
-                    f"场景 {self.name} 的 layout_param={self.layout_param} 取到未配置布局 "
+                    f"场景 {self.name} 的 layout_param={self.effective_layout_params} 取到未配置布局 "
                     f"{row_layout!r}，可用布局: {self.layout_names}"
                 )
             return row_layout

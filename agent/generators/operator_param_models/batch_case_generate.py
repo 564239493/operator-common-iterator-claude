@@ -1,10 +1,8 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/27 10:11
 功能：读取参数组合tsv文件，批量生成算子用例
 """
+from __future__ import annotations
 import json
 import os.path
 import time
@@ -22,6 +20,7 @@ from agent.generators.operator_param_combine.combination_generator_main import P
 # [PAIRWISE] 替换旧随机生成器为 Pairwise 策略生成器
 # from operator_param_combine.param_combination_generate import ParamCombinationGenerator
 from agent.generators.operator_param_models.case_generate import CaseGenerate, eval_storage_layout, eval_value_expr
+from agent.generators.operator_param_models.dim_axes import DimAxesError
 from agent.generators.param_constraint_solve.param_constraint_utils import ParamConstraintUtils
 from agent.generators.common_model_definition import OperatorRule, InterParamConstraint
 
@@ -288,7 +287,9 @@ class OperatorCaseGenerator:
                                param_domain_data: Dict[str, Any],
                                target_platform=RunPlatform.ATLAS_A3_TRAIN_AND_INFER_SERIES.value,
                                case_num: int = 1, jsonl_save_path: str = None, json_file_name=None,
-                               dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42):
+                               dim_axes_profile=None, dim_axes_scene=None, dim_axes_seed: int = 42,
+                               atk_coverage_fixed_values: dict = None,
+                               atk_coverage_sampler=None):
         """
         读取参数组合文件，xxx.tsv，解析数据，并生成对用的用例
         :param operator_constraint_data: 算子约束结构化数据
@@ -309,12 +310,45 @@ class OperatorCaseGenerator:
         if param_combination_list is None or len(param_combination_list) == 0:
             logger.error(f"Target platform: {target_platform}, no param combinations match")
             return []
+        if dim_axes_scene is not None and dim_axes_scene.effective_layout_params:
+            filtered = [
+                combo for combo in param_combination_list
+                if self._combination_layout_allowed(combo, dim_axes_scene)
+            ]
+            if len(filtered) != len(param_combination_list):
+                logger.warning(
+                    "Filtered %s/%s param combinations whose dim_axes layout key is not configured "
+                    "for scene %s (effective_layout_params=%s)",
+                    len(param_combination_list) - len(filtered), len(param_combination_list),
+                    dim_axes_scene.name, list(dim_axes_scene.effective_layout_params),
+                )
+            param_combination_list = filtered
+            if not param_combination_list:
+                logger.error(
+                    "No param combinations match any dim_axes layout of scene %s: %s",
+                    dim_axes_scene.name, list(dim_axes_scene.layouts.keys()),
+                )
+                return []
         params_role = self.get_params_roles(operator_name)
+        # ATK 覆盖规则 3：从约束表达式提取静态轴约束（整除/边界/定值/枚举），
+        # 供 ParamShapeModel 在采样时过滤优选候选；跨参数约束仍交 Z3 兜底
+        axis_constraints = {}
+        if atk_coverage_sampler is not None:
+            try:
+                axis_constraints = atk_coverage_sampler.extract_static_axis_constraints(
+                    operator_constraint_data.constraints_in_parameters)
+            except Exception as axis_err:
+                logger.warning(
+                    "ATK coverage axis constraint extraction failed, skip pre-filter: %s", axis_err)
+                axis_constraints = {}
         case_generate_instance = CaseGenerate(operator_name=operator_name,
                                               params_role=params_role,
                                               dim_axes_profile=dim_axes_profile,
                                               dim_axes_scene=dim_axes_scene,
-                                              dim_axes_seed=dim_axes_seed)
+                                              dim_axes_seed=dim_axes_seed,
+                                              atk_coverage_fixed_values=atk_coverage_fixed_values,
+                                              atk_coverage_sampler=atk_coverage_sampler,
+                                              axis_constraints=axis_constraints)
         jsonl_fp = None
         if jsonl_save_path is not None:
             os.makedirs(jsonl_save_path, exist_ok=True)
@@ -338,7 +372,20 @@ class OperatorCaseGenerator:
             dtype_trace.trace("combination", logger, combination=param_combination_dict,
                               key="case:{}".format(case_index),
                               extra="case_index={}".format(case_index))
-            case_config = case_generate_instance.generate_case(param_combination_dict, case_index=case_index)
+            try:
+                case_config = case_generate_instance.generate_case(param_combination_dict, case_index=case_index)
+            except DimAxesError as exc:
+                logger.error(
+                    "Skip param combination %s for operator %s: %s",
+                    combination_index, operator_name, exc)
+                combination_index += 1
+                solve_time += 1
+                if solve_time >= GlobalConfig.Z3_SOLVE_TIME_LIMIT:
+                    logger.error(
+                        f"Operator : {operator_name} has run Z3 solve {solve_time} times, "
+                        f"and all result is failed or unsat")
+                    break
+                continue
             dtype_trace.trace("case_built", logger, case=case_config,
                               key="case:{}".format(case_index),
                               extra="case_index={}".format(case_index))
@@ -371,25 +418,6 @@ class OperatorCaseGenerator:
             logger.debug(
                 f"Operator solve constraint running, solve time : {solve_time}, solve status : {correct_status}")
             if correct_status:
-                # Z3 全程按逻辑视图 L 求解；storage_layout 先按 L 求值 storage_shape，
-                # 再一次性还原物理 shape 并填转置字段
-                self.apply_storage_shapes(correct_case, operator_constraint_data)
-                self.apply_derived_scalar_values(correct_case, operator_constraint_data)
-                self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
-                correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
-                correct_case.id = case_index
-                dtype_trace.trace("final", logger, case=correct_case,
-                                  key="case:{}".format(case_index),
-                                  extra="case_index={}".format(case_index))
-                final_case_list.append(correct_case)
-                if jsonl_fp is not None:
-                    jsonl_fp.write(correct_case.model_dump_json() + "\n")
-                    jsonl_fp.flush()
-                case_index += 1
-                solve_time = 0
-                logger.debug(
-                    f"###### Operator constraint solve running, correct case index : '{case_index}/{case_num}' "
-                    f"| use time : {t_end - t_start}s ######")
                 # dim_axes plan 一致性硬校验：shape 驱动属性不能漂移；tensor.layout
                 # 拆分出的布局属性必须与求解后的标量 layout 属性一致。否则丢弃该 case。
                 drift_errors = self._shape_driver_drift_errors(correct_case, plan_driver_values)
@@ -412,6 +440,9 @@ class OperatorCaseGenerator:
                     self.restore_transpose_physical_shape(correct_case, operator_constraint_data)
                     correct_case.outputs = OperatorCaseGenerator.get_output_param(operator_constraint_data)
                     correct_case.id = case_index
+                    dtype_trace.trace("final", logger, case=correct_case,
+                                      key="case:{}".format(case_index),
+                                      extra="case_index={}".format(case_index))
                     final_case_list.append(correct_case)
                     if jsonl_fp is not None:
                         jsonl_fp.write(correct_case.model_dump_json() + "\n")
@@ -514,6 +545,33 @@ class OperatorCaseGenerator:
             if str(actual) != str(expected):
                 errors.append(f"{name}: plan={expected!r} -> solved={actual!r}")
         return errors
+
+    @staticmethod
+    def _combination_layout_key(combination, layout_params) -> str | None:
+        props = {prop.param_name: prop for prop in combination.parameter_property}
+        parts = []
+        for layout_name in layout_params:
+            prop = props.get(layout_name)
+            if prop is None:
+                return None
+            value = getattr(prop, "range_value_profile", None)
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else None
+            if value is None or value == "":
+                return None
+            parts.append(str(value))
+        if not parts:
+            return None
+        return "_".join(parts) if len(parts) > 1 else parts[0]
+
+    def _combination_layout_allowed(self, combination, dim_axes_scene) -> bool:
+        layout_params = list(dim_axes_scene.effective_layout_params)
+        if not layout_params:
+            return True
+        layout_key = self._combination_layout_key(combination, layout_params)
+        if layout_key is None:
+            return True
+        return layout_key in dim_axes_scene.layouts
 
     @staticmethod
     def _split_composite_layout(layout_key: str, param_count: int) -> list:

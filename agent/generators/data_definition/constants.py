@@ -24,8 +24,36 @@ class GlobalConfig:
     STATIC_PREFILTER_ENABLED = True
     # 确定性预检修复优先是否开启
     STATIC_PREFILTER_REPAIR = True
+    # 没有声明 array_length 的列表参数：组合阶段推导候选长度、求解阶段先按这个上限求解时共用。
+    # 求解阶段只有“确实是被这个上限卡住才无解”时，才会去掉上限重新求解。
+    LENGTH_CANDIDATE_MAX = 8
+    # 组合行给出的长度比候选上限大时，求解上限最多放宽到这个值；再大仍按候选上限处理。
+    # 放得太宽会让 all()/any() 按长列表展开，实测 128 行稳定超时（aclnnSparseLightningIndexerGradKLLossV2）。
+    LENGTH_ROW_RAISE_MAX = 32
+    # 组合阶段推导候选长度时，相关列取值的组合数超过这个值就不推导，长度留空交给求解阶段。
+    LENGTH_WITNESS_COMBO_MAX = 2000
+    # 组合阶段是否按约束推导未声明列表的长度候选；关闭后这类列表一律不建 length 列。
+    LENGTH_DERIVE_ENABLED = True
+    # 由 dim_axes.json 匹配到场景的算子，shape 乘积不再受上限限制；其它算子照常受限。
+    DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
     # 不区分平台时，代码通用平台的关键字
     COMMON_PLATFORM = "common"
+
+
+def length_candidate_max() -> int:
+    """没有声明长度的列表，候选长度最大取多少：优先读环境变量 LENGTH_CANDIDATE_MAX，至少为 1。"""
+    raw = os.environ.get("LENGTH_CANDIDATE_MAX")
+    if raw is not None and raw.strip().isdigit():
+        return max(1, int(raw.strip()))
+    return max(1, int(GlobalConfig.LENGTH_CANDIDATE_MAX))
+
+
+def length_derive_enabled() -> bool:
+    """组合阶段是否按约束推导候选长度：优先读环境变量 LENGTH_DERIVE（0/false/off/no 表示关闭）。"""
+    raw = os.environ.get("LENGTH_DERIVE")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() not in ("0", "false", "off", "no")
+    return bool(GlobalConfig.LENGTH_DERIVE_ENABLED)
 
 
 class ParamModelConfig:
@@ -46,8 +74,6 @@ class ParamModelConfig:
     TENSOR_SHAPE_MIN_VALUE = 1
     # tensor中所有元素个数上限，即shape中所有元素的乘积
     TENSOR_TENSOR_ELEMENT_LIMIT = 2_147_483_648
-    # 由 dim_axes.json 匹配到场景的算子，shape 乘积不再受上限限制；其它算子照常受限。
-    DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
     # tensorList元素总数上限 = 单个tensor的shape乘积 × 张量个数
     TENSOR_LIST_TOTAL_ELEMENT_LIMIT = 2_500_000_000
     # 不被 TENSOR_SHAPE_MAX_VALUE 单维限制的 shape 候选池

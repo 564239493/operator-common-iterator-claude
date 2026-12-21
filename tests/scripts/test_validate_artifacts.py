@@ -311,7 +311,7 @@ def test_atk_to_ttk_tensor_list_metadata_repeated_to_length():
         ],
     }
 
-    row = convert_case(case, 0, signature=signature, attr_names=[])
+    row = convert_case(case, 0, signature=signature, attr_specs=[])
 
     assert ast.literal_eval(row["tensor_view_shapes"]) == (
         ((2, 3), (2, 3), (2, 3)), (1,),
@@ -323,6 +323,212 @@ def test_atk_to_ttk_tensor_list_metadata_repeated_to_length():
         ("NZ", "NZ", "NZ"), "ND",
     )
     assert audit_case(case, signature, row, []) == []
+
+
+def _tf_tensor_case(range_values, length=2):
+    return {
+        "id": 0,
+        "name": "aclnnExample",
+        "inputs": [
+            {
+                "name": "x", "type": "tensors", "required": True,
+                "dtype": "int8", "shape": [16, 16],
+                "range_values": range_values, "length": length,
+                "format": "ND",
+            },
+        ],
+    }
+
+
+_TL_SIGNATURE = [
+    {"name": "x", "tensor_list": True, "output": False, "optional": False},
+]
+
+
+def test_atk_to_ttk_tensor_list_range_values_cases():
+    cases = [
+        (0, [((0, 0), (0, 0))]),
+        ([2, 10], [((2, 2), (10, 10))]),
+        ([[1, 10]], [((1, 10), (1, 10))]),
+        ([[1, 10], [2, 18]], [((1, 10), (2, 18))]),
+    ]
+    for range_values, expected in cases:
+        row = convert_case(
+            _tf_tensor_case(range_values), 0,
+            signature=_TL_SIGNATURE, attr_specs=[],
+        )
+        assert ast.literal_eval(row["input_data_ranges"]) == tuple(expected)
+
+
+def test_atk_to_ttk_object_range_values_follow_length():
+    obj_a = {"name": "nd", "mean": [-100, 100], "std": [1, 25]}
+    obj_b = {"name": "nd", "mean": [-50, 50], "std": [2, 10]}
+    for range_values in (
+        obj_a,
+        [obj_a, obj_b],
+        [[obj_a, obj_b]],
+        [[obj_a, obj_b], [obj_b, obj_a]],
+    ):
+        row = convert_case(
+            _tf_tensor_case(range_values), 0,
+            signature=_TL_SIGNATURE, attr_specs=[],
+        )
+        assert ast.literal_eval(row["input_data_ranges"]) == (
+            ((None, None), (None, None)),
+        )
+    expected_attrs = [
+        (obj_a, [obj_a, obj_a]),
+        ([obj_a, obj_b], [obj_a, obj_b]),
+        ([[obj_a, obj_b]], [obj_a, obj_a]),
+        ([[obj_a, obj_b], [obj_b, obj_a]], [obj_a, obj_b]),
+    ]
+    for range_values, expected in expected_attrs:
+        row = convert_case(
+            _tf_attr_case(range_values), 0,
+            signature=[], attr_specs=_TL_ATTR_SPECS,
+        )
+        assert ast.literal_eval(row["attributes"])["tensorShape"] == expected
+
+
+def test_atk_to_ttk_tensor_list_range_values_length_mismatch_uses_first():
+    row = convert_case(
+        _tf_tensor_case([1, 2, 3]), 0,
+        signature=_TL_SIGNATURE, attr_specs=[],
+    )
+    assert ast.literal_eval(row["input_data_ranges"]) == (
+        ((1, 1), (1, 1)),
+    )
+    row = convert_case(
+        _tf_tensor_case([[1, 10], [2, 18], [3, 20]]), 0,
+        signature=_TL_SIGNATURE, attr_specs=[],
+    )
+    assert ast.literal_eval(row["input_data_ranges"]) == (
+        ((1, 10), (1, 10)),
+    )
+
+
+def _tf_attr_case(range_values, length=2):
+    return {
+        "id": 0,
+        "name": "aclnnExample",
+        "inputs": [
+            {
+                "name": "tensorShape", "type": "attrs", "required": True,
+                "dtype": "int64", "range_values": range_values, "length": length,
+            },
+        ],
+    }
+
+
+_TL_ATTR_SPECS = [{"name": "tensorShape", "type": "aclIntArray*"}]
+
+
+def test_atk_to_ttk_attr_list_range_values_cases():
+    cases = [
+        (0, [0, 0]),
+        ([2, 10], [2, 10]),
+        ([[1, 10]], [1, 1]),
+        ([[1, 10], [2, 18]], [1, 2]),
+    ]
+    for range_values, expected in cases:
+        row = convert_case(
+            _tf_attr_case(range_values), 0,
+            signature=[], attr_specs=_TL_ATTR_SPECS,
+        )
+        assert ast.literal_eval(row["attributes"])["tensorShape"] == expected
+
+
+def test_atk_to_ttk_range_values_2d_inner_must_have_length_two():
+    with pytest.raises(ValueError, match="INVALID_RANGE_VALUES_SHAPE"):
+        convert_case(
+            _tf_tensor_case([[1, 10, 20]]), 0,
+            signature=_TL_SIGNATURE, attr_specs=[],
+        )
+    with pytest.raises(ValueError, match="INVALID_RANGE_VALUES_SHAPE"):
+        convert_case(
+            _tf_attr_case([[1, 10, 20]]), 0,
+            signature=[], attr_specs=_TL_ATTR_SPECS,
+        )
+
+
+def test_atk_to_ttk_attr_list_range_values_length_mismatch_uses_first():
+    row = convert_case(
+        _tf_attr_case([2, 10, 18]), 0,
+        signature=[], attr_specs=_TL_ATTR_SPECS,
+    )
+    assert ast.literal_eval(row["attributes"])["tensorShape"] == [2, 2]
+
+
+def test_atk_generator_expands_range_values_by_length(tmp_path):
+    sig_file = tmp_path / "sigs.txt"
+    sig_file.write_text(
+        "aclnnExample aclnnStatus aclnnExampleGetWorkspaceSize("
+        "const aclTensorList* x, const aclIntArray* tensorShape, "
+        "int64_t dtype, aclTensor* out, uint64_t* workspaceSize, "
+        "aclOpExecutor** executor)\n",
+        encoding="utf-8",
+    )
+    obj_a = {"name": "nd", "mean": [-100, 100], "std": [1, 25]}
+    obj_b = {"name": "nd", "mean": [-50, 50], "std": [2, 10]}
+    specs = [
+        (0, [0, 0], [0, 0]),
+        ([2, 10], [[2], [10]], [[2], [10]]),
+        ([[1, 10]], [[1, 10], [1, 10]], [[1, 10], [1, 10]]),
+        ([[1, 10], [2, 18]], [[1, 10], [2, 18]], [[1, 10], [2, 18]]),
+        (obj_a, [obj_a, obj_a], [obj_a, obj_a]),
+        ([obj_a, obj_b], [[obj_a], [obj_b]], [[obj_a], [obj_b]]),
+        ([[obj_a, obj_b]], [[obj_a, obj_b], [obj_a, obj_b]], [[obj_a, obj_b], [obj_a, obj_b]]),
+        ([[obj_a, obj_b], [obj_b, obj_a]], [[obj_a, obj_b], [obj_b, obj_a]], [[obj_a, obj_b], [obj_b, obj_a]]),
+        ([2, 10, 18], [[2], [2]], [[2], [2]]),
+        ([[1, 10], [2, 18], [3, 20]], [[1, 10], [1, 10]], [[1, 10], [1, 10]]),
+    ]
+    cases = []
+    for idx, (rv, _, _) in enumerate(specs):
+        cases.append({
+            "id": idx, "name": "aclnnExample", "aclnn_name": "aclnnExample",
+            "outputs": "out",
+            "inputs": [
+                {"name": "x", "type": "tensors", "required": True, "dtype": "int8",
+                 "shape": [16, 16], "range_values": rv, "length": 2, "format": "ND"},
+                {"name": "tensorShape", "type": "attrs", "required": True,
+                 "dtype": "int64", "range_values": rv, "length": 2},
+                {"name": "dtype", "type": "attr", "required": True, "dtype": "int64",
+                 "range_values": 0, "length": None},
+            ],
+        })
+    cases_file = tmp_path / "cases.json"
+    cases_file.write_text(json.dumps(cases), encoding="utf-8")
+    out_py = tmp_path / "out.py"
+    run = subprocess.run(
+        [
+            sys.executable, str(ROOT / "executer" / "resources" / "generator.py"),
+            str(cases_file), "-o", str(out_py),
+            "--signatures", str(sig_file),
+            "--acc-config", str(ROOT / "executer" / "resources" / "acc_config.txt"),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    expanded = json.loads((tmp_path / "cases_expanded.json").read_text(encoding="utf-8"))
+    for case, (_, expected_x, expected_attrs) in zip(expanded, specs):
+        inputs = case["inputs"]
+        assert [item["range_values"] for item in inputs[0]] == expected_x
+        assert all("length" not in item for item in inputs[0])
+        assert [item["range_values"] for item in inputs[1]] == expected_attrs
+        assert all("length" not in item for item in inputs[1])
+
+
+def test_atk_to_ttk_expanded_attr_entries_unwrap_single_value_lists():
+    case = {
+        "id": 0,
+        "name": "aclnnExample",
+        "inputs": [[
+            {"name": "tensorShape", "type": "attrs", "range_values": [2]},
+            {"name": "tensorShape", "type": "attrs", "range_values": [10]},
+        ]],
+    }
+    row = convert_case(case, 0, signature=[], attr_specs=_TL_ATTR_SPECS)
+    assert ast.literal_eval(row["attributes"])["tensorShape"] == [2, 10]
 
 
 @pytest.mark.parametrize("weight_format", ["ND", "NZ"])
@@ -344,7 +550,7 @@ def test_grouped_matmul_int4_weight_preserves_native_int4(weight_format):
             {
                 "name": "weight", "type": "tensors", "shape": [1, 16, 30],
                 "dtype": "int4", "format": weight_format, "length": 1,
-                "range_values": [-10, 19],
+                "range_values": [[-10, 19]],
             },
             {
                 "name": "out", "type": "tensors", "shape": [2, 32],
@@ -353,7 +559,7 @@ def test_grouped_matmul_int4_weight_preserves_native_int4(weight_format):
         ],
     }
 
-    row = convert_case(case, 0, signature=signature, attr_names=[])
+    row = convert_case(case, 0, signature=signature, attr_specs=[])
 
     assert ast.literal_eval(row["tensor_view_shapes"]) == (
         ((2, 16),), ((1, 16, 30),), ((2, 32),),
@@ -385,7 +591,7 @@ def test_int32_case_passes_through_without_repacking():
         ],
     }
 
-    row = convert_case(case, 0, signature=signature, attr_names=[])
+    row = convert_case(case, 0, signature=signature, attr_specs=[])
 
     assert ast.literal_eval(row["tensor_view_shapes"]) == (
         ((2, 16),), ((16, 4),),
@@ -421,7 +627,7 @@ def test_grouped_matmul_int4_multi_weight_preserves_each_tensor():
         ],
     }
 
-    row = convert_case(case, 0, signature=signature, attr_names=[])
+    row = convert_case(case, 0, signature=signature, attr_specs=[])
 
     assert ast.literal_eval(row["tensor_view_shapes"]) == (
         ((2, 16),), ((16, 32), (16, 32)), ((2, 32),),
@@ -443,7 +649,7 @@ def test_grouped_matmul_a8w4_without_offset_normalizes_group_list_type_to_count(
         ],
     }
 
-    row = convert_case(case, 0, signature=[], attr_names=["groupListType"])
+    row = convert_case(case, 0, signature=[], attr_specs=[{"name": "groupListType", "type": "int64"}])
 
     assert ast.literal_eval(row["attributes"])["groupListType"] == 1
 
@@ -459,7 +665,7 @@ def test_grouped_matmul_a8w8_without_offset_preserves_type_two():
         ],
     }
 
-    row = convert_case(case, 0, signature=[], attr_names=["groupListType"])
+    row = convert_case(case, 0, signature=[], attr_specs=[{"name": "groupListType", "type": "int64"}])
 
     assert ast.literal_eval(row["attributes"])["groupListType"] == 2
 
@@ -477,7 +683,7 @@ def test_grouped_matmul_with_offset_preserves_group_list_type():
         ],
     }
 
-    row = convert_case(case, 0, signature=[], attr_names=["groupListType"])
+    row = convert_case(case, 0, signature=[], attr_specs=[{"name": "groupListType", "type": "int64"}])
 
     assert ast.literal_eval(row["attributes"])["groupListType"] == 0
 
@@ -915,6 +1121,10 @@ def test_execution_valid():
     value = {
         "status": "completed", "mode": "real", "passed": 8, "failed": 2,
         "total": 10, "records": [], "engine_error": None,
+        "plog": {
+            "status": "not_applicable",
+            "remote_plog_dir": "/var/log/npu/slog",
+        },
     }
     assert va.validate_execution(value) == []
 
@@ -1047,47 +1257,66 @@ def test_executor_accepts_generated_kwargs_args_binding(tmp_path):
 
 
 def test_scene_scan_non_quant_ok():
-    errors, warnings = va.validate_scene_scan({"has_quant_scenarios": False})
+    errors, warnings = va.validate_scene_scan({"has_scenarios": False})
     assert errors == [] and warnings == []
 
 
 def test_scene_scan_requires_bool():
-    errors, _ = va.validate_scene_scan({"has_quant_scenarios": "yes"})
+    errors, _ = va.validate_scene_scan({"has_scenarios": "yes"})
     assert any("must be bool" in e for e in errors)
 
 
-def test_scene_scan_quant_requires_modes():
-    errors, _ = va.validate_scene_scan({"has_quant_scenarios": True})
-    assert any("quant_modes" in e for e in errors)
+def test_scene_scan_quant_requires_devices():
+    errors, _ = va.validate_scene_scan({"has_scenarios": True})
+    assert any("device_types" in e for e in errors)
+    assert any("devices" in e for e in errors)
 
 
 def test_scene_scan_valid_combo():
     value = {
-        "has_quant_scenarios": True,
-        "quant_modes": ["per_tensor"],
-        "quant_widths_by_mode": {"per_tensor": ["int8", "fp16"]},
-        "valid_combos": [{"mode": "per_tensor", "width": "int8"}],
-        "evidence": [{"mode": "per_tensor", "width": "int8", "src_text": "doc:12"}],
+        "has_scenarios": True,
+        "operator": "aclnnFoo",
+        "device_types": ["Atlas A2 训练系列产品"],
+        "devices": [
+            {
+                "device": "Atlas A2 训练系列产品",
+                "templates": [
+                    {
+                        "template": "非量化",
+                        "definition": "非量化模板",
+                        "unsupported_features": [],
+                        "feature_params": [],
+                    },
+                ],
+            },
+        ],
     }
     errors, warnings = va.validate_scene_scan(value)
     assert errors == []
+    assert warnings == []
 
 
-def test_scene_scan_combo_width_not_listed():
+def test_scene_scan_device_not_in_device_types():
     value = {
-        "has_quant_scenarios": True,
-        "quant_modes": ["per_tensor"],
-        "quant_widths_by_mode": {"per_tensor": ["int8"]},
-        "valid_combos": [{"mode": "per_tensor", "width": "fp16"}],
-        "evidence": [],
+        "has_scenarios": True,
+        "operator": "aclnnFoo",
+        "device_types": ["Atlas A2 训练系列产品"],
+        "devices": [
+            {
+                "device": "Atlas A3 训练系列产品",
+                "templates": [
+                    {"template": "非量化", "definition": "非量化模板"},
+                ],
+            },
+        ],
     }
     errors, _ = va.validate_scene_scan(value)
-    assert any("not in quant_widths_by_mode" in e for e in errors)
+    assert any("not in top-level device_types" in e for e in errors)
 
 
-def test_scene_scan_false_with_modes_warns():
+def test_scene_scan_false_with_devices_warns():
     _, warnings = va.validate_scene_scan(
-        {"has_quant_scenarios": False, "quant_modes": ["per_tensor"]}
+        {"has_scenarios": False, "device_types": ["Atlas A2 训练系列产品"]}
     )
     assert any("non-empty" in w for w in warnings)
 

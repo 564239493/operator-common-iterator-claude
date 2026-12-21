@@ -1,8 +1,5 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """
-版权信息：华为技术有限公司，版本所有(C) 2025-2025
-修改记录：2025/12/23 20:34
 功能：定义tensor参数的shape构建
 """
 import json
@@ -25,7 +22,8 @@ logger = LazyLogger()
 
 class ParamShapeModel(CommonDispatcher):
     def __init__(self, operator_name, shape_definitions_file_path=None, shape_pools: Dict[str, List] = None,
-                 shape_strategy: Dict[str, SingleShapeStrategy] = None):
+                 shape_strategy: Dict[str, SingleShapeStrategy] = None,
+                 atk_coverage_sampler=None, axis_constraints: Dict = None):
         # shape_pools: Dict[str, List], shape_strategies: Dict[str, SingleShapeStrategy]
         self.shape_definitions_file_path = shape_definitions_file_path
         self.operator_name = operator_name
@@ -36,6 +34,58 @@ class ParamShapeModel(CommonDispatcher):
             self.shape_pools, self.shape_strategies = ParamShapeModel.init_shape_model_definition(
                 self.shape_definitions_file_path)
         self.param_counter = defaultdict(lambda: defaultdict(int))
+        # ATK 覆盖规则 3：优选轴值感知采样（约束优先 → 优选 → 探索）
+        self.atk_coverage_sampler = atk_coverage_sampler
+        self.axis_constraints = axis_constraints or {}
+        # 逐参数轴槽位统计：{param: {"slots": n, "non_preferred": m, "constrained": k}}
+        # constrained = 约束把优选值全排除、只能取非优选的槽位（豁免登记）
+        self.axis_stats: Dict[str, Dict[str, int]] = defaultdict(
+            lambda: {"slots": 0, "non_preferred": 0, "constrained": 0})
+
+    def _sample_axis_value(self, param_name, pool_name: str, pool, axis_idx: int = None):
+        """规则 3 统一采样入口：约束优先 → 优选占比 → 原混合采样。
+
+        优先级：文档静态轴约束 > 优选占比（≥80% 硬门槛）> 探索多样性。
+        - 优选候选 = 39 优选值 ∩ 池范围 ∩ 静态轴约束过滤
+        - 优选候选非空：非优选预算将超 20% 或 85% 概率 → 取优选
+        - 优选候选为空（约束钉死非优选值）：从池取值，登记 constrained 豁免
+        - 跨参数约束不在此处理，交 Z3 校正兜底
+        """
+        sampler = self.atk_coverage_sampler
+        if sampler is None or not pool:
+            return self.hybrid_sampling_shape_value(param_name, pool_name, pool)
+
+        pool_values = list(pool)
+        lo, hi = min(pool_values), max(pool_values)
+        axis_spec = self.axis_constraints.get(param_name, {}).get(axis_idx) \
+            if axis_idx is not None else None
+        preferred_candidates = [
+            v for v in sampler.preferred_values_in_range(lo, hi)
+            if sampler.axis_constraint_allows(axis_spec, v)
+        ]
+        stats = self.axis_stats[param_name]
+        budget = sampler.get_non_preferred_budget()
+
+        # 约束钉死非优选（或池范围内无优选值）→ 约束优先，登记豁免
+        if not preferred_candidates:
+            value = self.hybrid_sampling_shape_value(param_name, pool_name, pool)
+            stats["slots"] += 1
+            if not sampler.is_preferred_axis_value(value):
+                stats["non_preferred"] += 1
+                stats["constrained"] += 1
+            return value
+
+        # 预算封顶：本槽若取非优选将超预算 → 强制优选（确定性保证 ≥80%）
+        would_exceed = (stats["non_preferred"] + 1) / (stats["slots"] + 1) > budget
+        if would_exceed or random.random() < 0.85:
+            value = random.choice(preferred_candidates)
+        else:
+            value = self.hybrid_sampling_shape_value(param_name, pool_name, pool)
+
+        stats["slots"] += 1
+        if not sampler.is_preferred_axis_value(value):
+            stats["non_preferred"] += 1
+        return value
 
     @staticmethod
     def init_shape_model_definition(shape_definitions_file_path=None) -> Tuple[Dict[str, List],
@@ -222,7 +272,8 @@ class ParamShapeModel(CommonDispatcher):
             choose_shape_value = ParamModelConfig.TENSOR_SHAPE_MIN_VALUE
             for _ in range(ParamModelConfig.RANDOM_GENERATE_SHAPE_TIME_LIMIT):
                 if param_name:
-                    choose_value = self.hybrid_sampling_shape_value(param_name, pool_name, pool)
+                    # 规则 3：约束优先 → 优选占比 → 原混合采样
+                    choose_value = self._sample_axis_value(param_name, pool_name, pool, axis_idx=index)
                 else:
                     choose_value = random.choice(pool)
                     self.param_counter[param_name][pool_name] += 1
@@ -254,14 +305,21 @@ class ParamShapeModel(CommonDispatcher):
         current_elements = 1
         for dim_index in range(dims - 1, -1, -1):
             if ParamShapeModel.is_feature_dim(dims, dim_index):
-                shape_value = self.hybrid_sampling_shape_value(param_name, strategy_pool_name, strategy_pool)
+                # 规则 3：特征维走统一采样入口（约束优先 → 优选 → 原混合采样）
+                shape_value = self._sample_axis_value(param_name, strategy_pool_name, strategy_pool,
+                                                      axis_idx=dim_index)
                 choose_shape_value = ParamShapeModel.tensor_elements_limit_check(current_elements, shape_value)
                 self.param_counter[param_name][strategy_pool_name] += 1
             else:
                 candidate_pool = self.get_candidate_pool(dims)
                 choose_shape_value = 1
                 for _ in range(ParamModelConfig.RANDOM_GENERATE_SHAPE_TIME_LIMIT):
-                    choose_value = random.choice(candidate_pool)
+                    if self.atk_coverage_sampler is not None:
+                        # 规则 3：非特征维也走统一采样入口
+                        choose_value = self._sample_axis_value(param_name, "candidate_pool", candidate_pool,
+                                                               axis_idx=dim_index)
+                    else:
+                        choose_value = random.choice(candidate_pool)
                     choose_shape_value = ParamShapeModel.tensor_elements_limit_check(current_elements, choose_value)
             strategy_shape[dim_index] = choose_shape_value
             current_elements *= choose_shape_value
