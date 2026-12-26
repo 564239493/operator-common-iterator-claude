@@ -129,7 +129,8 @@ class TestCaseGenerator:
         dim_axes_config_path: str | None = None,
         dim_axes_scene: str | None = None,
         dim_axes_enabled: bool = True,
-        atk_coverage_enabled: bool = False,
+        handle_fn=None,
+        handle_kwargs=None,
     ) -> None:
         if not isinstance(json_constraints, dict):
             raise TypeError(
@@ -146,7 +147,9 @@ class TestCaseGenerator:
         self._dim_axes_config_path = dim_axes_config_path
         self._dim_axes_scene = dim_axes_scene
         self._dim_axes_enabled = dim_axes_enabled
-        self._atk_coverage_enabled = atk_coverage_enabled
+        # 可选的处理函数替换（ATK 覆盖新路径用）；None 时走原 single_operator_handle
+        self._handle_fn = handle_fn
+        self._handle_kwargs = dict(handle_kwargs or {})
         logger.debug(
             "TestCaseGenerator: operator=%s count_default=%d seed=%s platforms=%d",
             self._operator_name, DEFAULT_COUNT, seed, len(self._supported_platforms),
@@ -208,7 +211,8 @@ class TestCaseGenerator:
                 count,
             )
             try:
-                cases = single_operator_handle(
+                handler = self._handle_fn or single_operator_handle
+                cases = handler(
                     operator_constraint=self._constraints,
                     platform=platform,
                     case_num=count,
@@ -221,13 +225,16 @@ class TestCaseGenerator:
                     dim_axes_scene=self._dim_axes_scene,
                     dim_axes_enabled=self._dim_axes_enabled,
                     seed=self._seed if self._seed is not None else 42,
-                    atk_coverage_enabled=self._atk_coverage_enabled,
+                    **self._handle_kwargs,
                 )
             except Exception as gen_err:
                 platform_logger.exception(
                     "single_operator_handle failed for platform=%s, operator=%s: %s",
                     platform, self._operator_name, gen_err,
                 )
+                # 覆盖规则路径失败必须显式暴露，不吞异常
+                if self._handle_fn is not None:
+                    raise
             finally:
                 if jsonl_save_path is not None:
                     DataHandleUtil.convert_jsonl_to_json(

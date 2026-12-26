@@ -73,6 +73,7 @@ KNOWN_TOP_LEVEL_KEYS = frozenset({
     "operator_src_source", "operator_src_snapshot",
     "mode", "server_config", "max_iterations", "constraint_check",
     "case_count", "human_checkpoint_round", "human_constraints_upload",
+    "atk_coverage", "atk_coverage_mode",
     "human_checkpoint_resolved_iteration", "operator_family",
     "test_framework", "ttk_plugin", "ttk_plugin_root", "csv_plugin", "hs_scenario_mode", "run_scope", "scene", "scenes",
     "execution_strategy", "operator_category", "operator_category_evidence",

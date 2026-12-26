@@ -726,6 +726,7 @@ def generate_platform_outputs(
     jsonl_save_path: Path,
     output_dir: Path,
     layout_param: str | None = None,
+    only_platform: str | None = None,
 ) -> tuple[dict[str, Path], dict[str, int], dict[str, Path]]:
     """逐平台生成 JSONL，并在该平台结束时立即转换为正式 JSON 产物。
 
@@ -750,6 +751,11 @@ def generate_platform_outputs(
     per_scene_counts = [base + (1 if i < rem else 0) for i in range(n_scenes)]
 
     platforms = base_generator.supported_platforms or [RunPlatform.DEFAULT_PLATFORM.value]
+    if only_platform is not None:
+        if only_platform not in platforms:
+            raise RuntimeError(
+                f"only_platform {only_platform!r} is not in supported platforms {platforms}")
+        platforms = [only_platform]
     per_platform_paths: dict[str, Path] = {}
     per_platform_counts: dict[str, int] = {}
     checkpoint_paths: dict[str, Path] = {}
@@ -1033,7 +1039,7 @@ def _main() -> int:
             "不取本参数的文件名"
         ),
     )
-    parser.add_argument("--count", type=int, default=10)
+    parser.add_argument("--count", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--combination-strategy",
@@ -1073,13 +1079,17 @@ def _main() -> int:
         action="store_true",
         default=False,
         help=(
-            "启用 ATK 用例覆盖规则（docs/用例覆盖规则规范v2.md）。"
-            "仅 ATK 流程生效（TTK 走 dim_axes 不受影响）。"
-            "生成侧：规则5 ndim 域内权重抽样；规则12 浮点 Tensor 4 档分布；"
-            "规则14 list 长度 8 档；规则3 优选轴值预算；规则10 标量前置落值。"
-            "生成完成后自动跑 validate_atk_coverage.py（advisory），GAP 摘要"
-            "写入 generation_summary.json 的 atk_coverage 字段。"
+            "启用 ATK 用例覆盖规则 v2（规则配置 agent/generators/configs/atk_coverage_v2.json）。"
+            "仅 test_framework=atk 生效；必须同时显式给出 --count。"
+            "生成后自动跑 validate_atk_coverage.py（21 条规则），GAP 摘要写入 "
+            "generation_summary.json 的 atk_coverage 字段。"
         ),
+    )
+    parser.add_argument(
+        "--atk-coverage-mode",
+        choices=("strict", "advisory"),
+        default="strict",
+        help="只记录到 generation_summary.json 的 atk_coverage.mode；当前 GATE 对 GAP 只记 warnings，不阻断",
     )
     parser.add_argument(
         "--platform",
@@ -1134,6 +1144,12 @@ def _main() -> int:
         ),
     )
     args = parser.parse_args()
+    atk_coverage_active = _atk_coverage_active(args)
+    if args.count is None:
+        if atk_coverage_active:
+            raise SystemExit(
+                "--atk-coverage 需要显式指定 --count：N 取传入的 case_count，不用默认值")
+        args.count = 10
     if args.count < 1:
         raise SystemExit("count must be positive")
     if args.csv_plugin and args.test_framework != "ttk":
@@ -1214,7 +1230,6 @@ def _main() -> int:
         pict_enabled=not getattr(args, "disable_pict", False),
         row_completion_mode=getattr(args, "row_completion", "off"),
         row_completion_target_columns=_row_completion_targets(args),
-        atk_coverage_enabled=getattr(args, "atk_coverage", False) and args.test_framework == "atk",
     )
     output_dir = output_path.parent
     generation_status_path = output_dir / "generation_status.json"
@@ -1267,6 +1282,14 @@ def _main() -> int:
             for scene in dim_axes_scenes
         ]
     else:
+        coverage_handle_fn = None
+        coverage_handle_kwargs = None
+        if atk_coverage_active:
+            # 覆盖规则路径：组合根换成覆盖规则的生成入口，关闭开关时不导入新包
+            from agent.generators.atk_coverage.generate import coverage_single_operator_handle
+
+            coverage_handle_fn = coverage_single_operator_handle
+            coverage_handle_kwargs = {"output_dir": str(output_path.parent)}
         scene_generators = [(
             None,
             TestCaseGenerator(
@@ -1277,7 +1300,8 @@ def _main() -> int:
                 dim_axes_enabled=dim_axes_enabled,
                 row_completion_mode=getattr(args, "row_completion", "off"),
                 row_completion_target_columns=_row_completion_targets(args),
-                atk_coverage_enabled=getattr(args, "atk_coverage", False),
+                handle_fn=coverage_handle_fn,
+                handle_kwargs=coverage_handle_kwargs,
             ),
         )]
     generator = scene_generators[0][1]
@@ -1324,9 +1348,27 @@ def _main() -> int:
                 layout_param=layout_param,
             )
     else:
+        coverage_platform = None
+        if atk_coverage_active:
+            # 只生成选中的执行平台：5 个 product_support 平台各生成 N 条只有 1 个进
+            # cases.json，N 大时是 5 倍求解量（N=30000 时不可接受）。
+            _supported = list(generator.supported_platforms or [])
+            if _supported:
+                coverage_platform, _coverage_reason = _select_execution_platform(
+                    {p: Path(p) for p in _supported},
+                    args.platform,
+                    args.server_config,
+                    scene_platform=_scene_platform_preference(output_dir),
+                    strict=False,
+                )
+                logger.info(
+                    "atk-coverage: generating only selected platform %s (%s)",
+                    coverage_platform, _coverage_reason,
+                )
         per_platform_paths, per_platform_counts, checkpoint_paths = generate_platform_outputs(
             scene_generators, args.count, jsonl_save_path, output_dir,
             layout_param=layout_param,
+            only_platform=coverage_platform if atk_coverage_active else None,
         )
 
     # ── Execution platform selection (unified for atk and ttk) ──────────
@@ -1610,7 +1652,6 @@ def _main() -> int:
     _atomic_write_text(
         cases_json_path, selected_source.read_text(encoding="utf-8"),
     )
-
     if (
             args.test_framework == "ttk"
             and csv_plugin_path is None
@@ -2035,9 +2076,13 @@ def _main() -> int:
         summary["dim_axes"] = dim_axes_coverage
     # ATK 覆盖规则闭环：--atk-coverage 启用时生成完自动跑 Validator（advisory），
     # GAP 摘要写入 generation_summary，报告落盘 cases 同目录 atk_coverage_report.json
-    if getattr(args, "atk_coverage", False) and args.test_framework == "atk":
+    if _atk_coverage_active(args):
         summary["atk_coverage"] = _run_atk_coverage_validation(
-            cases_json_path, constraints_path)
+            cases_json_path, constraints_path, n=args.count)
+        if isinstance(summary["atk_coverage"], dict):
+            summary["atk_coverage"]["mode"] = getattr(args, "atk_coverage_mode", "strict")
+            summary["atk_coverage"]["n_below_spec"] = bool(
+                isinstance(args.count, int) and args.count < 200)
     summary["artifact_hashes"] = {
         "selected_execution_file": _sha256(selected_source),
         "cases_json": _sha256(cases_json_path),
@@ -2065,23 +2110,34 @@ def _main() -> int:
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 
+def _atk_coverage_active(args) -> bool:
+    """--atk-coverage 只对 test_framework=atk 生效；TTK/dim_axes/HS/csv-plugin 路径一律忽略（组合免疫）。"""
+    return bool(getattr(args, "atk_coverage", False)) and getattr(args, "test_framework", "") == "atk"
+
+
 def _run_atk_coverage_validation(
         cases_path: Path,
         constraints_path: Path | None,
         sys_executable: str | None = None,
+        n: int | None = None,
 ) -> dict | None:
     """生成后自动跑 ATK 用例覆盖规则 Validator（advisory，不阻断生成）。
 
     仅 --atk-coverage 启用时调用；GAP 摘要返回给调用方写入 generation_summary
     的 atk_coverage 字段，报告落盘 cases.json 同目录 atk_coverage_report.json
-    （validator 默认行为）。校验失败时返回 {"error": ...}，不抛出——闭环是
-    锦上添花不是必经门禁。
+    （validator 默认行为）。校验失败时返回 {"error": ...}，不抛出（生成期 advisory；
+    阻断由 GATE 门禁负责）。
     """
     try:
         import subprocess
         import sys as _sys
 
         report_path = cases_path.parent / "atk_coverage_report.json"
+        try:
+            # 先删旧报告，避免校验器崩溃时读到上一轮
+            report_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         cmd = [
             sys_executable or _sys.executable,
             str(Path(__file__).resolve().parent / "validate_atk_coverage.py"),
@@ -2090,7 +2146,10 @@ def _run_atk_coverage_validation(
         ]
         if constraints_path and Path(constraints_path).is_file():
             cmd += ["--constraints", str(constraints_path)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if isinstance(n, int) and n > 0:
+            cmd += ["--n", str(n)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                              encoding="utf-8", errors="replace")
         if report_path.is_file():
             with open(report_path, "r", encoding="utf-8") as f:
                 report = json.load(f)
@@ -2107,12 +2166,17 @@ def _run_atk_coverage_validation(
                     if r.get("status") == "GAP"
                     for line in (r.get("gap_detail") or [])
                 ],
-                "validator_stdout_tail": proc.stdout.strip().splitlines()[-8:],
+                "validator_stdout_tail": (
+                    (proc.stdout or "").strip().splitlines()[-8:]
+                    if (proc.stdout or "").strip() else []
+                ),
+                "validator_exit": proc.returncode,
             }
         return {"error": f"validator exit={proc.returncode}, no report"}
     except Exception as exc:
         logger.warning("atk-coverage validation failed (advisory, skipped): %s", exc)
         return {"error": str(exc)}
+
 
 def _record_generation_failure(argv: list[str], exc: BaseException) -> None:
     """Best-effort terminal status for a failed TTK generation attempt."""

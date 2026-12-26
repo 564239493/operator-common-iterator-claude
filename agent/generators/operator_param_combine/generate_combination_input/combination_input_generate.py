@@ -41,7 +41,7 @@ class CombinationInputDataModel(BaseModel):
 
 class CombinationInputGenerate:
     def __init__(self, operator_rule_data: OperatorRule, case_num: int = 1, json_save_path: str = None,
-                 dim_axes_profile=None, dim_axes_scene=None, atk_coverage_sampler=None):
+                 dim_axes_profile=None, dim_axes_scene=None):
         self.operator_rule_data = operator_rule_data
         self.case_num = case_num
         self.choose_dtype_map_combination = None
@@ -49,11 +49,6 @@ class CombinationInputGenerate:
         self.json_save_path = json_save_path
         self.dim_axes_profile = dim_axes_profile
         self.dim_axes_scene = dim_axes_scene
-        self.atk_coverage_sampler = atk_coverage_sampler
-        # ATK 覆盖规则 12 的固定取值（profile_name → range_values/outlier_values），
-        # 在 generate_range_value_property_by_dtype 阶段写入，
-        # 在 case_generate.py 阶段读取注入 InputCaseConfig。
-        self.atk_coverage_fixed_values: Dict[str, Dict[str, Any]] = {}
         self.constraint_generate = CombinationConstraintGenerate(operator_rule_data)
 
     @staticmethod
@@ -125,43 +120,6 @@ class CombinationInputGenerate:
         """
         logger.debug(f"Start generate parameter length, "
                      f"operator name: '{self.operator_rule_data.operator_name}', param name: '{param_name}'")
-        # ATK 覆盖规则 14：长度域 1..128 均匀划分为 8 个等价类，等权抽样（ATK 流程）。
-        # 文档约束优先：
-        #   - array_length 声明为离散枚举（int 值）→ 走原逻辑（文档值优先，PICT 等权组合）
-        #   - array_length 声明为区间且跨度 ≥ 一个档位宽 → 8 档按区间夹取
-        #   - 区间窄于一个档位 → 走原逻辑（{lo,mid,hi} 保多样性）
-        #   - 无声明 → 全量 8 档
-        if self.atk_coverage_sampler is not None:
-            param_attribute = self.get_param_attribute(param_name)
-            length_items = None
-            if param_attribute is not None:
-                length_value, _ = DataHandleUtil.get_relevant_attribute_value(
-                    param_name, param_attribute.array_length, "array_length")
-                length_items = length_value or []
-            has_discrete = any(isinstance(item, int) for item in length_items)
-            has_range = any(isinstance(item, list) and len(item) >= 2 for item in length_items)
-            if not length_items:
-                # 无声明 → 全量 8 档
-                length = self.atk_coverage_sampler.sample_list_length(None)
-                if length is not None:
-                    logger.debug(
-                        f"ATK coverage list_length sampled, operator name : '{self.operator_rule_data.operator_name}', "
-                        f"param name : '{param_name}', length : '{length}'")
-                    return [length]
-            elif has_range and not has_discrete:
-                # 区间声明 → 跨度够一个档位才 8 档夹取；窄区间回退原逻辑
-                range_item = next(item for item in length_items
-                                  if isinstance(item, list) and len(item) >= 2)
-                clo, chi = range_item[0], range_item[1]
-                if chi - clo >= 16:
-                    length = self.atk_coverage_sampler.sample_list_length((clo, chi))
-                    if length is not None:
-                        logger.debug(
-                            f"ATK coverage list_length sampled, operator name : '{self.operator_rule_data.operator_name}', "
-                            f"param name : '{param_name}', length : '{length}', constraint : '[{clo},{chi}]'")
-                        return [length]
-                # 窄区间 → 落回原逻辑
-            # 离散枚举声明 或 窄区间 → 原逻辑（文档值优先）
         param_attribute = self.get_param_attribute(param_name)
         if param_attribute is None:
             return None
@@ -336,38 +294,6 @@ class CombinationInputGenerate:
                 logger.info("length derive: no feasible length within 1..%d for '%s', length left open",
                             max_length, name)
 
-    def _ndim_coupled_with_other_params(self, param_name) -> bool:
-        """规则 5 门控：该参数的 dimension 是否出现在跨参数 shape 约束里。
-
-        如 len(out.shape) >= len(x.shape) 会在 PICT 层翻译为
-        out_dimension >= x_dimension ——两参数的 dimension 都被跨参数引用。
-        这类参数的 ndim 不能被 v2 单值钉死（单值会砍掉 PICT 组合空间，
-        恒假断言 → over_constrained 0 组合，2026-12-18 ForeachMaximumScalarV2
-        实证：x_dimension=4、out_dimension=2 违反 >= 关系整轮失败）。
-        只识别"单条表达式同时提及两个及以上参数的 shape/len/dimension"；
-        单参数自约束（如 x.shape[1]%16==0）不影响组合空间，不在此列。
-        """
-        try:
-            constraints = self.operator_rule_data.constraints_in_parameters or []
-            param_pat = re.compile(r"(?<![\w.])%s\s*\.\s*shape\b|(?<![\w.])len\s*\(\s*%s\s*\.\s*shape\s*\)"
-                                   % (re.escape(param_name), re.escape(param_name)))
-            for constraint in constraints:
-                expr = getattr(constraint, "expr", None)
-                if not isinstance(expr, str) or not expr.strip():
-                    continue
-                if not param_pat.search(expr):
-                    continue
-                # 该参数 shape 被提及；再看表达式是否还提及其它参数的 shape/len
-                other_pat = re.compile(
-                    r"(?<![\w.])(?P<p>[A-Za-z_]\w*)\s*\.\s*shape\b|len\s*\(\s*(?P<q>[A-Za-z_]\w*)\s*\.\s*shape\s*\)")
-                for match in other_pat.finditer(expr):
-                    for name in (match.group("p"), match.group("q")):
-                        if name and name != param_name:
-                            return True
-            return False
-        except Exception:
-            return False
-
     def generate_dimension_property(self, param_name) -> List[int] | None:
         """
         生成参数的shape属性包含的数据全集，用于构建combination，包含shape的维度以及生成其中取值的模型名称：
@@ -377,27 +303,6 @@ class CombinationInputGenerate:
         logger.debug(
             f"Start generate parameter shape property, "
             f"operator name : '{self.operator_rule_data.operator_name}', param name : '{param_name}'")
-        # ATK 覆盖规则 5：在参数声明的 ndim 域内按权重比例抽样（ATK 流程，dim_axes 为 None 时生效）。
-        # 权重表 5/20/20/20/20/1/1/1 是全量参考比例；参数域是子集时（如 [5,6]）
-        # 按子集内权重比例划分（20:1），不是对全量 1..8 抽样。
-        # 跨参数 shape 约束参与的参数除外：其 dimension 会被 PICT 翻成跨参数断言
-        # （out_dimension >= x_dimension），单值钉死会砍掉组合空间 → over_constrained；
-        # 这类参数退回声明域/默认域等权组合，交 PICT+Z3 联合求解。
-        if (self.atk_coverage_sampler is not None and self.dim_axes_profile is None
-                and not self._ndim_coupled_with_other_params(param_name)):
-            declared_dims = None
-            param_attribute = self.get_param_attribute(param_name)
-            if param_attribute is not None:
-                dim_value, _ = DataHandleUtil.get_relevant_attribute_value(
-                    param_name, param_attribute.dimensions, "dimensions")
-                if dim_value:
-                    declared_dims = dim_value
-            ndim = self.atk_coverage_sampler.sample_ndim(declared_dims)
-            if ndim is not None:
-                logger.debug(
-                    f"ATK coverage ndim sampled, operator name : '{self.operator_rule_data.operator_name}', "
-                    f"param name : '{param_name}', declared domain : '{declared_dims}', ndim : '{ndim}'")
-                return [ndim]
         param_attribute = self.get_param_attribute(param_name)
         if param_attribute is None:
             return None
@@ -573,40 +478,6 @@ class CombinationInputGenerate:
             dtype_list: dtype_list
         Returns: 所有关联的data_profile
         """
-        # ATK 覆盖规则 12：浮点 dtype 的 Tensor 参数按 8/16/24/32 权重抽 4 档之一。
-        # 文档约束优先：参数声明了 allowed_range_value（enum/range）→ 走原逻辑，
-        # 4 档分布只作用于"无取值声明"的浮点 Tensor（默认场景）。
-        # 一条用例（PICT 组合）里同一参数的所有 dtype 共用同一档位，
-        # 避免 fp16 走 uniform_small 而 fp32 走 normal 的不一致。
-        if self.atk_coverage_sampler is not None and data_type in ParamModelConfig.TENSOR_ATK_TYPE:
-            declared_range_values = None
-            param_attribute = self.get_param_attribute(param_name)
-            if param_attribute is not None:
-                declared_range_values, _ = DataHandleUtil.get_relevant_attribute_value(
-                    param_name, param_attribute.allowed_range_value, "allowed_range_value")
-            if not declared_range_values:
-                # 检查 dtype_list 是否全部是浮点类型
-                all_float = all(
-                    self.atk_coverage_sampler.is_float_dtype(
-                        DataHandleUtil.data_dtype_map(data_type, d))
-                    for d in dtype_list if d is not None
-                ) if dtype_list else False
-                if all_float and dtype_list:
-                    # 用第一个 dtype 做抽样判定（所有浮点 dtype 共用同一档）
-                    first_dtype = DataHandleUtil.data_dtype_map(data_type, dtype_list[0])
-                    profile_name, fixed = self.atk_coverage_sampler.sample_range_distribution(first_dtype)
-                    if profile_name is not None:
-                        # 记录固定取值，case_generate 阶段读取注入 InputCaseConfig
-                        self.atk_coverage_fixed_values[param_name] = fixed
-                        logger.debug(
-                            f"ATK coverage range_distribution sampled, operator : '{self.operator_rule_data.operator_name}', "
-                            f"param : '{param_name}', profile : '{profile_name}', dtype_list : '{dtype_list}'")
-                        return [profile_name]
-            else:
-                logger.debug(
-                    f"ATK coverage rule12 skipped, param : '{param_name}' has declared "
-                    f"allowed_range_value : '{declared_range_values}', use original logic")
-
         total_range_value_data = []
         for dtype_value in dtype_list:
             range_value_profile = self.generate_range_value_property_by_dtype(param_name, data_type=data_type,

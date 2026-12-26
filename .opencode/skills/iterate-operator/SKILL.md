@@ -1,7 +1,7 @@
 ---
 name: iterate-operator
 description: 编排算子约束提取、用例生成、执行、诊断和提示词优化闭环。用户要求运行或迭代算子测试流程时使用。
-argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"] [--src path] [--prompt path] [--supplement-constraints path] [--source-analysis-knowledge] [--max-iterations N] [--constraint-check-rounds N] [--case-count N] [--mode real|mock] [--server-config path] [--operator-family auto|aclnn|hs|torch_npu] [--test-framework auto|atk|ttk|constraints] [--ttk-plugin path] [--csv-plugin path] [--hs-scenario-mode original|planned] [--human-checkpoint-round N] [--human-constraints-upload] [--resume-run <run-dir>] [--batch-dir path] [--web]
+argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"] [--src path] [--prompt path] [--supplement-constraints path] [--source-analysis-knowledge] [--max-iterations N] [--constraint-check-rounds N] [--case-count N] [--atk-coverage] [--atk-coverage-mode strict|advisory] [--mode real|mock] [--server-config path] [--operator-family auto|aclnn|hs|torch_npu] [--test-framework auto|atk|ttk|constraints] [--ttk-plugin path] [--csv-plugin path] [--hs-scenario-mode original|planned] [--human-checkpoint-round N] [--human-constraints-upload] [--resume-run <run-dir>] [--batch-dir path] [--web]
 ---
 
 # 算子闭环迭代
@@ -31,6 +31,13 @@ argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"
    与 `max-iterations` 相互独立，check 通过提前结束。
    human-checkpoint-round=3（0=禁用）；迭代到该轮仍以 constraint_extraction 失败时，
    在下一轮开始前弹人工补充检查点（AskUserQuestion 四选一）。需 `max-iterations > 该值` 才有意义。
+
+   `--atk-coverage` 默认关闭（仅 `test_framework=atk` 生效）；打开 ATK 用例覆盖规则 v2
+   时**必须显式传 `--case-count N`**，不再吃默认 10。
+   `--atk-coverage-mode`（strict/advisory）可选；它只把一个值记进
+   `run_state.atk_coverage_mode` 和 `generation_summary.json.atk_coverage.mode`，
+   没有任何逻辑读它；覆盖规则 GAP 在 GATE 只记 warnings、不阻断
+   （生成后必须继续执行，靠执行修复完善用例）。
 
    `--human-constraints-upload` 默认关闭；开启时检查点为**四选一**（人工修复 / 人工补充 / 自动修复 / 立即停止），
    前 `human_checkpoint_round` 轮仍纯自动迭代，检查点之后每个失败轮都重新弹该四选一 （可逐轮切换）。 
@@ -70,7 +77,9 @@ argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"
     **不自动打开浏览器**。该旗标只影响是否自动开浏览器，不影响 server 与工作台可用性。
 2. 调用 `python scripts/init_run.py` 创建 run（透传 `--src`、`--ttk-plugin`、`--csv-plugin`、
    `--supplement-constraints`、`--source-analysis-knowledge`、`--operator-family`、`--test-framework`、
-   `--hs-scenario-mode`、`--constraint-check-rounds`、`--scenes "<场景描述>"` 等参数，
+   `--hs-scenario-mode`、`--constraint-check-rounds`、`--scenes "<场景描述>"`、`--atk-coverage`、
+   `--atk-coverage-mode`（可选；只把值写入 `run_state.atk_coverage_mode`，
+   没有任何逻辑读它，可以不传）等参数，
    `--scenes` 原文存 `run_state.scenes`（场景直输模式标记），
    `--batch-dir` 是目录批次内部参数不传）。该命令把外部文档只读复制到 run 的 `inputs/` 目录，
    后续 Agent 必须使用返回的 `operator_doc_snapshot`。若传入 `--src`，把算子
@@ -492,6 +501,15 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
              `fa_case_review` 门禁：FA 算子缺 decision/apply_result 时 HOLD）。
            - 判读结论**不合理**（`reasonable=false`）时整条 finding 按 skip 处理，不改 dim_axes/用例。
            `state=failed` 读 `status` JSON 的 `error` 字段（已有界摘录）报告 `generator_bug`，不自行解析日志。
+       4b. **ATK 覆盖规则体检（生成完成后自动执行一次）**：`state=complete` 且
+          `validate_artifacts.py cases` 通过后，若 `run_state.atk_coverage == true` 且
+          `run_state.test_framework == atk`：加载 `atk-coverage-check` 技能并执行
+          `python scripts/atk_coverage_md_report.py --cases <iter>/cases.json`
+          → 生成 `<iter>/atk_coverage_report.md`（同目录），并把控制台输出的检查概要
+          （各状态计数 + GAP 规则与 gap_detail + md 路径）转述给用户。
+          这是生成后的覆盖检查，**不是门禁**：GAP 如实记录、不阻断 advance；
+          GATE 阶段的检查由 validate-run 的「ATK 覆盖规则 v2 检查」负责，只记 warnings、不阻断。
+          未开启 atk_coverage 时跳过本步。
        5. **绝不在已有 `cases_<plat>.json` 时重跑 `generate_cases.py`**（`generate_platform_outputs:192`
           先 `target.unlink` 删 `cases_<plat>.json` 再生成，重跑=丢弃已完成平台数小时成果）；
           脱离进程被异常中止（部分平台有 cases、部分没有、缺 `generation_summary.json`）时

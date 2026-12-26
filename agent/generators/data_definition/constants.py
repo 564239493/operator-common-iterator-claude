@@ -36,6 +36,11 @@ class GlobalConfig:
     LENGTH_DERIVE_ENABLED = True
     # 由 dim_axes.json 匹配到场景的算子，shape 乘积不再受上限限制；其它算子照常受限。
     DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
+    # ATK 覆盖规则 v2 的新路径（atk_coverage）的单维上限：262145（39 个优选轴值里最大的）。
+    # None = 旧路径，仍按 65535；新路径在 correct_case 里临时设值，用完恢复。
+    ATK_COVERAGE_SHAPE_DIM_CAP = None
+    # ATK 覆盖新路径：把约束转换失败（fail-closed 丢弃）的原因收集进生成报告（默认关闭，旧路径不变）
+    ATK_COVERAGE_RECORD_CONVERSION_FAILURES = False
     # 不区分平台时，代码通用平台的关键字
     COMMON_PLATFORM = "common"
 

@@ -11,6 +11,15 @@ description: 从 constraints.json 生成 ATK JSON、TTK ACLNN CSV 或 torch_npu 
 python scripts/generate_cases.py --constraints <constraints.json> --output <cases.json> --count <N> --test-framework atk
 ```
 
+**ATK 覆盖规则 v2（仅 ATK）**：`run_state.atk_coverage == true` 时追加
+`--atk-coverage`；此时 `--count` 必须显式给出（N = `run_state.case_count`）。
+`--atk-coverage-mode`（strict/advisory）只是把一个值记进 `run_state.atk_coverage_mode`
+和 `generation_summary.json.atk_coverage.mode`，没有任何逻辑读它，门禁也不按覆盖 GAP
+阻断，所以可以不传。生成后自动跑 21 条规则的
+`scripts/validate_atk_coverage.py`（显式 UTF-8），摘要写入
+`generation_summary.json.atk_coverage`，报告落 `cases.json` 同目录
+`atk_coverage_report.json`；逐规则报告（含 GAP 明细）不要手工修改。
+
 **dim_axes 场景（命中时）**：场景由 `run_state.scene` 解析，无需额外 scene 参数。
 - 未在场景 `layouts` 声明的张量（如 `learnableSink`/`pseShift`/左padding/公共前缀）按
   参数卡 `shape_axes` + 场景轴取值范围组装 shape；无 `shape_axes` 才回退文档/角色 shape

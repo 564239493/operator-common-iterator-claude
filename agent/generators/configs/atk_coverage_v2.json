@@ -1,0 +1,299 @@
+{
+  "version": "2.0",
+  "parameters": {
+    "tolerance": 0.2
+  },
+  "preferred_axis_values": [
+    1,
+    2,
+    4,
+    7,
+    8,
+    9,
+    15,
+    17,
+    31,
+    33,
+    40,
+    48,
+    56,
+    63,
+    64,
+    65,
+    72,
+    127,
+    129,
+    192,
+    255,
+    257,
+    320,
+    448,
+    511,
+    513,
+    576,
+    1023,
+    1024,
+    1025,
+    3072,
+    5120,
+    7168,
+    9216,
+    16385,
+    32769,
+    65537,
+    131073,
+    262145
+  ],
+  "rules": [
+    {
+      "id": "normal_total.v1",
+      "index": 1,
+      "implemented": true,
+      "metric": "count"
+    },
+    {
+      "id": "shape_axis_diversity.v1",
+      "index": 2,
+      "implemented": true,
+      "metric": "uniqueness",
+      "threshold": 0.8
+    },
+    {
+      "id": "shape_axis_ratio.v1",
+      "index": 3,
+      "implemented": true,
+      "metric": "ratio",
+      "threshold": 0.8
+    },
+    {
+      "id": "tensor_dtype.v1",
+      "index": 4,
+      "implemented": true,
+      "metric": "share",
+      "weights": "equal"
+    },
+    {
+      "id": "tensor_ndim.v1",
+      "index": 5,
+      "implemented": true,
+      "metric": "share",
+      "weights": {
+        "1": 5,
+        "2": 20,
+        "3": 20,
+        "4": 20,
+        "5": 20,
+        "6": 1,
+        "7": 1,
+        "8": 1
+      }
+    },
+    {
+      "id": "union_type.v1",
+      "index": 6,
+      "implemented": false,
+      "metric": "share",
+      "reason": "本期不处理：约束文件暂不能表达联合类型（aclnn 流程不需要）"
+    },
+    {
+      "id": "tensor_dtype.v3",
+      "index": 7,
+      "implemented": false,
+      "metric": "share",
+      "reason": "本期不处理：同规则 6"
+    },
+    {
+      "id": "tensor_ndim.v3",
+      "index": 8,
+      "implemented": false,
+      "metric": "share",
+      "reason": "本期不处理：同规则 6"
+    },
+    {
+      "id": "optional_presence.v4",
+      "index": 9,
+      "implemented": true,
+      "metric": "presence_min",
+      "threshold_ratio": 0.5
+    },
+    {
+      "id": "non_enum_scalar_uniqueness.v2",
+      "index": 10,
+      "implemented": true,
+      "metric": "uniqueness",
+      "threshold": 0.8
+    },
+    {
+      "id": "tensor_format.v1",
+      "index": 11,
+      "implemented": true,
+      "metric": "share",
+      "weights": {
+        "ND": 20,
+        "NC": 10,
+        "NCL": 10,
+        "NCHW": 10,
+        "NHWC": 5,
+        "HWCN": 5,
+        "NDHWC": 5,
+        "NCDHW": 5,
+        "NC1HWC0": 5,
+        "FRACTAL_Z": 1,
+        "NC1HWC0_C04": 1,
+        "NZ": 1,
+        "NDC1HWC0": 1,
+        "FRACTAL_Z_3D": 1
+      }
+    },
+    {
+      "id": "range_distribution.v1",
+      "index": 12,
+      "implemented": true,
+      "metric": "share",
+      "weights": {
+        "uniform_small": 8,
+        "outlier": 16,
+        "uniform_medium": 24,
+        "normal": 32
+      },
+      "distributions": {
+        "uniform_small": {
+          "range_values": [
+            -0.001,
+            0.001
+          ],
+          "outlier_values": null
+        },
+        "outlier": {
+          "range_values": [
+            -5,
+            5
+          ],
+          "outlier_values": [
+            0.001,
+            1000
+          ]
+        },
+        "uniform_medium": {
+          "range_values": [
+            -5,
+            5
+          ],
+          "outlier_values": null
+        },
+        "normal": {
+          "range_values": {
+            "name": "nd",
+            "mean": [
+              -100,
+              100
+            ],
+            "std": [
+              1,
+              25
+            ]
+          },
+          "outlier_values": null
+        }
+      }
+    },
+    {
+      "id": "enum_value_share.v1",
+      "index": 13,
+      "implemented": true,
+      "metric": "share",
+      "weights": "equal"
+    },
+    {
+      "id": "tensorlist_length.v1",
+      "index": 14,
+      "implemented": true,
+      "metric": "share",
+      "weights": "equal",
+      "buckets": [
+        [
+          1,
+          16
+        ],
+        [
+          17,
+          32
+        ],
+        [
+          33,
+          48
+        ],
+        [
+          49,
+          64
+        ],
+        [
+          65,
+          80
+        ],
+        [
+          81,
+          96
+        ],
+        [
+          97,
+          112
+        ],
+        [
+          113,
+          128
+        ]
+      ]
+    },
+    {
+      "id": "tensorlist_length_ratio.v1",
+      "index": 15,
+      "implemented": true,
+      "metric": "coverage",
+      "threshold": 0.8
+    },
+    {
+      "id": "tensorlist_dtype.v1",
+      "index": 16,
+      "implemented": true,
+      "metric": "share",
+      "weights": "equal"
+    },
+    {
+      "id": "tensorlist_dtype_ratio.v1",
+      "index": 17,
+      "implemented": true,
+      "metric": "coverage",
+      "threshold": 0.8
+    },
+    {
+      "id": "tensorlist_ndim.v1",
+      "index": 18,
+      "implemented": true,
+      "metric": "share",
+      "weights": "equal"
+    },
+    {
+      "id": "tensorlist_ndim_ratio.v1",
+      "index": 19,
+      "implemented": true,
+      "metric": "coverage",
+      "threshold": 0.8
+    },
+    {
+      "id": "tensorlist_shape_unique.v2",
+      "index": 20,
+      "implemented": true,
+      "metric": "uniqueness",
+      "threshold": 0.8,
+      "reason": "逐元素 shape 后处理（element_shapes 字段）；不适用时元素沿用公共 shape"
+    },
+    {
+      "id": "tensorlist_byte_limit.v1",
+      "index": 21,
+      "implemented": true,
+      "metric": "byte_limit",
+      "limit_gib": 32
+    }
+  ]
+}

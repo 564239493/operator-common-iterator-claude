@@ -34,6 +34,30 @@ description: 对单轮 constraints、constraint_check、cases、execution 和 an
 - 下一状态与根因/通过统计一致。
 - 一段式算子（`function_signature` 不含 `GetWorkspaceSize`）合法；其 `outputs` 可含标量指针输出（`type` 为 `uint64_t`/`int64_t` 等、`format=N/A`、`dimensions=[]`），不得判为"缺失 GetWorkspaceSize"或误标框架参数。`is_single_function_mode` 字段已废弃，命中即阻断。
 
+### ATK 覆盖规则 v2 检查（仅 `run_state.atk_coverage == true` 且 `test_framework == atk`）
+
+读 `run_state.atk_coverage_mode`（缺省 `strict`）与
+`generation_summary.json.atk_coverage`。必须对**带执行结果的最终 cases** 运行：
+
+```text
+python scripts/validate_atk_coverage.py --cases <iter>/cases.json --constraints <iter>/constraints.json --execution <iter>/execution_result.json --output <iter>/atk_coverage_gate_report.json --n <run_state.case_count> --strict
+```
+
+（生成期的 `atk_coverage_report.json` 不能替代这份 GATE 报告；规则 1 以有效用例数终判。）
+
+**2026-12-24 用户决定：覆盖规则不达标不阻断流程。** 用例生成后必须能继续执行，不达标靠
+后面的执行修复来完善，所以本项的任何结果都**不写 `blocking_issues`**：
+
+- 退出码 0（无 GAP）→ 记录 `checks[].atk_coverage = passed`，摘要写入其 `summary`。
+- 退出码 1（有 GAP）→ 把报告中 `status == GAP` 的 `rule_id` 与 `gap_detail` 写入
+  `checks[].warnings`（不阻断）；`UNREACHABLE` / `NOT_APPLICABLE` / `UNVERIFIABLE` /
+  `NOT_IMPLEMENTED` 不拦，把它们的条数写进摘要。
+- 带了 `--atk-coverage` 但报告缺失，或校验器退出码 2/3 → 同样写 `checks[].warnings`
+  （校验器崩溃要看得见，但不阻断）。
+- 未带该开关 → 跳过本项，不产生任何 atk_coverage 检查。
+- `--n`（`run_state.case_count`）小于规范目标 200 时在摘要记 `n_below_spec: true` 并提示。
+- `--strict` 只影响退出码；模式由本检查决定不拦。
+
 real 模式额外追加 executor 门禁：对 `iter_dir/cases_executor.py` 运行
 `python scripts/validate_artifacts.py executor <iter>/cases_executor.py`，命中
 `_dummy_output` / `# [FALLBACK]` / `# TODO: CPU_GOLDEN` 任一标记或语法错误 →

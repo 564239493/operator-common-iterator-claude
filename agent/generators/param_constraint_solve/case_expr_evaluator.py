@@ -75,6 +75,41 @@ class _DataRange:
     def __getitem__(self, index):
         raise TypeError("the elements of a tensor are not in the case, only its data range")
 
+    def __eq__(self, other):
+        # 单值 range_values（如 -8）既可按数据范围迭代，也要保持旧的
+        # ``x.range_value == -8`` 比较语义（见既有求值器测试）。
+        if (isinstance(other, (int, float)) and not isinstance(other, bool)
+                and len(self._endpoints) == 1):
+            return self._endpoints[0] == other
+        if isinstance(other, (list, tuple)):
+            return list(self._endpoints) == list(other)
+        return NotImplemented
+
+    def __hash__(self):
+        # 与 __eq__ 一致：单端点的范围等于那个数（`x.range_value == -8`），多端点的范围
+        # 等于端点元组。端点里有不可哈希的对象（嵌套列表）时按身份哈希，这样的范围和
+        # 任何可哈希的对象都不相等。
+        try:
+            if len(self._endpoints) == 1:
+                return hash(self._endpoints[0])
+            return hash(tuple(self._endpoints))
+        except TypeError:
+            return object.__hash__(self)
+
+
+class _ScalarRangeInt(int):
+    """单值张量 range_values 的 int 形态：保留数值/比较语义，同时可被 for 迭代。"""
+
+    def __iter__(self):
+        return iter([int(self)])
+
+
+class _ScalarRangeFloat(float):
+    """单值张量 range_values 的 float 形态：保留数值/比较语义，同时可被 for 迭代。"""
+
+    def __iter__(self):
+        return iter([float(self)])
+
 
 def _ceil_div(a, b):
     """向上取整除法（整数运算，不经过浮点）。"""
@@ -194,7 +229,8 @@ class Param:
     张量的 `.range_value` 是数据范围，不能按下标取元素（见 `_DataRange`）。
     """
 
-    __slots__ = ("name", "format", "dtype", "shape", "range_value", "length", "is_attr_scalar")
+    __slots__ = ("name", "format", "dtype", "shape", "range_value", "length",
+                 "is_present", "is_attr_scalar", "dimension")
 
     def __init__(self, case_input: InputCaseConfig):
         self.name = getattr(case_input, "name", None)
@@ -205,11 +241,23 @@ class Param:
         self.shape = getattr(case_input, "shape", None)
         self.range_value = getattr(case_input, "range_values", None)
         self.length = getattr(case_input, "length", None)
+        # 约束里写 `x.dimension` 的形式（维度数）也能求值：与 `len(x.shape)` 同义。
+        self.dimension = len(self.shape) if isinstance(self.shape, list) else None
+        # 命名空间只含 present 的输入（缺席的可选参数没有 entry）；对已存在的 Param
+        # ``is_present`` 恒为 True，供约束里的 ``x.is_present == False or ...`` 求值。
+        self.is_present = True
         if kind in ("attrs", "scalars") and self.length and not isinstance(self.range_value, list):
             # 列表参数各元素同值时只存“一个值 + 长度”，比较、遍历、取下标都要按逐元素来看
             self.range_value = [self.range_value] * self.length
-        elif kind in ("tensor", "tensors") and isinstance(self.range_value, (list, tuple)):
-            self.range_value = _DataRange(self.range_value)
+        elif kind in ("tensor", "tensors"):
+            if isinstance(self.range_value, (list, tuple)):
+                self.range_value = _DataRange(self.range_value)
+            elif isinstance(self.range_value, int) and not isinstance(self.range_value, bool):
+                # 单值 range_values（如 Rope.positions=5）也是数据范围语义；按只有一个
+                # 端点的范围暴露：保留 int 的比较/算术/等值语义，同时可 `for v in ...`。
+                self.range_value = _ScalarRangeInt(self.range_value)
+            elif isinstance(self.range_value, float):
+                self.range_value = _ScalarRangeFloat(self.range_value)
         self.is_attr_scalar = kind == "attr"
 
     def __len__(self):

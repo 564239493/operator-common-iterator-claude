@@ -51,6 +51,10 @@ from agent.generators.param_constraint_solve.length_bounds import (
 
 logger = LazyLogger()
 
+# ATK 覆盖新路径：最近一次“约束转换失败被 fail-closed 丢弃”的原因，供生成报告使用。
+# 仅当 GlobalConfig.ATK_COVERAGE_RECORD_CONVERSION_FAILURES=True 时写入（旧路径不受影响）。
+LAST_CONSTRAINT_CONVERSION_FAILURES: List[Dict[str, Any]] = []
+
 
 class ParamSetValueFlag(BaseModel):
     dtype: bool = False
@@ -1562,7 +1566,11 @@ class ParamConstraintUtils(CommonDispatcher):
         每个 tensor 只写一条 all(...)、不按维拆开：按维拆开在高维算子上条件数太多，会明显拖慢求解。
         """
         cap = ParamModelConfig.TENSOR_SHAPE_MAX_VALUE
-        if GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
+        if GlobalConfig.ATK_COVERAGE_SHAPE_DIM_CAP:
+            # 新路径（atk_coverage）：单维上限放宽到 262145（39 个优选轴值里最大的）。
+            # 旧路径该标志为 None，仍是 65535。
+            cap = int(GlobalConfig.ATK_COVERAGE_SHAPE_DIM_CAP)
+        elif GlobalConfig.DIM_AXES_ELEMENT_LIMIT_EXEMPT:
             # dim_axes 命中算子：张量维由场景决定，可合法超过 65535（如 Q_T=B*Q_S）。
             # 跳过每维 65535 兜底，避免与场景固定维（perm_domain）冲突导致 unsat。
             return
@@ -2204,6 +2212,16 @@ class ParamConstraintUtils(CommonDispatcher):
                 f"{len(real_drops)} constraint(s) failed to convert and were "
                 f"dropped (fail-closed): {[d.get('expr') for d in real_drops]}"
             )
+            try:
+                if GlobalConfig.ATK_COVERAGE_RECORD_CONVERSION_FAILURES:
+                    LAST_CONSTRAINT_CONVERSION_FAILURES.extend([
+                        {"name": str(d.get("name") or ""),
+                         "error": str(d.get("error") or "")[:500],
+                         "expr": str(d.get("expr") or "")[:2000]}
+                        for d in real_drops
+                    ])
+            except Exception:  # noqa: BLE001 - 记录失败不影响 fail-closed 判定
+                pass
             return False
 
         # 收集所有静态表达式，一次性批量冲突检测（5 次 choice_no_conflicts_expr → 1 次）
@@ -2316,6 +2334,11 @@ class ParamConstraintUtils(CommonDispatcher):
                     self.case_input_map.get(param_name), field_name, None) is not None
                 attr_value = property_dict.get(field_name, None)
                 if field_name == "shape":
+                    if not param_attr_ori_status:
+                        # 非 tensor 参数（尤其单函数算子的标量指针输出，如
+                        # weightTensorSize / dstShape）本来就没有 shape 属性；
+                        # 不能因为 Z3 没解出 shape 就把整条输出判失败。
+                        continue
                     # shape 与"未解析"必须区分：rank-0 的 [] 是合法解，不能当作 None 跳过
                     if property_dict.get("shape_resolved"):
                         self.case_input_map[param_name].__setattr__(field_name, attr_value)

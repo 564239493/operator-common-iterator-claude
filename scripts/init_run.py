@@ -450,7 +450,19 @@ def main() -> int:
             "每一轮先 check；发现问题且仍有额度时由独立 repair Agent 修复后复检。"
         ),
     )
-    parser.add_argument("--case-count", type=int, default=10)
+    parser.add_argument("--case-count", type=int, default=None)
+    parser.add_argument(
+        "--atk-coverage",
+        action="store_true",
+        default=False,
+        help="ATK 用例覆盖规则 v2；仅 test_framework=atk 时生效",
+    )
+    parser.add_argument(
+        "--atk-coverage-mode",
+        choices=("strict", "advisory"),
+        default="strict",
+        help="只记录到 run_state.atk_coverage_mode；当前 GATE 对 GAP 只记 warnings，不阻断",
+    )
     parser.add_argument(
         "--scenes",
         dest="scenes",
@@ -740,6 +752,11 @@ def main() -> int:
             ensure_ascii=False,
         ))
         return 2
+    if args.case_count is None:
+        if args.atk_coverage and test_framework == "atk":
+            raise SystemExit(
+                "--atk-coverage 需要显式指定 --case-count（N 取传入的 case_count，不用默认值）")
+        args.case_count = 10
     if (
         args.max_iterations < 1
         or args.constraint_check_rounds < 1
@@ -892,6 +909,8 @@ def main() -> int:
             "report": "",
         },
         "case_count": args.case_count,
+        "atk_coverage": bool(args.atk_coverage and test_framework == "atk"),
+        "atk_coverage_mode": args.atk_coverage_mode,
         "scenes": args.scenes or "",  # 场景预填文本（--scenes 原文；空 = 交互选择设备/场景）
         "human_constraints_upload": args.human_constraints_upload,  # 人工约束上传通道：检查点选「人工修复」后挂起等用户上传 constraints_copy.json
         "allow_fa_dim_axes_patch": False,  # FA 用例体检结论合理时是否自动改全局 dim_axes.json（默认关，需显式开启）

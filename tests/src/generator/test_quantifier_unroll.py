@@ -14,7 +14,7 @@ import z3
 from agent.generators.atk_common_utils.case_config import InputCaseConfig
 from agent.generators.common_utils.logger_util import init_logger
 from agent.generators.data_definition.constants import ParamModelConfig
-from agent.generators.param_constraint_solve.case_expr_evaluator import build_namespace, eval_constraint
+from agent.generators.param_constraint_solve.case_expr_evaluator import _DataRange, build_namespace, eval_constraint
 from agent.generators.param_constraint_solve.expression_preprocess_utils import (
     ASTtoZ3Converter,
 )
@@ -1497,4 +1497,23 @@ def test_post_check_cannot_read_the_element_of_a_tensor():
     # 列表参数的元素值在用例里，照常可以取
     sizes = InputCaseConfig(name="sizes", type="attrs", dtype="int64", range_values=[1, 2], length=2)
     assert eval_constraint("sizes.range_value[0] == 1", _namespace(sizes)) == (True, None)
+
+
+def test_post_check_can_hash_a_tensor_data_range():
+    # 张量的数据范围放进集合或当字典键：按值哈希，与 == 的结果一致。修复前抛
+    # "unhashable type: '_DataRange'"，整条约束判不了。
+    namespace = _namespace(_tensor("x", [2, 3], data_range=(-1, 1)), _tensor("y", [2, 3], data_range=(0, 5)))
+    assert eval_constraint("x.range_value in {(-1, 1), (0, 5)}", namespace) == (True, None)
+    assert eval_constraint("x.range_value in {(0, 5)}", namespace) == (False, None)
+    assert eval_constraint("y.range_value not in {(-1, 1)}", namespace) == (True, None)
+    assert eval_constraint("{x.range_value: 7}[(-1, 1)] == 7", namespace) == (True, None)
+    # 单端点的范围等于那个数，和同一个数同哈希
+    single = _namespace(_param("x", "tensor", "fp32", shape=[2], range_values=[-8]))
+    assert eval_constraint("x.range_value in {-8, 0}", single) == (True, None)
+    assert eval_constraint("x.range_value in {0}", single) == (False, None)
+    assert hash(single["x"].range_value) == hash(-8)
+    # 端点里是嵌套列表：没有可哈希的相等对象，按身份哈希，不抛异常
+    nested = _DataRange([[0, 1], [2, 3]])
+    assert nested == [[0, 1], [2, 3]]
+    assert isinstance(hash(nested), int)
 

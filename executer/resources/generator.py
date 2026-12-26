@@ -741,7 +741,9 @@ def main():
     def _expand_list_input(inp):
         param_name = inp.get("name", "")
         param_type = inp.get("type", "")
-        base = {k: v for k, v in inp.items() if k != "length"}
+        # 规则 20：element_shapes 只在紧凑表示里存在；展开后每个元素拿到自己的 shape
+        base = {k: v for k, v in inp.items() if k not in ("length", "element_shapes")}
+        element_shapes = inp.get("element_shapes")
         length = inp.get("length")
         if length is None:
             if param_type == "attrs":
@@ -757,9 +759,13 @@ def main():
             inp.get("range_values"), length, param_name, param_type,
         )
         result = []
-        for value in values:
+        for index, value in enumerate(values):
             item = copy.deepcopy(base)
             item["range_values"] = value
+            if isinstance(element_shapes, list) and index < len(element_shapes):
+                shape = element_shapes[index]
+                if isinstance(shape, list):
+                    item["shape"] = copy.deepcopy(shape)
             result.append(item)
         return result
 

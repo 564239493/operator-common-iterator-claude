@@ -469,6 +469,9 @@ def cmd_launch(
     # CP936), while all readers treat generation_console.log as UTF-8.
     child_env["PYTHONUTF8"] = "1"
     child_env["PYTHONIOENCODING"] = "utf-8"
+    if "--atk-coverage" in passthrough:
+        # 带 ATK 覆盖参数时固定哈希种子：同种子连跑结果可复现
+        child_env["PYTHONHASHSEED"] = "0"
     # Detach the child from this launcher's job/session so a harness session/job
     # kill cannot reach it. stdin=DEVNULL so the child never blocks on a tty
     # owned by the (soon-dead) launcher. close_fds keeps no inherited handles.
