@@ -66,9 +66,11 @@ permission:
 脚本和 facade 内部已按 per-platform 处理，你只需透传用户指定的数量。
 
 **ATK 覆盖规则 v2**：`run_state.atk_coverage == true` 时，launcher 的 `--` 之后必须追加
-`--atk-coverage`，并显式传 `--count`（N = `run_state.case_count`）；带 `--atk-coverage`
-时只生成所选的执行平台，所以 `--count` 就是总数量 N。细节见 `generate-cases` 技能；
-不要手改报告或摘要。
+`--atk-coverage`，并显式传 `--count`（N = `run_state.case_count`）；`run_state.atk_standard` /
+`run_state.atk_case_types` 存在时原样透传 `--atk-standard` / `--atk-case-types`（编排流程的
+`run_state.atk_case_types` 必含 `normal`，`init_run.py` 拒绝只生成特殊值的组合；`--atk-case-types special`
+仅作独立入口用法）。带 `--atk-coverage` 时只生成所选的执行平台，所以 `--count` 就是总数量 N。
+细节见 `generate-cases` 技能；不要手改报告或摘要。
 
 生成后执行 `python scripts/validate_artifacts.py cases <cases.json>`。cases 校验不通过、
 生成器未产出任何用例、产物无法读取或转换程序自身异常时中断 GENERATE 并报告。

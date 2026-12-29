@@ -12,13 +12,30 @@ python scripts/generate_cases.py --constraints <constraints.json> --output <case
 ```
 
 **ATK 覆盖规则 v2（仅 ATK）**：`run_state.atk_coverage == true` 时追加
-`--atk-coverage`；此时 `--count` 必须显式给出（N = `run_state.case_count`）。
+`--atk-coverage`；类型含 `normal` 时 `--count` 必须显式给出（N = `run_state.case_count`）。
 `--atk-coverage-mode`（strict/advisory）只是把一个值记进 `run_state.atk_coverage_mode`
 和 `generation_summary.json.atk_coverage.mode`，没有任何逻辑读它，门禁也不按覆盖 GAP
 阻断，所以可以不传。生成后自动跑 21 条规则的
 `scripts/validate_atk_coverage.py`（显式 UTF-8），摘要写入
 `generation_summary.json.atk_coverage`，报告落 `cases.json` 同目录
 `atk_coverage_report.json`；逐规则报告（含 GAP 明细）不要手工修改。
+
+**用例类型（`--atk-case-types`）与特殊值（SPECIAL_VALUE）**：仅 ATK + `--atk-coverage`。
+`--atk-standard commercial|ecosystem`（缺省 commercial）决定缺省生成哪几类；
+`--atk-case-types` 逗号分隔 `normal,special,invalid`，**显式整体替换、缺省按标准解析**
+（规范 §2 特殊值默认开启；§3 异常值商用默认开、生态默认关）。两者从
+`run_state.atk_standard` / `run_state.atk_case_types` 透传；未知值 / 重复值 / 空项 /
+显式 `invalid`（本期未实现）在生成前 fail-closed。类型不含 `normal`（只生成特殊值）时
+不要求 `--count`、不产出 `cases.json`，但**仅支持独立调用本脚本**；`init_run.py` 会拒绝
+这种组合，因为编排流程的 `flow_control` 门禁要求 `cases.json`。
+
+类型含 `special` 时额外产出 `<iter>/cases_special.json` + `special_value_plan.json`，并自动跑
+独立校验器 `scripts/validate_atk_special_value.py`（报告 `atk_special_value_report.json` +
+`atk_special_value_report.md`：逐规则 PASS / GAP / NOT_APPLICABLE / UNREACHABLE 统计与缺口明细，
+与 NORMAL 的 `atk_coverage_report.*` 同风格），摘要写入
+`generation_summary.json.special_value`（含 `rule_summary` / `gap_rules` / `gap_details`）；
+条数完全由规则 + 标准算出，**不吃 `--count`**。
+特殊值生成失败只记成 `generation_summary.json.special_value.status=error`，不阻断正常用例。
 
 **dim_axes 场景（命中时）**：场景由 `run_state.scene` 解析，无需额外 scene 参数。
 - 未在场景 `layouts` 声明的张量（如 `learnableSink`/`pseShift`/左padding/公共前缀）按

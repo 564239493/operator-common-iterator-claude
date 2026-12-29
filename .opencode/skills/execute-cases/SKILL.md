@@ -84,6 +84,44 @@ python scripts/execute_cases.py --mode mock --cases <cases.json> --output <execu
 执行结束后运行 `python scripts/validate_artifacts.py execution <execution_result.json>`。
 网络、认证、环境和框架故障写入 `engine_error`，不要伪装成普通 case fail。
 
+## 特殊值批次（`<iter>/cases_special.json`，正常执行完成后再跑；仅当 `run_state.atk_case_types` 含 `special`）
+
+必须用显式模式，输出与日志都要隔离（不覆盖 `cases.json` / `execution_result.json` /
+`execution_logs/`）：
+
+```text
+python scripts/execute_cases.py --generate --cases-scope explicit \
+  --cases <iter>/cases_special.json --output <iter>/execution_result_special_generate.json \
+  --artifact-dir <iter>/execution_logs_special --doc <run>/inputs/<doc>.md --operator <op>
+python scripts/execute_cases.py --cases-scope explicit \
+  --cases <iter>/cases_special.json --output <iter>/execution_result_special.json \
+  --artifact-dir <iter>/execution_logs_special --doc <run>/inputs/<doc>.md --operator <op> --run-timeout 900
+```
+
+- `--generate` 与 real 用**不同的 `--output`**：过滤发生在 generate 的展开产物上，统计
+  （`metadata_only_filter` / `special_rule_filter`）只随 generate 的结果文件返回；real 覆盖写会
+  把它们冲掉。`--include-metadata-only` / `--exclude-special-rules` 要**传给 generate**（real 再传
+  不会把已被 generate 剔掉的用例找回来）。
+- METADATA_ONLY（单用例字节超限）默认不随批；要一起跑才加 `--include-metadata-only`。
+- 大内存用例（如 `boundary_top.v2` 的 4～8 GB top）先白盒核对用例正确性，再执行其余规则时
+  加 `--exclude-special-rules boundary_top.v2`（逗号分隔多个 rule_id；未知规则名报错）。
+- `cases_special.json` 为空（无 Tensor 输入算子）时跳过本批次。
+- 跑完把执行结果回写台账（真机运行失败的目标降级 `NOT_EXECUTABLE`）并复核三态：
+
+```text
+python scripts/apply_special_value_execution.py --plan <iter>/special_value_plan.json \
+  --cases <iter>/cases_special.json --execution <iter>/execution_result_special.json
+python scripts/validate_atk_special_value.py --constraints <constraints.json> \
+  --plan <iter>/special_value_plan.json --cases <iter>/cases_special.json \
+  --execution <iter>/execution_result_special.json
+```
+
+- 特殊值执行失败不阻塞门禁（`flow_control.py` 只读 `execution_result.json`），但必须如实记录。
+- 校验器写 `atk_special_value_report.json` 与同名 `.md`（缺省 `<iter>/` 下，可 `--output` /
+  `--md-output` 改路径）：逐规则给 `PASS / GAP / NOT_APPLICABLE / UNREACHABLE` 状态、目标状态
+  分布与缺口/豁免明细；控制台打印规则一览与 `summary` 计数。`--execution` 会把真机失败的
+  `NOT_EXECUTABLE` 目标计入对应规则的 GAP。
+
 ## TTK 分支
 
 当 `run_state.json.test_framework == "ttk"` 时，不执行上面的 ATK generate/real-run 流程：

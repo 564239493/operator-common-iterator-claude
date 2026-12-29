@@ -21,6 +21,14 @@ from atk.tasks.api_execute import register
 from atk.tasks.api_execute.base_api import BaseApi
 from atk.tasks.api_execute.aclnn_base_api import AclnnBaseApi
 
+# 朴素布局 → NZ 的打包只取决于维度，与 ND 同一条路径；这里按用例里的格式名映射 acl 格式值
+_PLAIN_SRC_FORMAT_BY_NAME = {
+    'ND': AclFormat.ACL_FORMAT_ND,
+    'NCL': getattr(AclFormat, 'ACL_FORMAT_NCL', 47),
+    'NCHW': AclFormat.ACL_FORMAT_NCHW,
+    'NCDHW': AclFormat.ACL_FORMAT_NCDHW,
+}
+
 
 @register("function")
 class MethodNpuFormatCast(BaseApi):
@@ -33,12 +41,14 @@ class MethodNpuFormatCast(BaseApi):
         input_data.kwargs["additionalDtype"] = input_tmp["additionalDtype"][0].value
 
         found_srcTensor = self.get_config_by_name(self.task_result.case_config.inputs, "srcTensor")
+        if found_srcTensor.format in _PLAIN_SRC_FORMAT_BY_NAME \
+                and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_FRACTAL_NZ:
+            # NCL / NCHW / NCDHW → NZ 与 ND → NZ 同路径（文档 A2/A3 表：四者都支持 → FRACTAL_NZ）
+            return self.format_nd_to_nz(input_data, with_output)
         if found_srcTensor.format == 'NZ' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_ND:
             return self.format_nz_to_nd(input_data, with_output)
         if found_srcTensor.format == 'NHWC' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NC1HWC0:
             return self.format_nhwc_to_nc1hwc0(input_data, with_output)
-        if found_srcTensor.format == 'ND' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_FRACTAL_NZ:
-            return self.format_nd_to_nz(input_data, with_output)
         if found_srcTensor.format == 'NDHWC' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NDC1HWC0:
             return self.format_ndhwc_to_ndc1hwc0(input_data, with_output)
         if found_srcTensor.format == 'NDC1HWC0' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NDHWC:
@@ -65,7 +75,9 @@ class MethodNpuFormatCast(BaseApi):
             return self.format_fz_to_hwcn(input_data, with_output)
         if found_srcTensor.format == 'FRACTAL_Z_3D' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NCDHW:
             return self.format_fz3d_to_ncdhw(input_data, with_output)
-
+        print(f"[WARN] aclnnNpuFormatCast CPU 标杆模板未实现格式组合: src={found_srcTensor.format} "
+              f"-> dstFormat={input_tmp['dstFormat'][0].value}；返回 None（ATK 会报“标杆输出为空”）")
+        return None
 
     def handle_attr_param(self, input_tmp, param_list):
         for config in self.task_result.case_config.inputs:
@@ -320,6 +332,10 @@ class MethodNpuFormatCast(BaseApi):
             raise ValueError(f"暂不支持的 dtype: {td}")
 
         # === 第一步：NCDHW -> NDC1HWC0（在 CPU，用 torch 实现）===
+        if src.dim() != 5:
+            raise ValueError(
+                f"本模板按 5 维逻辑视图 (N, D, H, W, C) 处理 NDC1HWC0，收到 {tuple(src.shape)}；"
+                "6 维存储形状的用例需要先按算子语义重写本模板（src 直接按 NDC1HWC0 传入）")
         N, D, H, W, C = map(int, src.shape)
         C0 = _c0_of_torch_dtype(src.dtype)
         C1 = _ceil_div(C, C0)
@@ -349,6 +365,10 @@ class MethodNpuFormatCast(BaseApi):
         _ = input_data.kwargs["additionalDtype"]
 
         # === 第一步：NCDHW -> NDC1HWC0（在 CPU，用 torch 实现）===
+        if src.dim() != 5:
+            raise ValueError(
+                f"本模板按 5 维逻辑视图 (N, C, D, H, W) 处理 NDC1HWC0，收到 {tuple(src.shape)}；"
+                "6 维存储形状的用例需要先按算子语义重写本模板（src 直接按 NDC1HWC0 传入）")
         N, C, D, H, W = map(int, src.shape)
         C0 = self._c0_of_torch_dtype(src.dtype)
         C1 = self._ceil_div(C, C0)
@@ -705,12 +725,15 @@ class AclnnNpuFormatCast(AclnnBaseApi):
         input_data.kwargs["additionalDtype"] = input_tmp["additionalDtype"][0].value
 
         found_srcTensor = self.get_config_by_name(self.task_result.case_config.inputs, "srcTensor")
+        if found_srcTensor.format in _PLAIN_SRC_FORMAT_BY_NAME \
+                and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_FRACTAL_NZ:
+            # NCL / NCHW / NCDHW → NZ 与 ND → NZ 同路径；src 的 acl 格式按用例格式给
+            return self.format_nd_to_nz(
+                input_data, src_format=_PLAIN_SRC_FORMAT_BY_NAME[found_srcTensor.format])
         if found_srcTensor.format == 'NZ' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_ND:
             return self.format_nz_to_nd(input_data)
         if found_srcTensor.format == 'NHWC' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NC1HWC0:
             return self.format_nhwc_to_nc1hwc0(input_data)
-        if found_srcTensor.format == 'ND' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_FRACTAL_NZ:
-            return self.format_nd_to_nz(input_data)
         if found_srcTensor.format == 'NDHWC' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NDC1HWC0:
             return self.format_ndhwc_to_ndc1hwc0(input_data)
         if found_srcTensor.format == 'NDC1HWC0' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NDHWC:
@@ -737,6 +760,9 @@ class AclnnNpuFormatCast(AclnnBaseApi):
             return self.format_fz_to_hwcn(input_data)
         if found_srcTensor.format == 'FRACTAL_Z_3D' and input_tmp["dstFormat"][0].value == AclFormat.ACL_FORMAT_NCDHW:
             return self.format_fz3d_to_ncdhw(input_data)
+        print(f"[WARN] aclnnNpuFormatCast NPU 模板未实现格式组合: src={found_srcTensor.format} "
+              f"-> dstFormat={input_tmp['dstFormat'][0].value}；返回 None（保持既有行为）")
+        return None
 
     def handle_attr_param(self, input_tmp, param_list):
         for config in self.task_result.case_config.inputs:
@@ -1007,13 +1033,14 @@ class AclnnNpuFormatCast(AclnnBaseApi):
         )]
         return input_args, output_packages
 
-    def format_nd_to_nz(self, input_data: InputDataset):
+    def format_nd_to_nz(self, input_data: InputDataset, src_format=None):
         src = input_data.kwargs["srcTensor"]
         dst_format = input_data.kwargs.get("dstFormat", 29)  # 默认 NDC1HWC0
         add_dtype = input_data.kwargs["additionalDtype"]
 
         # 1) 源张量：沿用你现有 backend 的封装（通常会把 torch.Tensor 封到 aclTensor*）
-        srcTensor = self.backend.torch_tensor_to_acl(src, AclFormat.ACL_FORMAT_ND)
+        srcTensor = self.backend.torch_tensor_to_acl(
+            src, AclFormat.ACL_FORMAT_ND if src_format is None else src_format)
 
         # 2) 绑定 C 接口：aclnnNpuFormatCastCalculateSizeAndFormat
         acl_wrapper.aclnn.bind_function(
@@ -1034,14 +1061,29 @@ class AclnnNpuFormatCast(AclnnBaseApi):
         dst_shape_size = ctypes.c_uint64(0)
         actual_format = ctypes.c_int(0)
 
-        acl_wrapper.aclnn.aclnnNpuFormatCastCalculateSizeAndFormat(
-            srcTensor.tensor,
-            ctypes.c_int(dst_format),
-            ctypes.c_int(add_dtype),
-            ctypes.byref(dst_shape_p),
-            ctypes.byref(dst_shape_size),
-            ctypes.byref(actual_format)
-        )
+        try:
+            ret = acl_wrapper.aclnn.aclnnNpuFormatCastCalculateSizeAndFormat(
+                srcTensor.tensor,
+                ctypes.c_int(dst_format),
+                ctypes.c_int(add_dtype),
+                ctypes.byref(dst_shape_p),
+                ctypes.byref(dst_shape_size),
+                ctypes.byref(actual_format)
+            )
+        except Exception as exc:
+            # acl_wrapper 在非成功返回码时直接抛异常，而它取错误信息时又可能踩
+            # aclGetRecentErrMsg() 返回 None 的坑（AttributeError: 'NoneType' object has no
+            # attribute 'decode'），真实错误码就丢了；这里至少把调用上下文补上
+            raise RuntimeError(
+                f"aclnnNpuFormatCastCalculateSizeAndFormat 失败: src_format={src_format}, "
+                f"dstFormat={dst_format}, src.shape={tuple(src.shape)}, dtype={src.dtype}；"
+                f"底层异常 {type(exc).__name__}: {exc}") from exc
+        if ret.value != AclnnStatus.ACLNN_SUCCESS:
+            # 不检查返回码时，失败会拖到框架层才炸成 "'NoneType' object has no attribute 'decode'"
+            # （aclGetRecentErrMsg() 返回 None），真实错误码就丢了
+            raise RuntimeError(
+                f"aclnnNpuFormatCastCalculateSizeAndFormat failed: ret={int(ret.value)}, "
+                f"src_format={src_format}, dstFormat={dst_format}, src.shape={tuple(src.shape)}")
 
         shape_len = int(dst_shape_size.value)
         if shape_len <= 0 or not bool(dst_shape_p):
@@ -1176,6 +1218,10 @@ class AclnnNpuFormatCast(AclnnBaseApi):
         dst_format = 27
 
         # ===== 计算 C0/C1、准备 NDC1HWC0 的底层存储（和 C++ 示例一致）=====
+        if src.dim() != 5:
+            raise ValueError(
+                f"本模板按 5 维逻辑视图 (N, D, H, W, C) 处理 NDC1HWC0，收到 {tuple(src.shape)}；"
+                "6 维存储形状的用例需要先按算子语义重写本模板（src 直接按 NDC1HWC0 传入）")
         N, D, H, W, C = map(int, src.shape)  # 逻辑视图 NCDHW
         C0 = self._c0_of_torch_dtype(src.dtype)
         C1 = self._ceil_div(C, C0)
@@ -1286,6 +1332,10 @@ class AclnnNpuFormatCast(AclnnBaseApi):
         dst_format = 30
 
         # ===== 计算 C0/C1、准备 NDC1HWC0 的底层存储（和 C++ 示例一致）=====
+        if src.dim() != 5:
+            raise ValueError(
+                f"本模板按 5 维逻辑视图 (N, C, D, H, W) 处理 NDC1HWC0，收到 {tuple(src.shape)}；"
+                "6 维存储形状的用例需要先按算子语义重写本模板（src 直接按 NDC1HWC0 传入）")
         N, C, D, H, W = map(int, src.shape)  # 逻辑视图 NCDHW
         C0 = self._c0_of_torch_dtype(src.dtype)
         C1 = self._ceil_div(C, C0)

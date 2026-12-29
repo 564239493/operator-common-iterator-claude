@@ -129,6 +129,13 @@ _ERROR_MARKERS = (
 )
 _MAX_ERROR_LINES = 20
 _NON_PLATFORM_CASE_FILES = {"cases_expanded.json"}
+# 特殊值链路的用例文件不是"平台"用例（cases_special.json / cases_special_expanded.json /
+# cases_special_run.json …），进度统计不能把它们当成一个叫 "special" 的平台。
+_RESERVED_CASES_PREFIXES = ("cases_special",)
+
+
+def _is_non_platform_cases_file(name: str) -> bool:
+    return name in _NON_PLATFORM_CASE_FILES or name.startswith(_RESERVED_CASES_PREFIXES)
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +285,7 @@ def _per_platform_progress(output_dir: Path, requested: int | None) -> dict[str,
                 entry["requested"] = requested
             result[plat] = entry
     for cases_file in output_dir.glob("cases_*.json"):
-        if cases_file.name in _NON_PLATFORM_CASE_FILES:
+        if _is_non_platform_cases_file(cases_file.name):
             continue
         plat = cases_file.stem[len("cases_"):]
         if plat in seen or plat in result:
@@ -421,7 +428,7 @@ def _final_counts(output_dir: Path) -> dict[str, int]:
 
     counts: dict[str, int] = {}
     for p in output_dir.glob("cases_*.json"):
-        if p.name in _NON_PLATFORM_CASE_FILES:
+        if _is_non_platform_cases_file(p.name):
             continue
         plat = p.stem[len("cases_"):]
         try:

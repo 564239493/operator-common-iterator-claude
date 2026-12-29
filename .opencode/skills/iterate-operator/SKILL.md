@@ -1,7 +1,7 @@
 ---
 name: iterate-operator
 description: 编排算子约束提取、用例生成、执行、诊断和提示词优化闭环。用户要求运行或迭代算子测试流程时使用。
-argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"] [--src path] [--prompt path] [--supplement-constraints path] [--source-analysis-knowledge] [--max-iterations N] [--constraint-check-rounds N] [--case-count N] [--atk-coverage] [--atk-coverage-mode strict|advisory] [--mode real|mock] [--server-config path] [--operator-family auto|aclnn|hs|torch_npu] [--test-framework auto|atk|ttk|constraints] [--ttk-plugin path] [--csv-plugin path] [--hs-scenario-mode original|planned] [--human-checkpoint-round N] [--human-constraints-upload] [--resume-run <run-dir>] [--batch-dir path] [--web]
+argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"] [--src path] [--prompt path] [--supplement-constraints path] [--source-analysis-knowledge] [--max-iterations N] [--constraint-check-rounds N] [--case-count N] [--atk-coverage] [--atk-coverage-mode strict|advisory] [--atk-standard commercial|ecosystem] [--atk-case-types normal,special,invalid] [--mode real|mock] [--server-config path] [--operator-family auto|aclnn|hs|torch_npu] [--test-framework auto|atk|ttk|constraints] [--ttk-plugin path] [--csv-plugin path] [--hs-scenario-mode original|planned] [--human-checkpoint-round N] [--human-constraints-upload] [--resume-run <run-dir>] [--batch-dir path] [--web]
 ---
 
 # 算子闭环迭代
@@ -33,11 +33,16 @@ argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"
    在下一轮开始前弹人工补充检查点（AskUserQuestion 四选一）。需 `max-iterations > 该值` 才有意义。
 
    `--atk-coverage` 默认关闭（仅 `test_framework=atk` 生效）；打开 ATK 用例覆盖规则 v2
-   时**必须显式传 `--case-count N`**，不再吃默认 10。
+   且用例类型含 `normal` 时**必须显式传 `--case-count N`**，不再吃默认 10。
    `--atk-coverage-mode`（strict/advisory）可选；它只把一个值记进
    `run_state.atk_coverage_mode` 和 `generation_summary.json.atk_coverage.mode`，
    没有任何逻辑读它；覆盖规则 GAP 在 GATE 只记 warnings、不阻断
    （生成后必须继续执行，靠执行修复完善用例）。
+   `--atk-standard commercial|ecosystem`（缺省 commercial）与 `--atk-case-types
+   normal,special,invalid`（逗号分隔、显式整体替换、缺省按标准解析）可选：决定生成
+   正常 / 特殊 / 异常三类用例中的哪些；解析结果写入 `run_state.atk_standard` /
+   `run_state.atk_case_types`（及 `atk_case_types_source` / `atk_case_types_skipped`）。
+   显式传 `invalid` 会报错（本期未实现）。
 
    `--human-constraints-upload` 默认关闭；开启时检查点为**四选一**（人工修复 / 人工补充 / 自动修复 / 立即停止），
    前 `human_checkpoint_round` 轮仍纯自动迭代，检查点之后每个失败轮都重新弹该四选一 （可逐轮切换）。 
@@ -79,7 +84,7 @@ argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"
    `--supplement-constraints`、`--source-analysis-knowledge`、`--operator-family`、`--test-framework`、
    `--hs-scenario-mode`、`--constraint-check-rounds`、`--scenes "<场景描述>"`、`--atk-coverage`、
    `--atk-coverage-mode`（可选；只把值写入 `run_state.atk_coverage_mode`，
-   没有任何逻辑读它，可以不传）等参数，
+   没有任何逻辑读它，可以不传）、`--atk-standard`、`--atk-case-types`（可选）等参数，
    `--scenes` 原文存 `run_state.scenes`（场景直输模式标记），
    `--batch-dir` 是目录批次内部参数不传）。该命令把外部文档只读复制到 run 的 `inputs/` 目录，
    后续 Agent 必须使用返回的 `operator_doc_snapshot`。若传入 `--src`，把算子

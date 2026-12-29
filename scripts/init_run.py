@@ -64,6 +64,24 @@ ACLNN_DOC_NAME_RE = re.compile(r"\baclnn[A-Za-z0-9_]+")
 COMPANION_HINT_TOKENS = ("前置算子", "前置", "配合使用", "依赖", "配套")
 
 
+def _resolve_case_types(raw, standard, *, coverage_active, framework):
+    """``--atk-case-types`` 解析：复用 ``generate_cases`` 的实现（单一真相源）。
+
+    非 ATK、或未开 coverage 且没传参数时直接给默认，不承担 ``generate_cases`` 的导入成本。
+    """
+    if framework != "atk":
+        return ("normal",), "ignored", ()
+    if not coverage_active and not raw:
+        return ("normal",), "legacy", ()
+    try:  # 作为脚本运行时 scripts/ 在 sys.path 上
+        from generate_cases import _resolve_atk_case_types
+    except ImportError:  # 作为包导入时（tests / python -m）
+        from scripts.generate_cases import _resolve_atk_case_types
+
+    return _resolve_atk_case_types(
+        raw, standard, coverage_active=coverage_active, framework=framework)
+
+
 def _auto_detect_companion_docs(doc: Path, doc_text: str) -> list[Path]:
     """Find sibling ACLNN docs referenced as a prerequisite by the primary doc."""
     primary = doc.stem.casefold()
@@ -464,6 +482,20 @@ def main() -> int:
         help="只记录到 run_state.atk_coverage_mode；当前 GATE 对 GAP 只记 warnings，不阻断",
     )
     parser.add_argument(
+        "--atk-standard",
+        choices=("commercial", "ecosystem"),
+        default="commercial",
+        help="ATK 标准（商用 / 生态）：决定 --atk-case-types 缺省时生成哪几类用例；仅 --atk-coverage 下生效",
+    )
+    parser.add_argument(
+        "--atk-case-types",
+        default=None,
+        help=(
+            "逗号分隔的用例类型 normal,special,invalid；显式整体替换，缺省按标准解析。"
+            "仅 --atk-coverage 下有意义；解析结果写 run_state.atk_case_types"
+        ),
+    )
+    parser.add_argument(
         "--scenes",
         dest="scenes",
         default="",
@@ -752,8 +784,20 @@ def main() -> int:
             ensure_ascii=False,
         ))
         return 2
+    atk_case_types, atk_case_types_source, atk_case_types_skipped = _resolve_case_types(
+        args.atk_case_types, args.atk_standard,
+        coverage_active=bool(args.atk_coverage and test_framework == "atk"),
+        framework=test_framework)
+    if (test_framework == "atk" and args.atk_coverage
+            and "normal" not in atk_case_types):
+        # 编排流程的 GENERATE 门禁（flow_control）要求 cases.json；只生成特殊值
+        # 没有 cases.json，无法进入 EXECUTE。独立入口 scripts/generate_cases.py
+        # 仍支持 `--atk-case-types special`。
+        raise SystemExit(
+            "--atk-case-types 不含 normal（只生成特殊值）仅支持独立调用 "
+            "scripts/generate_cases.py；init_run / iterate-operator 编排流程需包含 normal")
     if args.case_count is None:
-        if args.atk_coverage and test_framework == "atk":
+        if args.atk_coverage and test_framework == "atk" and "normal" in atk_case_types:
             raise SystemExit(
                 "--atk-coverage 需要显式指定 --case-count（N 取传入的 case_count，不用默认值）")
         args.case_count = 10
@@ -911,6 +955,10 @@ def main() -> int:
         "case_count": args.case_count,
         "atk_coverage": bool(args.atk_coverage and test_framework == "atk"),
         "atk_coverage_mode": args.atk_coverage_mode,
+        "atk_standard": args.atk_standard,
+        "atk_case_types": list(atk_case_types),
+        "atk_case_types_source": atk_case_types_source,
+        "atk_case_types_skipped": list(atk_case_types_skipped),
         "scenes": args.scenes or "",  # 场景预填文本（--scenes 原文；空 = 交互选择设备/场景）
         "human_constraints_upload": args.human_constraints_upload,  # 人工约束上传通道：检查点选「人工修复」后挂起等用户上传 constraints_copy.json
         "allow_fa_dim_axes_patch": False,  # FA 用例体检结论合理时是否自动改全局 dim_axes.json（默认关，需显式开启）

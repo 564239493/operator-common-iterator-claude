@@ -716,10 +716,14 @@ class TensorVar(BaseVar):
 
         # 每个维度值必须 > 0
         idx = z3.Int('idx')
+        # 特殊值（empty.v2）需要某个轴取 0：按参数名豁免，豁免时放宽为 >= 0
+        # （不是整条删除，否则其余轴可能被解成负数）。默认空集 → 行为不变。
+        allow_zero_dim = name in GlobalConfig.SPECIAL_VALUE_ALLOW_ZERO_DIM
         self.solver.add(
             z3.ForAll([idx],
                       z3.Implies(z3.And(idx >= 0, idx < z3.Length(self.shape)),
-                                 self.shape[idx] > 0))
+                                 self.shape[idx] >= 0 if allow_zero_dim
+                                 else self.shape[idx] > 0))
         )
 
         # 约束 tensor 元素总数上限：shape 各维度乘积 < TENSOR_TENSOR_ELEMENT_LIMIT
@@ -875,10 +879,13 @@ class TensorListVar(BaseVar):
         self.solver.add(z3.Length(self.elem_shape) >= 0)
 
         idx = z3.Int('idx')
+        # 同 TensorVar：特殊值按参数名豁免"每维 > 0"，默认空集 → 行为不变。
+        allow_zero_dim = name in GlobalConfig.SPECIAL_VALUE_ALLOW_ZERO_DIM
         self.solver.add(
             z3.ForAll([idx],
                       z3.Implies(z3.And(idx >= 0, idx < z3.Length(self.elem_shape)),
-                                 self.elem_shape[idx] > 0))
+                                 self.elem_shape[idx] >= 0 if allow_zero_dim
+                                 else self.elem_shape[idx] > 0))
         )
 
         prod_func_name = f"__prod_shape_{self.name}_{_next_prod_fn_id()}"

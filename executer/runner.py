@@ -61,6 +61,20 @@ _DEFAULT_ATK_TIMEOUT = 1800.0
 # Valid transfer-mode values for servers.json → ``transfer_mode`` field.
 _VALID_TRANSFER_MODES = {"auto", "scp", "sftp"}
 
+# ── 显式用例文件模式（特殊值等"非平台"用例文件）─────────────────────────────
+# ``cases_scope="explicit"`` 时 runner 直接使用 ``RunRequest.cases_path``，
+# 不做平台重解析、不覆盖写 ``iter_dir/cases.json``。
+_CASES_SCOPE_AUTO = "auto"
+_CASES_SCOPE_EXPLICIT = "explicit"
+_VALID_CASES_SCOPES = frozenset({_CASES_SCOPE_AUTO, _CASES_SCOPE_EXPLICIT})
+
+# 保留的用例文件 stem：不会被平台推断当成产品名，也不会被正常链路
+# （``stem="cases"``）的 executor glob 收进来。
+RESERVED_CASES_STEMS: tuple[str, ...] = ("cases_special",)
+
+# 远端文件名后缀只允许字母 / 数字 / ``.`` ``_`` ``-``，避免拼进远端路径。
+_SAFE_REMOTE_SUFFIX_RE = re.compile(r"[A-Za-z0-9_.-]*")
+
 
 @dataclass(frozen=True)
 class RemotePaths:
@@ -69,19 +83,33 @@ class RemotePaths:
     Resolved from ``servers.json`` → ``remote_paths`` sub-object.  All
     three fields (``cases_dir``, ``executor_dir``, ``output_root``) are
     **required** in ``servers.json``; no hardcoded fallback is provided.
+
+    ``suffix`` 是可选的远端文件名后缀（显式用例文件模式用，如 ``"_special"``）：
+    默认空串时 ``cases_path`` / ``executor_path`` 的返回值与改动前逐字相同。
     """
 
     cases_dir: str
     executor_dir: str
     output_root: str
+    suffix: str = ""
 
     @classmethod
-    def from_server_info(cls, server_info: dict[str, Any]) -> "RemotePaths":
+    def from_server_info(
+        cls,
+        server_info: dict[str, Any],
+        *,
+        suffix: str = "",
+        output_root: str | None = None,
+    ) -> "RemotePaths":
         """Build from a ``servers.json`` server row.
 
         Requires the ``remote_paths`` sub-object with all three fields
         (``cases_dir``, ``executor_dir``, ``output_root``).  Raises
         ``ValueError`` if ``remote_paths`` is missing or incomplete.
+
+        ``suffix`` 追加到远端 cases / executor 文件名上，避免两次执行互相覆盖；
+        ``output_root`` 非 None 时覆盖 ``servers.json`` 里的输出根目录（用于隔离
+        正常 / 特殊值两次执行的远端输出）。
         """
         rp = server_info.get("remote_paths")
         if not isinstance(rp, dict):
@@ -91,12 +119,16 @@ class RemotePaths:
             )
         cases_dir = str(rp.get("cases_dir") or "").strip()
         executor_dir = str(rp.get("executor_dir") or "").strip()
-        output_root = str(rp.get("output_root") or "").strip()
+        configured_root = str(rp.get("output_root") or "").strip()
+        override = str(output_root).strip() if output_root is not None else ""
+        if output_root is not None and not override:
+            raise ValueError("output_root 覆盖值不能为空")
+        resolved_root = override or configured_root
         missing = [
             name for name, val in (
                 ("cases_dir", cases_dir),
                 ("executor_dir", executor_dir),
-                ("output_root", output_root),
+                ("output_root", resolved_root),
             ) if not val
         ]
         if missing:
@@ -106,16 +138,17 @@ class RemotePaths:
         return cls(
             cases_dir=cases_dir,
             executor_dir=executor_dir,
-            output_root=output_root,
+            output_root=resolved_root,
+            suffix=str(suffix or ""),
         )
 
     def cases_path(self, operator_name: str) -> str:
         """Remote SFTP/SCP destination for the expanded cases JSON."""
-        return f"{self.cases_dir}/{operator_name}_cases_expanded.json"
+        return f"{self.cases_dir}/{operator_name}_cases{self.suffix}_expanded.json"
 
     def executor_path(self, operator_name: str) -> str:
         """Remote SFTP/SCP destination for the ATK executor script."""
-        return f"{self.executor_dir}/{operator_name}_executor.py"
+        return f"{self.executor_dir}/{operator_name}{self.suffix}_executor.py"
 
 
 def _resolve_transfer_mode(server_info: dict[str, Any]) -> str:
@@ -181,6 +214,172 @@ class RunRequest:
     iter_dir: Path | None = None  # runs/<run-id>/iter_NNN — used to find constraints.json + generation_summary.json for platform filtering
     execution_strategy: str = "default"  # default | fusion；fusion 走通算融合 4 步流程
     case_count: int | None = None  # fusion 透传 atk -e {num}（本次实际执行用例数）
+    # ── 显式用例文件模式（默认值保持既有行为不变）──────────────────────────
+    cases_scope: str = "auto"  # auto=按平台重解析并覆盖写 cases.json；explicit=直接用 cases_path
+    remote_suffix: str = ""  # 远端 cases/executor 文件名后缀（如 "_special"），避免两次执行互相覆盖
+    output_root_override: str | None = None  # 本次运行的远端输出根目录（隔离正常/特殊值输出）
+    # METADATA_ONLY（单用例张量合计超 32 GiB）默认不随批上传；显式开启才送真机
+    include_metadata_only: bool = False
+    # 按 special_value.rule_id 剔出上传批次（如大内存的 boundary_top.v2）；空 = 不剔
+    exclude_special_rules: tuple[str, ...] = ()
+
+
+def validate_request_scope(req: "RunRequest") -> str | None:
+    """校验显式用例文件模式相关字段；合法返回 ``None``，否则返回错误信息。
+
+    只校验新增字段，不触碰既有字段的校验逻辑；默认取值（``auto`` / 空后缀 /
+    不覆盖 ``output_root``）一律通过，因此默认路径行为不变。
+    """
+    if req.cases_scope not in _VALID_CASES_SCOPES:
+        return (
+            f"未知 cases_scope: {req.cases_scope!r}（仅支持 "
+            f"{_CASES_SCOPE_AUTO} / {_CASES_SCOPE_EXPLICIT}）"
+        )
+    if not _SAFE_REMOTE_SUFFIX_RE.fullmatch(req.remote_suffix or ""):
+        return (
+            f"remote_suffix 含非法字符: {req.remote_suffix!r}"
+            "（仅允许字母 / 数字 / . _ -）"
+        )
+    if req.output_root_override is not None:
+        text = str(req.output_root_override).strip()
+        if not text:
+            return "output_root_override 不能为空字符串"
+        # 该值会被拼进 ``ls -1td '<root>'/<prefix>*``；单引号与换行会破坏命令。
+        if any(ch in text for ch in ("'", "\n", "\r")):
+            return f"output_root_override 含非法字符: {req.output_root_override!r}"
+    return None
+
+
+def _select_fresh_output_dir(
+    pre_run_dir: str | None,
+    output_dir: str | None,
+    *,
+    explicit: bool,
+) -> tuple[str | None, str | None]:
+    """显式模式下拒绝"运行前后最新目录相同"的旧输出。
+
+    返回 ``(可用目录, 错误信息)``。非显式模式原样返回，保持默认路径行为不变。
+
+    背景：``find_latest_output_dir`` 在共享 ``output_root`` 下按算子前缀取最新
+    目录。特殊值执行若启动失败、没产出新目录，就会把刚跑完的正常用例输出当成
+    特殊值结果下载下来。
+    """
+    if not explicit or output_dir is None:
+        return output_dir, None
+    if pre_run_dir is not None and output_dir == pre_run_dir:
+        return None, (
+            "本次运行未产出新的远端输出目录（最新目录与运行前相同: "
+            f"{output_dir}）；拒绝下载旧报告，避免把上一次运行的结果当成本次结果"
+        )
+    return output_dir, None
+
+
+def _count_uploaded_cases(expanded_cases: Path) -> int | None:
+    """本次上传的展开用例条数；读不出来返回 ``None``（不阻断）。"""
+    try:
+        payload = json.loads(Path(expanded_cases).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return len(payload) if isinstance(payload, list) else None
+
+
+def _case_special_block(case: Any) -> dict[str, Any]:
+    block = case.get("special_value") if isinstance(case, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
+def _is_metadata_only_case(case: Any) -> bool:
+    """用例是否带 ``special_value.metadata_only`` 标记（字节超限，只登记不随批）。"""
+    return _case_special_block(case).get("metadata_only") is True
+
+
+def _metadata_only_stats(kept: list[Any], dropped: list[Any]) -> dict[str, Any]:
+    return {
+        "total": len(kept) + len(dropped),
+        "kept": len(kept),
+        "excluded": len(dropped),
+        "excluded_ids": [case.get("id") for case in dropped if isinstance(case, dict)],
+    }
+
+
+def split_metadata_only_cases(cases_path: Path) -> tuple[list[Any], list[Any]]:
+    """展开后的用例按 ``special_value.metadata_only`` 分成 ``(保留, 超限)`` 两组。"""
+    try:
+        payload = json.loads(Path(cases_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SSHEngineError(f"展开用例文件无法读取: {cases_path} ({exc})") from exc
+    if not isinstance(payload, list):
+        raise SSHEngineError(f"展开用例文件不是数组: {cases_path}")
+    kept: list[Any] = []
+    dropped: list[Any] = []
+    for case in payload:
+        (dropped if _is_metadata_only_case(case) else kept).append(case)
+    return kept, dropped
+
+
+def _drop_metadata_only_cases(cases_path: Path, *,
+                              destination: Path | None = None) -> dict[str, Any]:
+    """未开启 ``--include-metadata-only`` 时把 METADATA_ONLY 用例剔出上传批次。
+
+    ``destination`` 为 None 时原地重写（generate 模式的产物就是待上传批次）；给定时
+    写副本、不动原文件（real 模式不修改 iter_dir 里的产物）。返回统计，写进结果。
+    """
+    kept, dropped = split_metadata_only_cases(cases_path)
+    stats = _metadata_only_stats(kept, dropped)
+    if dropped:
+        target = Path(destination) if destination is not None else Path(cases_path)
+        target.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+    return stats
+
+
+def _drop_excluded_special_rules(
+    cases_path: Path,
+    rules: tuple[str, ...] | list[str],
+    *,
+    destination: Path | None = None,
+) -> dict[str, Any] | None:
+    """按 ``special_value.rule_id`` 剔出用例（如大内存的 ``boundary_top.v2``）。
+
+    与 METADATA_ONLY 过滤同一套语义：``destination`` 为 None 时原地重写，否则写
+    副本不动原文件。没有命中任何规则时返回 ``None``（不往结果里加字段）；全部
+    用例都被剔掉时抛 :class:`SSHEngineError`（没有可上传的用例，fail-closed）。
+    """
+    wanted = {str(rule) for rule in (rules or ()) if str(rule)}
+    if not wanted:
+        return None
+    try:
+        payload = json.loads(Path(cases_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SSHEngineError(f"展开用例文件无法读取: {cases_path} ({exc})") from exc
+    if not isinstance(payload, list):
+        raise SSHEngineError(f"展开用例文件不是数组: {cases_path}")
+    kept: list[Any] = []
+    dropped: list[Any] = []
+    for case in payload:
+        if _case_special_block(case).get("rule_id") in wanted:
+            dropped.append(case)
+        else:
+            kept.append(case)
+    if not dropped:
+        return None
+    if not kept:
+        raise SSHEngineError(
+            f"展开后的用例全部被 --exclude-special-rules 剔除（{sorted(wanted)}），"
+            "没有可上传的用例"
+        )
+    target = Path(destination) if destination is not None else Path(cases_path)
+    target.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+    by_rule: dict[str, int] = {}
+    for case in dropped:
+        rule_id = str(_case_special_block(case).get("rule_id") or "")
+        by_rule[rule_id] = by_rule.get(rule_id, 0) + 1
+    return {
+        "total": len(payload),
+        "kept": len(kept),
+        "excluded": len(dropped),
+        "excluded_ids": [case.get("id") for case in dropped if isinstance(case, dict)],
+        "excluded_by_rule": by_rule,
+    }
 
 
 def _resolve_env_init(
@@ -455,6 +654,16 @@ async def _resolve_iter_cases_for_server(
     the executor should consume it as if it were the original
     ``cases.json``.
     """
+    if req.cases_scope == _CASES_SCOPE_EXPLICIT:
+        # 显式模式：直接用调用方给的文件。不做平台重解析、不覆盖写
+        # iter_dir/cases.json（否则会把正常用例换掉 / 覆盖掉）。
+        if not req.cases_path.is_file():
+            return None, f"显式用例文件不存在: {req.cases_path}"
+        logger.info(
+            "explicit cases: %s (不重解析平台、不覆盖 cases.json)", req.cases_path
+        )
+        return req.cases_path, None
+
     iter_dir = req.iter_dir or req.cases_path.parent
 
     server_platforms = req.server_info.get("platforms") or []
@@ -518,8 +727,18 @@ def _resolve_generated_executors(output_dir: Path, stem: str) -> list[Path]:
     Generator writes either ``{stem}.py`` (single-op pass) or
     ``{stem}_{op_name}.py`` (multi-op).  We pick up every match in the
     output dir so the SSH step can ship whichever the ATK framework needs.
+
+    显式用例文件模式会写出 ``cases_special*.py``；``stem="cases"`` 时必须把它们
+    排除，否则正常链路会把特殊值的 executor 当成自己的产物收进来（多校验、多
+    上传一份无关文件）。默认路径下这类文件不存在，过滤不改变行为。
     """
     candidates = sorted(output_dir.glob(f"{stem}*.py"))
+    reserved = tuple(
+        name for name in RESERVED_CASES_STEMS
+        if name != stem and name.startswith(stem)
+    )
+    if reserved:
+        candidates = [p for p in candidates if not p.name.startswith(reserved)]
     return candidates
 
 
@@ -628,10 +847,37 @@ async def _generate_atk_executor(
         work_dir,
     )
 
+    metadata_only_stats: dict[str, Any] | None = None
+    if not req.include_metadata_only:
+        metadata_only_stats = _drop_metadata_only_cases(expanded)
+        if metadata_only_stats["kept"] == 0:
+            raise SSHEngineError(
+                "展开后的用例全部是 METADATA_ONLY（字节超限），未开启 "
+                "--include-metadata-only，没有可上传的用例"
+            )
+        if metadata_only_stats["excluded"]:
+            logger.info(
+                "generate_atk: 默认不随批，已剔除 %d 条 METADATA_ONLY 用例",
+                metadata_only_stats["excluded"],
+            )
+        else:
+            # 没有可剔的用例：不往结果里加字段，正常链路的产物保持原样
+            metadata_only_stats = None
+
+    special_rule_stats = _drop_excluded_special_rules(
+        expanded, req.exclude_special_rules)
+    if special_rule_stats:
+        logger.info(
+            "generate_atk: 按 --exclude-special-rules 剔除 %d 条用例 %s",
+            special_rule_stats["excluded"], special_rule_stats["excluded_by_rule"],
+        )
+
     return {
         "executor_files": executor_files,
         "expanded_cases": expanded,
         "generator_stdout": stdout,
+        "metadata_only": metadata_only_stats,
+        "special_rule_filter": special_rule_stats,
     }
 
 
@@ -750,7 +996,11 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
             return result
 
         cache_dir = _resolve_cache_dir(req, operator_name)
-        remote = RemotePaths.from_server_info(req.server_info)
+        remote = RemotePaths.from_server_info(
+            req.server_info,
+            suffix=req.remote_suffix,
+            output_root=req.output_root_override,
+        )
         transfer_mode = _resolve_transfer_mode(req.server_info)
 
         # Platform selection: same as _execute_real section 1.
@@ -773,6 +1023,11 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
             env_init=req.env_init,
             atk_timeout=req.atk_timeout,
             iter_dir=req.iter_dir,
+            cases_scope=req.cases_scope,
+            remote_suffix=req.remote_suffix,
+            output_root_override=req.output_root_override,
+            include_metadata_only=req.include_metadata_only,
+            exclude_special_rules=req.exclude_special_rules,
         )
 
         generator_work_dir = req.iter_dir or cache_dir
@@ -793,6 +1048,8 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
 
         executor_files = generated["executor_files"]
         expanded_cases = generated["expanded_cases"]
+        result.metadata_only_filter = generated.get("metadata_only")
+        result.special_rule_filter = generated.get("special_rule_filter")
 
         atk_command = _build_atk_command(
             operator_name,
@@ -801,9 +1058,18 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
             remote,
             supports_npu=_server_supports_npu(req.server_info),
         )
+        # 显式模式下标签按实际文件名派生（cases_special_expanded.json /
+        # cases_special_executor.py），否则 generate_atk_command 与
+        # generate_remote_paths 会对不上；默认模式保持既有固定标签不变。
+        if req.cases_scope == _CASES_SCOPE_EXPLICIT:
+            expanded_label = expanded_cases.name
+            executor_label = executor_files[0].name
+        else:
+            expanded_label = "cases_expanded.json"
+            executor_label = "cases_executor.py"
         remote_paths_map = {
-            "cases_expanded.json": remote.cases_path(operator_name),
-            "cases_executor.py": remote.executor_path(operator_name),
+            expanded_label: remote.cases_path(operator_name),
+            executor_label: remote.executor_path(operator_name),
         }
 
         # Only list files the user needs to SFTP-upload.  ``cases.json`` is
@@ -811,8 +1077,8 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
         # NOT consumed by ATK on the remote host.
         result.set_generate_artifacts(
             {
-                "cases_expanded.json": expanded_cases,
-                "cases_executor.py": executor_files[0],
+                expanded_label: expanded_cases,
+                executor_label: executor_files[0],
             },
             atk_command=atk_command,
             remote_paths=remote_paths_map,
@@ -885,7 +1151,11 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
 
     endpoint = ServerEndpoint.from_server_row(req.server_info)
     cache_dir = _resolve_cache_dir(req, operator_name)
-    remote = RemotePaths.from_server_info(req.server_info)
+    remote = RemotePaths.from_server_info(
+        req.server_info,
+        suffix=req.remote_suffix,
+        output_root=req.output_root_override,
+    )
     transfer_mode = _resolve_transfer_mode(req.server_info)
     env_init = _resolve_env_init(req.env_init, req.server_info)
 
@@ -927,10 +1197,15 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
         task_type=req.task_type,
         env_init=req.env_init,
         atk_timeout=req.atk_timeout,
-        iter_dir=req.iter_dir,
-        execution_strategy=req.execution_strategy,
-        case_count=req.case_count,
-    )
+            iter_dir=req.iter_dir,
+            execution_strategy=req.execution_strategy,
+            case_count=req.case_count,
+            cases_scope=req.cases_scope,
+            remote_suffix=req.remote_suffix,
+            output_root_override=req.output_root_override,
+            include_metadata_only=req.include_metadata_only,
+            exclude_special_rules=req.exclude_special_rules,
+        )
 
     # ── 2. Locate generate-generated executor + expanded cases ───────
     # real 模式不再重生成: 通用模板在生成时直接内联 mock CPU golden（无
@@ -970,6 +1245,49 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
         "expanded_cases": expanded,
     }
 
+    # METADATA_ONLY 默认不随批：剔除后只上传副本，不改 iter_dir 里的产物。
+    upload_cases_path = generated["expanded_cases"]
+    try:
+        if not req.include_metadata_only:
+            kept, dropped = split_metadata_only_cases(upload_cases_path)
+            if dropped:
+                upload_cases_path = cache_dir / f"{expanded.stem}.upload.json"
+                upload_cases_path.write_text(
+                    json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+                result.metadata_only_filter = _metadata_only_stats(kept, dropped)
+                logger.info(
+                    "execute_real: 默认不随批，已剔除 %d 条 METADATA_ONLY 用例",
+                    result.metadata_only_filter["excluded"],
+                )
+            if not kept:
+                result.status = "error"
+                result.error_message = (
+                    "展开后的用例全部是 METADATA_ONLY（字节超限），未开启 "
+                    "--include-metadata-only，没有可上传的用例"
+                )
+                result.duration = time.monotonic() - overall_start
+                _cleanup_log_handler(log_handler)
+                return result
+        if req.exclude_special_rules:
+            dest = (upload_cases_path
+                    if upload_cases_path != generated["expanded_cases"]
+                    else cache_dir / f"{expanded.stem}.upload.json")
+            rule_stats = _drop_excluded_special_rules(
+                upload_cases_path, req.exclude_special_rules, destination=dest)
+            if rule_stats:
+                upload_cases_path = dest
+                result.special_rule_filter = rule_stats
+                logger.info(
+                    "execute_real: 按 --exclude-special-rules 剔除 %d 条用例 %s",
+                    rule_stats["excluded"], rule_stats["excluded_by_rule"],
+                )
+    except SSHEngineError as exc:
+        result.status = "error"
+        result.error_message = str(exc)
+        result.duration = time.monotonic() - overall_start
+        _cleanup_log_handler(log_handler)
+        return result
+
     # Agent 流程之外（人工 CLI、恢复执行、第三方调度）也可能直接进入 real。
     # 因此必须在 runner 内再次执行门禁，不能只依赖提示词要求。通用模板的
     # mock golden 与稳健绑定随生成直接可用；门禁继续拦截生成器回归产出
@@ -1008,7 +1326,7 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
         try:
             await upload_file(
                 conn,
-                str(generated["expanded_cases"]),
+                str(upload_cases_path),
                 remote.cases_path(operator_name),
                 transfer_mode=transfer_mode,
             )
@@ -1039,6 +1357,17 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
             supports_npu=_server_supports_npu(req.server_info),
         )
         logger.info("execute_cases: running %s", cmd)
+
+        # 显式模式：记录运行前的最新输出目录，运行后要求出现"新目录"，否则
+        # atk 没产出时会把上一次（正常用例）的报告当成本次结果下载。
+        pre_run_output_dir: str | None = None
+        if req.cases_scope == _CASES_SCOPE_EXPLICIT:
+            try:
+                pre_run_output_dir = await find_latest_output_dir(
+                    conn, remote.output_root, operator_name
+                )
+            except SSHEngineError as exc:
+                logger.warning("execute_cases: 运行前输出目录快照失败: %s", exc)
 
         timed_out = False
         cmd_result: CommandResult | None = None
@@ -1099,6 +1428,16 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
             logger.warning("execute_cases: listdir failed: %s", exc)
             output_dir = None
 
+        output_dir, stale_error = _select_fresh_output_dir(
+            pre_run_output_dir,
+            output_dir,
+            explicit=req.cases_scope == _CASES_SCOPE_EXPLICIT,
+        )
+        if stale_error:
+            logger.error("execute_cases: %s", stale_error)
+            result.status = "error"
+            result.error_message = stale_error
+
         result.remote_output_dir = output_dir
 
         if output_dir:
@@ -1124,6 +1463,16 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
             report_data = parse_xlsx_report(cache_dir)
             result.task_report_data = report_data
 
+            if req.cases_scope == _CASES_SCOPE_EXPLICIT:
+                expected = _count_uploaded_cases(upload_cases_path)
+                if expected is not None and report_data.record_count > expected:
+                    logger.warning(
+                        "execute_cases: 报告记录数 %d 多于本次上传的用例数 %d，"
+                        "报告可能不属于本次运行（仅提示，不改状态）",
+                        report_data.record_count,
+                        expected,
+                    )
+
             log_content = ""
             if local_log_path.exists():
                 try:
@@ -1140,6 +1489,15 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
                         "execute_cases: failed to read atk.log: %s", exc
                     )
             result.log_content = log_content
+
+            if req.cases_scope == _CASES_SCOPE_EXPLICIT and log_content:
+                remote_cases_name = Path(remote.cases_path(operator_name)).name
+                if remote_cases_name not in log_content:
+                    logger.warning(
+                        "execute_cases: atk.log 未提及本次上传的用例文件 %s，"
+                        "无法从日志确认报告归属（仅提示）",
+                        remote_cases_name,
+                    )
 
             if report_data.parse_error:
                 logger.warning(
@@ -1160,10 +1518,11 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
                 remote.output_root,
                 operator_name,
             )
-            result.error_message = (
-                f"未找到 {operator_name}_ 前缀的输出目录 "
-                f"({remote.output_root})"
-            )
+            if not result.error_message:
+                result.error_message = (
+                    f"未找到 {operator_name}_ 前缀的输出目录 "
+                    f"({remote.output_root})"
+                )
 
         # ── 6.5 PLOG 快照（与 TTK 链一致，真实执行后必采一次） ───────
         if plog_info.get("status") == "not_attempted":
@@ -1286,7 +1645,11 @@ async def _execute_fusion(req: RunRequest) -> ExecutionResult:
 
     endpoint = ServerEndpoint.from_server_row(req.server_info)
     cache_dir = _resolve_cache_dir(req, operator_name)
-    remote = RemotePaths.from_server_info(req.server_info)
+    remote = RemotePaths.from_server_info(
+        req.server_info,
+        suffix=req.remote_suffix,
+        output_root=req.output_root_override,
+    )
     transfer_mode = _resolve_transfer_mode(req.server_info)
     env_init = _resolve_env_init(req.env_init, req.server_info)
 
@@ -1774,6 +2137,18 @@ def run_cases(
                 "real/generate 模式必须通过 RunRequest 提供 "
                 "cases_path 和 server_info。"
             ),
+        }
+
+    scope_error = validate_request_scope(request)
+    if scope_error:
+        return {
+            "status": "error",
+            "mode": mode,
+            "passed": 0,
+            "failed": 0,
+            "total": 0,
+            "records": [],
+            "engine_error": scope_error,
         }
 
     if mode == "generate":

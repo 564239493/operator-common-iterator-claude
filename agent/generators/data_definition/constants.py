@@ -36,6 +36,10 @@ class GlobalConfig:
     LENGTH_DERIVE_ENABLED = True
     # 由 dim_axes.json 匹配到场景的算子，shape 乘积不再受上限限制；其它算子照常受限。
     DIM_AXES_ELEMENT_LIMIT_EXEMPT = False
+    # 特殊值（SPECIAL_VALUE）生成：允许张量维度取 0 的参数名集合。
+    # 默认空集 = 行为与改动前完全一致；只在特殊值求解期间由
+    # atk_coverage.special_value.generate.special_value_solver_scope 临时设置，退出时无条件恢复。
+    SPECIAL_VALUE_ALLOW_ZERO_DIM: frozenset = frozenset()
     # ATK 覆盖规则 v2 的新路径（atk_coverage）的单维上限：262145（39 个优选轴值里最大的）。
     # None = 旧路径，仍按 65535；新路径在 correct_case 里临时设值，用完恢复。
     ATK_COVERAGE_SHAPE_DIM_CAP = None

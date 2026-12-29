@@ -104,12 +104,21 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     )
 
 
-def _artifact_fingerprints(iter_dir: Path, cases_path: Path) -> dict[str, Any]:
-    """Bind an execution result to the exact generated inputs it consumed."""
+def _artifact_fingerprints(
+    iter_dir: Path,
+    cases_path: Path,
+    *,
+    cases_json_path: Path | None = None,
+) -> dict[str, Any]:
+    """Bind an execution result to the exact generated inputs it consumed.
+
+    ``cases_json_path`` 非 None 时（显式用例文件模式）用它记录实际消费的用例
+    文件，而不是固定钉在 ``iter_dir/cases.json``；默认 None 时行为不变。
+    """
     result: dict[str, Any] = {}
     for name, path in (
         ("constraints", iter_dir / "constraints.json"),
-        ("cases_json", iter_dir / "cases.json"),
+        ("cases_json", cases_json_path or (iter_dir / "cases.json")),
         ("cases_csv", cases_path),
         ("generation_summary", iter_dir / "generation_summary.json"),
     ):
@@ -260,11 +269,77 @@ def _resolve_manual_plugin(value: str | None) -> Path | None:
     return resolved
 
 
+# 显式用例文件模式的产物（cases_special.json / cases_special_expanded.json）不是
+# 平台用例文件，不能被平台推断当成产品名。与 executer.runner.RESERVED_CASES_STEMS
+# 保持一致（此处不 import runner，避免模块加载期拉起 asyncssh 依赖链）。
+_RESERVED_CASES_STEMS = ("cases_special",)
+
+
 def _platform_from_cases_name(path: Path) -> str | None:
     name = path.name
     if not name.startswith("cases_") or not name.endswith(".json"):
         return None
     return name[len("cases_") : -len(".json")].replace("_", "/")
+
+
+def _derive_remote_suffix(cases_path: Path, raw: str | None) -> str:
+    """显式模式下远端 cases / executor 文件名的后缀。
+
+    ``--remote-suffix`` 显式给出时直接用；否则按用例文件 stem 派生：
+    ``cases_special.json`` → ``_special``，``cases.json`` → ``""``（不加后缀）。
+    """
+    if raw is not None:
+        return str(raw)
+    stem = cases_path.stem
+    if not stem or stem == "cases":
+        return ""
+    if stem.startswith("cases"):
+        rest = stem[len("cases"):]
+        # ``cases_special`` 的 rest 已经是 ``_special``，不能再补一个下划线。
+        return rest if rest.startswith("_") else f"_{rest}"
+    return f"_{stem}"
+
+
+def _parse_exclude_special_rules(raw: str | None) -> tuple[str, ...]:
+    """``--exclude-special-rules``：逗号分隔、去重保序，规则 id 必须在特殊值配置里。
+
+    未知规则直接报错（fail-closed），避免拼错规则名时静默一条都不剔。
+    """
+    if raw is None:
+        return ()
+    parts = [part.strip() for part in str(raw).split(",")]
+    if any(not part for part in parts):
+        raise ValueError(f"--exclude-special-rules 含空项: {raw!r}")
+    from agent.generators.atk_coverage.special_value import load_spec
+
+    known = {rule.id for rule in load_spec().rules}
+    unknown = sorted({part for part in parts if part not in known})
+    if unknown:
+        raise ValueError(
+            f"--exclude-special-rules 含未知规则 {unknown}（合法值 {sorted(known)}）")
+    return tuple(dict.fromkeys(parts))
+
+
+def _apply_remote_dir_overrides(
+    server: dict[str, Any],
+    *,
+    cases_dir: str | None,
+    executor_dir: str | None,
+) -> dict[str, Any]:
+    """把远端 cases / executor 目录覆盖写进**本次进程使用的 server 副本**。
+
+    不修改 ``servers.json``；两个覆盖都为 None 时原样返回。用途：把两次执行的上传
+    目标隔离开，或在目标分区写满时改到别的位置。
+    """
+    if not cases_dir and not executor_dir:
+        return server
+    remote_paths = dict(server.get("remote_paths") or {})
+    if cases_dir:
+        remote_paths["cases_dir"] = str(cases_dir)
+    if executor_dir:
+        remote_paths["executor_dir"] = str(executor_dir)
+    server["remote_paths"] = remote_paths
+    return server
 
 
 def _load_operator_supported_platforms(iter_dir: Path | None) -> list[str]:
@@ -292,6 +367,8 @@ def _load_operator_supported_platforms(iter_dir: Path | None) -> list[str]:
 
     inferred: list[str] = []
     for path in sorted(iter_dir.glob("cases_*.json")):
+        if path.name.startswith(_RESERVED_CASES_STEMS):
+            continue
         platform = _platform_from_cases_name(path)
         if platform:
             inferred.append(platform)
@@ -677,6 +754,66 @@ def main() -> int:
         "--output", required=True, help="execution_result.json 输出路径。"
     )
     parser.add_argument(
+        "--cases-scope",
+        choices=("auto", "explicit"),
+        default="auto",
+        help=(
+            "用例文件解析方式。auto（默认）按平台重解析并覆盖写 iter_dir/cases.json；"
+            "explicit 直接使用 --cases 指向的文件，不重解析、不覆盖（特殊值等"
+            "非平台用例文件用）。"
+        ),
+    )
+    parser.add_argument(
+        "--remote-suffix",
+        default=None,
+        help=(
+            "远端 cases / executor 文件名后缀（如 _special），避免与正常链路互相"
+            "覆盖。缺省时 explicit 模式按用例文件 stem 自动派生。"
+        ),
+    )
+    parser.add_argument(
+        "--remote-output-root",
+        default=None,
+        help=(
+            "覆盖本次运行的远端输出根目录（隔离正常 / 特殊值两次执行的输出）。"
+            "仅当远端 ATK 确实写到该目录时有效；否则仍靠运行前后目录比对防误取。"
+        ),
+    )
+    parser.add_argument(
+        "--remote-cases-dir",
+        default=None,
+        help=(
+            "覆盖本次上传的远端 cases 目录（仅 --cases-scope explicit）。"
+            "只改本次进程使用的 server 副本，不改 servers.json。"
+        ),
+    )
+    parser.add_argument(
+        "--remote-executor-dir",
+        default=None,
+        help=(
+            "覆盖本次上传的远端 executor 目录（仅 --cases-scope explicit）。"
+            "只改本次进程使用的 server 副本，不改 servers.json。"
+        ),
+    )
+    parser.add_argument(
+        "--include-metadata-only",
+        action="store_true",
+        help=(
+            "把带 special_value.metadata_only 标记的用例（单用例张量合计超 32 GiB）"
+            "一起送真机。缺省不随批：generate / real 都会把它们剔出上传批次，"
+            "剔除统计写进 execution_result.json 的 metadata_only_filter。"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-special-rules",
+        default=None,
+        help=(
+            "逗号分隔的特殊值规则 id（如 boundary_top.v2），命中的用例在 generate / "
+            "real 阶段剔出上传批次（大内存用例先白盒验证再屏蔽时用）；统计写进 "
+            "execution_result.json 的 special_rule_filter。只影响带 special_value 标记的用例。"
+        ),
+    )
+    parser.add_argument(
         "--fail-every",
         type=int,
         default=3,
@@ -803,6 +940,23 @@ def main() -> int:
     args = parser.parse_args()
     if args.proc_timeout < 0:
         parser.error("--proc-timeout 必须大于等于 0")
+    try:
+        exclude_special_rules = _parse_exclude_special_rules(args.exclude_special_rules)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.cases_scope == "explicit" and args.test_framework != "atk":
+        parser.error("--cases-scope explicit 仅支持 --test-framework atk")
+    if args.cases_scope != "explicit" and (
+        args.remote_suffix is not None
+        or args.remote_output_root is not None
+        or args.remote_cases_dir is not None
+        or args.remote_executor_dir is not None
+    ):
+        parser.error(
+            "--remote-suffix / --remote-output-root / --remote-cases-dir / "
+            "--remote-executor-dir 仅在 "
+            "--cases-scope explicit 下有意义"
+        )
     if args.plugin and args.test_framework != "ttk":
         parser.error("--plugin 仅支持 --test-framework ttk")
     if args.plugin_root and args.test_framework != "ttk":
@@ -1320,6 +1474,12 @@ def main() -> int:
             selected_server["platforms"] = [selected_platform] + [
                 p for p in original_platforms if p != selected_platform
             ]
+        if args.cases_scope == "explicit":
+            _apply_remote_dir_overrides(
+                selected_server,
+                cases_dir=args.remote_cases_dir,
+                executor_dir=args.remote_executor_dir,
+            )
 
         # Generate skips SSH / ATK, so it can run even when servers.json
         # still has placeholder credentials.  Relax the password check to
@@ -1357,6 +1517,11 @@ def main() -> int:
             artifact_dir = ROOT / "execution_results" / args.run_id
         artifact_dir.mkdir(parents=True, exist_ok=True)
 
+        remote_suffix = (
+            _derive_remote_suffix(cases_path, args.remote_suffix)
+            if args.cases_scope == "explicit"
+            else ""
+        )
         request = RunRequest(
             cases_path=cases_path,
             server_info=selected_server,
@@ -1368,11 +1533,22 @@ def main() -> int:
             iter_dir=iter_dir,
             execution_strategy=args.strategy,
             case_count=args.num,
+            cases_scope=args.cases_scope,
+            remote_suffix=remote_suffix,
+            output_root_override=args.remote_output_root,
+            include_metadata_only=args.include_metadata_only,
+            exclude_special_rules=exclude_special_rules,
         )
 
         result = run_cases(effective_mode, cases, request=request)
 
-    result["input_artifacts"] = _artifact_fingerprints(cases_path.parent, cases_path)
+    result["input_artifacts"] = _artifact_fingerprints(
+        cases_path.parent,
+        cases_path,
+        cases_json_path=(
+            cases_path if args.cases_scope == "explicit" else None
+        ),
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"

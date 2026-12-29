@@ -1,0 +1,122 @@
+{
+  "version": "1.1",
+  "standards": ["commercial", "ecosystem"],
+  "default_standard": "commercial",
+  "main_tensor_selector": "MAX_DTYPE_COUNT_THEN_DECLARATION_ORDER",
+  "byte_limit_gib": 32,
+  "boundary": {
+    "top_axis_value": 4294967297,
+    "special_axis_index": 0,
+    "other_axis_value": 1
+  },
+  "tensorlist_length": {
+    "default_max": 1024
+  },
+  "content_modes": [
+    "full_neg_inf",
+    "full_pos_inf",
+    "full_nan",
+    "random_inf_range",
+    "full_zero",
+    "full_one",
+    "full_neg_one"
+  ],
+  "content_expressions": {
+    "full_neg_inf": ["-inf"],
+    "full_pos_inf": ["inf"],
+    "full_nan": ["nan"],
+    "random_inf_range": ["-inf", "inf"],
+    "full_zero": 0,
+    "full_one": 1,
+    "full_neg_one": -1
+  },
+  "value_modes": {
+    "full_zero": 0,
+    "full_one": 1,
+    "full_neg_one": -1
+  },
+  "inf_nan_modes": [
+    "full_neg_inf",
+    "full_pos_inf",
+    "full_nan",
+    "random_inf_range"
+  ],
+  "semantics_pending": {
+    "complex": [
+      "full_neg_inf",
+      "full_pos_inf",
+      "full_nan",
+      "random_inf_range"
+    ]
+  },
+  "dtype_families": {
+    "bool": ["bool"],
+    "int": [
+      "int4", "int8", "int16", "int32", "int64",
+      "uint4", "uint8", "uint16", "uint32", "uint64"
+    ],
+    "float": ["fp16", "fp32", "fp64", "bf16"],
+    "complex": ["complex64", "complex128"]
+  },
+  "dtype_family_pending": [
+    "complex32",
+    "hifloat8", "float8_e5m2", "float8_e4m3fn", "float8_e8m0",
+    "float6_e3m2", "float6_e2m3", "float4_e2m1", "float4_e1m2"
+  ],
+  "applicability_matrix": {
+    "bool": ["full_zero", "full_one"],
+    "int": ["full_zero", "full_one", "full_neg_one"],
+    "float": [
+      "full_neg_inf", "full_pos_inf", "full_nan", "random_inf_range",
+      "full_zero", "full_one", "full_neg_one"
+    ],
+    "complex": [
+      "full_neg_inf", "full_pos_inf", "full_nan", "random_inf_range",
+      "full_zero", "full_one", "full_neg_one"
+    ]
+  },
+  "rules": [
+    {
+      "id": "boundary_top.v2",
+      "kind": "boundary_top",
+      "unit": "dtype_x_ndim",
+      "commercial": "cross",
+      "ecosystem": "max_ec"
+    },
+    {
+      "id": "boundary_bottom.v2",
+      "kind": "boundary_bottom",
+      "unit": "dtype_x_ndim",
+      "commercial": "cross",
+      "ecosystem": "max_ec"
+    },
+    {
+      "id": "empty.v2",
+      "kind": "empty",
+      "unit": "dtype_x_ndim",
+      "commercial": "cross",
+      "ecosystem": "max_ec"
+    },
+    {
+      "id": "tensor_rank0.v2",
+      "kind": "rank0",
+      "unit": "dtype",
+      "commercial": "all",
+      "ecosystem": "all"
+    },
+    {
+      "id": "inf_nan_zero.v2",
+      "kind": "content",
+      "unit": "dtype_x_mode",
+      "commercial": "cross",
+      "ecosystem": "max_ec"
+    },
+    {
+      "id": "tensorlist_length.v2",
+      "kind": "list_length",
+      "unit": "dtype",
+      "commercial": "all",
+      "ecosystem": "all"
+    }
+  ]
+}

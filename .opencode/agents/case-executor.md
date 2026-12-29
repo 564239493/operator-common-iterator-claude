@@ -58,6 +58,14 @@ real 模式下按 **generate → real-run** 两子步骤执行；CPU golden 已�
    error_summary.log。PLOG 收集失败不得伪装成普通 case fail，但必须显式记录
    collection_error。
 
+## 特殊值批次（`run_state.atk_case_types` 含 `special` 时，正常执行完成后追加）
+
+按 `execute-cases` 技能的"特殊值批次"一节执行：显式模式跑 `<iter>/cases_special.json` →
+`<iter>/execution_result_special.json`（日志落 `execution_logs_special`），随后
+`scripts/apply_special_value_execution.py` 回写台账 + `scripts/validate_atk_special_value.py
+--execution` 复核。特殊值执行失败**不阻塞**门禁，但必须如实记录；通过 = ATK 运行成功
+（精度只记录）。`boundary_top` 用例不要并发执行（落盘输出大）。
+
 ## mock 模式
 
 不涉及 generate/executor，直接：

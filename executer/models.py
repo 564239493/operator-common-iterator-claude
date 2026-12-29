@@ -167,6 +167,20 @@ class ExecutionResult(BaseModel):
             "collect_plog_snapshot 返回值); CPU-only / mock / generate 为 None。"
         ),
     )
+    metadata_only_filter: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "METADATA_ONLY 用例过滤统计 (未开启 --include-metadata-only 时填充): "
+            "total / kept / excluded / excluded_ids。"
+        ),
+    )
+    special_rule_filter: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "按 --exclude-special-rules 剔出用例的统计 (命中至少一条时填充): "
+            "total / kept / excluded / excluded_ids / excluded_by_rule。"
+        ),
+    )
     _generate_artifacts: dict[str, Path] | None = None
     _generate_atk_command: str | None = None
     _generate_remote_paths: dict[str, str] | None = None
@@ -246,6 +260,10 @@ class ExecutionResult(BaseModel):
         payload["execution_strategy"] = self.execution_strategy
         if self.plog is not None:
             payload["plog"] = self.plog
+        if self.metadata_only_filter is not None:
+            payload["metadata_only_filter"] = self.metadata_only_filter
+        if self.special_rule_filter is not None:
+            payload["special_rule_filter"] = self.special_rule_filter
         if self.execution_strategy == "fusion":
             payload["comparison_result"] = (
                 self.comparison_result.model_dump() if self.comparison_result else None
