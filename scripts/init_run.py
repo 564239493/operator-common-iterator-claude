@@ -70,9 +70,9 @@ def _resolve_case_types(raw, standard, *, coverage_active, framework):
     非 ATK、或未开 coverage 且没传参数时直接给默认，不承担 ``generate_cases`` 的导入成本。
     """
     if framework != "atk":
-        return ("normal",), "ignored", ()
+        return ("normal",), "ignored"
     if not coverage_active and not raw:
-        return ("normal",), "legacy", ()
+        return ("normal",), "legacy"
     try:  # 作为脚本运行时 scripts/ 在 sys.path 上
         from generate_cases import _resolve_atk_case_types
     except ImportError:  # 作为包导入时（tests / python -m）
@@ -784,7 +784,7 @@ def main() -> int:
             ensure_ascii=False,
         ))
         return 2
-    atk_case_types, atk_case_types_source, atk_case_types_skipped = _resolve_case_types(
+    atk_case_types, atk_case_types_source = _resolve_case_types(
         args.atk_case_types, args.atk_standard,
         coverage_active=bool(args.atk_coverage and test_framework == "atk"),
         framework=test_framework)
@@ -958,7 +958,6 @@ def main() -> int:
         "atk_standard": args.atk_standard,
         "atk_case_types": list(atk_case_types),
         "atk_case_types_source": atk_case_types_source,
-        "atk_case_types_skipped": list(atk_case_types_skipped),
         "scenes": args.scenes or "",  # 场景预填文本（--scenes 原文；空 = 交互选择设备/场景）
         "human_constraints_upload": args.human_constraints_upload,  # 人工约束上传通道：检查点选「人工修复」后挂起等用户上传 constraints_copy.json
         "allow_fa_dim_axes_patch": False,  # FA 用例体检结论合理时是否自动改全局 dim_axes.json（默认关，需显式开启）

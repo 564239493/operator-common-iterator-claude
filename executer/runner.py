@@ -70,7 +70,7 @@ _VALID_CASES_SCOPES = frozenset({_CASES_SCOPE_AUTO, _CASES_SCOPE_EXPLICIT})
 
 # 保留的用例文件 stem：不会被平台推断当成产品名，也不会被正常链路
 # （``stem="cases"``）的 executor glob 收进来。
-RESERVED_CASES_STEMS: tuple[str, ...] = ("cases_special",)
+RESERVED_CASES_STEMS: tuple[str, ...] = ("cases_special", "cases_invalid")
 
 # 远端文件名后缀只允许字母 / 数字 / ``.`` ``_`` ``-``，避免拼进远端路径。
 _SAFE_REMOTE_SUFFIX_RE = re.compile(r"[A-Za-z0-9_.-]*")
@@ -222,6 +222,8 @@ class RunRequest:
     include_metadata_only: bool = False
     # 按 special_value.rule_id 剔出上传批次（如大内存的 boundary_top.v2）；空 = 不剔
     exclude_special_rules: tuple[str, ...] = ()
+    # 按 invalid.rule_id 剔出上传批次；空 = 不剔
+    exclude_invalid_rules: tuple[str, ...] = ()
 
 
 def validate_request_scope(req: "RunRequest") -> str | None:
@@ -289,8 +291,11 @@ def _case_special_block(case: Any) -> dict[str, Any]:
 
 
 def _is_metadata_only_case(case: Any) -> bool:
-    """用例是否带 ``special_value.metadata_only`` 标记（字节超限，只登记不随批）。"""
-    return _case_special_block(case).get("metadata_only") is True
+    """用例是否带 ``special_value`` / ``invalid`` 的 metadata_only 标记。"""
+    if _case_special_block(case).get("metadata_only") is True:
+        return True
+    block = case.get("invalid") if isinstance(case, dict) else None
+    return isinstance(block, dict) and block.get("metadata_only") is True
 
 
 def _metadata_only_stats(kept: list[Any], dropped: list[Any]) -> dict[str, Any]:
@@ -380,6 +385,60 @@ def _drop_excluded_special_rules(
         "excluded_ids": [case.get("id") for case in dropped if isinstance(case, dict)],
         "excluded_by_rule": by_rule,
     }
+
+
+def _drop_excluded_invalid_rules(
+    cases_path: Path,
+    rules: tuple[str, ...] | list[str],
+    *,
+    destination: Path | None = None,
+) -> dict[str, Any] | None:
+    """按 ``invalid.rule_id`` 剔出用例；与特殊值过滤同一套语义。"""
+    wanted = {str(rule) for rule in (rules or ()) if str(rule)}
+    if not wanted:
+        return None
+    try:
+        payload = json.loads(Path(cases_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SSHEngineError(f"展开用例文件无法读取: {cases_path} ({exc})") from exc
+    if not isinstance(payload, list):
+        raise SSHEngineError(f"展开用例文件不是数组: {cases_path}")
+    kept, dropped = _split_invalid_rule_cases(payload, wanted)
+    if not dropped:
+        return None
+    if not kept:
+        raise SSHEngineError(
+            f"展开后的用例全部被 --exclude-invalid-rules 剔除（{sorted(wanted)}），"
+            "没有可上传的用例"
+        )
+    target = Path(destination) if destination is not None else Path(cases_path)
+    target.write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+    by_rule: dict[str, int] = {}
+    for case in dropped:
+        block = case.get("invalid") if isinstance(case, dict) else None
+        rule_id = str(block.get("rule_id") if isinstance(block, dict) else "")
+        by_rule[rule_id] = by_rule.get(rule_id, 0) + 1
+    return {
+        "total": len(payload),
+        "kept": len(kept),
+        "excluded": len(dropped),
+        "excluded_ids": [case.get("id") for case in dropped if isinstance(case, dict)],
+        "excluded_by_rule": by_rule,
+    }
+
+
+def _split_invalid_rule_cases(payload: list[Any],
+                              wanted: set[str]) -> tuple[list[Any], list[Any]]:
+    kept: list[Any] = []
+    dropped: list[Any] = []
+    for case in payload:
+        block = case.get("invalid") if isinstance(case, dict) else None
+        rule_id = block.get("rule_id") if isinstance(block, dict) else None
+        if rule_id in wanted:
+            dropped.append(case)
+        else:
+            kept.append(case)
+    return kept, dropped
 
 
 def _resolve_env_init(
@@ -871,6 +930,13 @@ async def _generate_atk_executor(
             "generate_atk: 按 --exclude-special-rules 剔除 %d 条用例 %s",
             special_rule_stats["excluded"], special_rule_stats["excluded_by_rule"],
         )
+    invalid_rule_stats = _drop_excluded_invalid_rules(
+        expanded, req.exclude_invalid_rules)
+    if invalid_rule_stats:
+        logger.info(
+            "generate_atk: 按 --exclude-invalid-rules 剔除 %d 条用例 %s",
+            invalid_rule_stats["excluded"], invalid_rule_stats["excluded_by_rule"],
+        )
 
     return {
         "executor_files": executor_files,
@@ -878,6 +944,7 @@ async def _generate_atk_executor(
         "generator_stdout": stdout,
         "metadata_only": metadata_only_stats,
         "special_rule_filter": special_rule_stats,
+        "invalid_rule_filter": invalid_rule_stats,
     }
 
 
@@ -1028,6 +1095,7 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
             output_root_override=req.output_root_override,
             include_metadata_only=req.include_metadata_only,
             exclude_special_rules=req.exclude_special_rules,
+            exclude_invalid_rules=req.exclude_invalid_rules,
         )
 
         generator_work_dir = req.iter_dir or cache_dir
@@ -1050,6 +1118,7 @@ async def _execute_generate(req: RunRequest) -> ExecutionResult:
         expanded_cases = generated["expanded_cases"]
         result.metadata_only_filter = generated.get("metadata_only")
         result.special_rule_filter = generated.get("special_rule_filter")
+        result.invalid_rule_filter = generated.get("invalid_rule_filter")
 
         atk_command = _build_atk_command(
             operator_name,
@@ -1205,6 +1274,7 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
             output_root_override=req.output_root_override,
             include_metadata_only=req.include_metadata_only,
             exclude_special_rules=req.exclude_special_rules,
+            exclude_invalid_rules=req.exclude_invalid_rules,
         )
 
     # ── 2. Locate generate-generated executor + expanded cases ───────
@@ -1280,6 +1350,19 @@ async def _execute_real(req: RunRequest) -> ExecutionResult:
                 logger.info(
                     "execute_real: 按 --exclude-special-rules 剔除 %d 条用例 %s",
                     rule_stats["excluded"], rule_stats["excluded_by_rule"],
+                )
+        if req.exclude_invalid_rules:
+            dest = (upload_cases_path
+                    if upload_cases_path != generated["expanded_cases"]
+                    else cache_dir / f"{expanded.stem}.upload.json")
+            invalid_stats = _drop_excluded_invalid_rules(
+                upload_cases_path, req.exclude_invalid_rules, destination=dest)
+            if invalid_stats:
+                upload_cases_path = dest
+                result.invalid_rule_filter = invalid_stats
+                logger.info(
+                    "execute_real: 按 --exclude-invalid-rules 剔除 %d 条用例 %s",
+                    invalid_stats["excluded"], invalid_stats["excluded_by_rule"],
                 )
     except SSHEngineError as exc:
         result.status = "error"

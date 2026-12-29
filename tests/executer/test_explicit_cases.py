@@ -568,3 +568,47 @@ def test_excluded_special_rules_leave_normal_cases_untouched(tmp_path):
 
     assert runner._drop_excluded_special_rules(listed, ("boundary_top.v2",)) is None
     assert listed.read_text(encoding="utf-8") == before
+
+
+def _cases_with_invalid_rules():
+    first = json.loads(json.dumps(_cases()[0]))
+    first["id"] = 0
+    first["invalid"] = {
+        "target_id": "E0b:x", "rule_id": "required_absence", "metadata_only": False}
+    second = json.loads(json.dumps(first))
+    second["id"] = 1
+    second["invalid"] = {
+        "target_id": "E1:x", "rule_id": "unsupported_dtype", "metadata_only": False}
+    return [first, second]
+
+
+@requires_runner
+def test_excluded_invalid_rules_drop_matching_cases_in_generate(tmp_path):
+    pytest.importorskip("jinja2")
+    cases = _cases_with_invalid_rules()
+    iter_dir = _prepare_metadata_iter(tmp_path, cases)
+    (iter_dir / "cases_invalid.json").write_text(
+        json.dumps(cases, ensure_ascii=False), encoding="utf-8"
+    )
+    req = _request(
+        tmp_path,
+        cases_path=iter_dir / "cases_invalid.json",
+        iter_dir=iter_dir,
+        cases_scope="explicit",
+        remote_suffix="_invalid",
+        exclude_invalid_rules=("unsupported_dtype",),
+    )
+    payload = runner.run_cases("generate", cases, request=req)
+
+    assert payload["status"] == "generate", payload.get("engine_error")
+    expanded = json.loads(
+        (iter_dir / "cases_invalid_expanded.json").read_text(encoding="utf-8")
+    )
+    assert [case["id"] for case in expanded] == [0]
+    stats = payload["invalid_rule_filter"]
+    assert stats["excluded"] == 1 and stats["excluded_ids"] == [1]
+    assert stats["excluded_by_rule"] == {"unsupported_dtype": 1}
+    # 源用例文件不动
+    source = json.loads(
+        (iter_dir / "cases_invalid.json").read_text(encoding="utf-8"))
+    assert len(source) == 2

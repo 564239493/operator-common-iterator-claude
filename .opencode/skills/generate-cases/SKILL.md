@@ -23,9 +23,9 @@ python scripts/generate_cases.py --constraints <constraints.json> --output <case
 **用例类型（`--atk-case-types`）与特殊值（SPECIAL_VALUE）**：仅 ATK + `--atk-coverage`。
 `--atk-standard commercial|ecosystem`（缺省 commercial）决定缺省生成哪几类；
 `--atk-case-types` 逗号分隔 `normal,special,invalid`，**显式整体替换、缺省按标准解析**
-（规范 §2 特殊值默认开启；§3 异常值商用默认开、生态默认关）。两者从
-`run_state.atk_standard` / `run_state.atk_case_types` 透传；未知值 / 重复值 / 空项 /
-显式 `invalid`（本期未实现）在生成前 fail-closed。类型不含 `normal`（只生成特殊值）时
+（缺省：商业标准三类都生成，生态标准不生成异常用例）。两者从
+`run_state.atk_standard` / `run_state.atk_case_types` 透传；未知值 / 重复值 / 空项
+在生成前 fail-closed。类型不含 `normal`（只生成特殊值）时
 不要求 `--count`、不产出 `cases.json`，但**仅支持独立调用本脚本**；`init_run.py` 会拒绝
 这种组合，因为编排流程的 `flow_control` 门禁要求 `cases.json`。
 

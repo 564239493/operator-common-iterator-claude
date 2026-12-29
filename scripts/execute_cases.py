@@ -272,7 +272,7 @@ def _resolve_manual_plugin(value: str | None) -> Path | None:
 # 显式用例文件模式的产物（cases_special.json / cases_special_expanded.json）不是
 # 平台用例文件，不能被平台推断当成产品名。与 executer.runner.RESERVED_CASES_STEMS
 # 保持一致（此处不 import runner，避免模块加载期拉起 asyncssh 依赖链）。
-_RESERVED_CASES_STEMS = ("cases_special",)
+_RESERVED_CASES_STEMS = ("cases_special", "cases_invalid")
 
 
 def _platform_from_cases_name(path: Path) -> str | None:
@@ -317,6 +317,23 @@ def _parse_exclude_special_rules(raw: str | None) -> tuple[str, ...]:
     if unknown:
         raise ValueError(
             f"--exclude-special-rules 含未知规则 {unknown}（合法值 {sorted(known)}）")
+    return tuple(dict.fromkeys(parts))
+
+
+def _parse_exclude_invalid_rules(raw: str | None) -> tuple[str, ...]:
+    """``--exclude-invalid-rules``：规则 id 必须在 invalid 配置里，未知即报错。"""
+    if raw is None:
+        return ()
+    parts = [part.strip() for part in str(raw).split(",")]
+    if any(not part for part in parts):
+        raise ValueError(f"--exclude-invalid-rules 含空项: {raw!r}")
+    from agent.generators.atk_coverage.invalid import load_spec
+
+    known = {rule.id for rule in load_spec().rules}
+    unknown = sorted({part for part in parts if part not in known})
+    if unknown:
+        raise ValueError(
+            f"--exclude-invalid-rules 含未知规则 {unknown}（合法值 {sorted(known)}）")
     return tuple(dict.fromkeys(parts))
 
 
@@ -799,7 +816,8 @@ def main() -> int:
         "--include-metadata-only",
         action="store_true",
         help=(
-            "把带 special_value.metadata_only 标记的用例（单用例张量合计超 32 GiB）"
+            "把带 special_value.metadata_only / invalid.metadata_only 标记的用例"
+            "（单用例张量合计超 32 GiB）"
             "一起送真机。缺省不随批：generate / real 都会把它们剔出上传批次，"
             "剔除统计写进 execution_result.json 的 metadata_only_filter。"
         ),
@@ -811,6 +829,15 @@ def main() -> int:
             "逗号分隔的特殊值规则 id（如 boundary_top.v2），命中的用例在 generate / "
             "real 阶段剔出上传批次（大内存用例先白盒验证再屏蔽时用）；统计写进 "
             "execution_result.json 的 special_rule_filter。只影响带 special_value 标记的用例。"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-invalid-rules",
+        default=None,
+        help=(
+            "逗号分隔的 INVALID 规则 id（如 unsupported_dtype）；命中的用例在 "
+            "generate / real 阶段剔出上传批次；统计写进 execution_result.json 的 "
+            "invalid_rule_filter。只影响带 invalid 标记的用例。"
         ),
     )
     parser.add_argument(
@@ -942,6 +969,7 @@ def main() -> int:
         parser.error("--proc-timeout 必须大于等于 0")
     try:
         exclude_special_rules = _parse_exclude_special_rules(args.exclude_special_rules)
+        exclude_invalid_rules = _parse_exclude_invalid_rules(args.exclude_invalid_rules)
     except ValueError as exc:
         parser.error(str(exc))
     if args.cases_scope == "explicit" and args.test_framework != "atk":
@@ -1538,6 +1566,7 @@ def main() -> int:
             output_root_override=args.remote_output_root,
             include_metadata_only=args.include_metadata_only,
             exclude_special_rules=exclude_special_rules,
+            exclude_invalid_rules=exclude_invalid_rules,
         )
 
         result = run_cases(effective_mode, cases, request=request)

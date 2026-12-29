@@ -1,0 +1,62 @@
+{
+  "version": "1.0",
+  "rules": [
+    {"id": "null_ptr", "code": "E0"},
+    {"id": "required_absence", "code": "E0b"},
+    {"id": "unsupported_dtype", "code": "E1"},
+    {"id": "unsupported_shape_value", "code": "E2"},
+    {"id": "unsupported_ndim", "code": "E3"},
+    {"id": "unsupported_format", "code": "E4"},
+    {"id": "tensor_dtype_violation", "code": "E5"},
+    {"id": "tensor_shape_violation", "code": "E6"},
+    {"id": "unsupported_enum_value", "code": "E7"}
+  ],
+  "dtype_universe": [
+    "int4", "int8", "uint4", "uint8",
+    "int16", "int32", "uint16", "uint32", "uint64", "int64",
+    "fp16", "fp32", "fp64", "bf16",
+    "bool", "string",
+    "hifloat8", "float8_e5m2", "float8_e4m3fn", "float8_e8m0",
+    "float6_e3m2", "float6_e2m3", "float4_e2m1", "float4_e1m2"
+  ],
+  "format_universe": [
+    "ND", "NC", "NCL", "NCHW", "NHWC", "HWCN", "NDHWC", "NCDHW",
+    "NC1HWC0", "FRACTAL_Z", "NC1HWC0_C04", "NZ", "NDC1HWC0", "FRACTAL_Z_3D"
+  ],
+  "enum": {
+    "small_dtypes": ["bool", "int8", "uint8"],
+    "fallback_values": [0, 1, -1, 2],
+    "large_max_candidates": 64,
+    "string_suffix": "_invalid"
+  },
+  "search_window": 64,
+  "max_rank": 16,
+  "byte_limit_gib": 32,
+  "base_pool_max": 200,
+  "default_data_range": {
+    "int4": [0, 1],
+    "int8": [0, 1],
+    "uint4": [0, 1],
+    "uint8": [0, 1],
+    "int16": [0, 1],
+    "int32": [0, 1],
+    "uint16": [0, 1],
+    "uint32": [0, 1],
+    "uint64": [0, 1],
+    "int64": [0, 1],
+    "fp16": [0.0, 1.0],
+    "fp32": [0.0, 1.0],
+    "fp64": [0.0, 1.0],
+    "bf16": [0.0, 1.0],
+    "bool": [0, 1],
+    "string": "None",
+    "hifloat8": [0.0, 1.0],
+    "float8_e5m2": [0.0, 1.0],
+    "float8_e4m3fn": [0.0, 1.0],
+    "float8_e8m0": [0.0, 1.0],
+    "float6_e3m2": [0.0, 1.0],
+    "float6_e2m3": [0.0, 1.0],
+    "float4_e2m1": [0.0, 1.0],
+    "float4_e1m2": [0.0, 1.0]
+  }
+}

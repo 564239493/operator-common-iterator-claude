@@ -1105,8 +1105,8 @@ def _main() -> int:
         default=None,
         help=(
             "逗号分隔的用例类型 normal,special,invalid；显式整体替换、不做合并。"
-            "缺省按标准解析（规范 §2 特殊值默认开启；§3 异常值商用默认开、生态默认关）。"
-            "仅 --atk-coverage 下有意义；invalid 本期未实现，显式传会报错。"
+            "缺省按标准解析：商业标准三类都生成，生态标准不生成异常用例。"
+            "仅 --atk-coverage 下有意义。"
         ),
     )
     parser.add_argument(
@@ -1163,7 +1163,7 @@ def _main() -> int:
     )
     args = parser.parse_args()
     atk_coverage_active = _atk_coverage_active(args)
-    atk_case_types, atk_case_types_source, atk_case_types_skipped = _resolve_atk_case_types(
+    atk_case_types, atk_case_types_source = _resolve_atk_case_types(
         args.atk_case_types, args.atk_standard,
         coverage_active=atk_coverage_active, framework=args.test_framework)
     if args.count is None:
@@ -1200,8 +1200,7 @@ def _main() -> int:
         # 只生成特殊值：独立分支，不进正常用例生成链（也不产出 cases.json）
         return _run_special_only(
             args, constraints_path, output_path.parent,
-            case_types=atk_case_types, source=atk_case_types_source,
-            skipped=atk_case_types_skipped)
+            case_types=atk_case_types, source=atk_case_types_source)
     jsonl_save_path = (
         Path(args.jsonl_save_path)
         if args.jsonl_save_path
@@ -2107,7 +2106,6 @@ def _main() -> int:
         summary["atk_standard"] = args.atk_standard
         summary["atk_case_types"] = list(atk_case_types)
         summary["atk_case_types_source"] = atk_case_types_source
-        summary["atk_case_types_skipped"] = list(atk_case_types_skipped)
         summary["atk_coverage"] = _run_atk_coverage_validation(
             cases_json_path, constraints_path, n=args.count)
         if isinstance(summary["atk_coverage"], dict):
@@ -2128,6 +2126,21 @@ def _main() -> int:
             except Exception as exc:  # noqa: BLE001 - 附加产物失败不拖垮正常用例
                 logger.exception("special value generation failed")
                 summary["special_value"] = {
+                    "status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        # 异常值（INVALID）：--atk-coverage 下按类型开关额外产出；基准用本轮 cases.json。
+        if "invalid" not in atk_case_types:
+            summary["invalid"] = {
+                "status": "disabled",
+                "reason": f"--atk-case-types 未包含 invalid（{atk_case_types_source}）",
+            }
+        else:
+            try:
+                summary["invalid"] = _run_invalid_generation(
+                    constraints_path, output_dir, selected_platform,
+                    args.atk_standard, base_cases=cases_json_path, seed=args.seed)
+            except Exception as exc:  # noqa: BLE001 - 附加产物失败不拖垮正常用例
+                logger.exception("invalid case generation failed")
+                summary["invalid"] = {
                     "status": "error", "error": f"{type(exc).__name__}: {exc}"}
     summary["artifact_hashes"] = {
         "selected_execution_file": _sha256(selected_source),
@@ -2163,84 +2176,88 @@ def _atk_coverage_active(args) -> bool:
 
 # --atk-case-types：三类用例（正常 / 特殊 / 异常）的选择
 ATK_CASE_TYPES: tuple[str, ...] = ("normal", "special", "invalid")
-# 规范 §2「特殊值生成默认开启」；§3「商业标准默认开启异常值生成；生态标准默认关闭」
+# 缺省值：商业标准三类都生成，生态标准不生成异常用例
 ATK_CASE_TYPE_DEFAULTS: dict[str, tuple[str, ...]] = {
     "commercial": ("normal", "special", "invalid"),
     "ecosystem": ("normal", "special"),
 }
-# 本期已实现的类型（异常值 INVALID 只预留开关，不实现生成）
-IMPLEMENTED_ATK_CASE_TYPES: tuple[str, ...] = ("normal", "special")
 
 
 def _resolve_atk_case_types(raw, standard: str, *, coverage_active: bool,
-                            framework: str) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
-    """解析 ``--atk-case-types`` → ``(要生成的类型, 来源, 跳过未实现的类型)``。
+                            framework: str) -> tuple[tuple[str, ...], str]:
+    """解析 ``--atk-case-types`` → ``(要生成的类型, 来源)``。
 
-    * 显式给出：逗号分隔、**整体替换**、不做合并；未知值 / 重复值 / 空项 / 全部未实现
-      一律 ``SystemExit``（fail-closed）。
-    * 缺省：按标准查表；表里未实现的类型跳过并记进返回值（不能因为缺省而报错）。
+    * 显式给出：逗号分隔、整体替换、不做合并；未知值 / 重复值 / 空项一律 ``SystemExit``。
+    * 缺省：按标准查表。
     * 只在 ``--atk-coverage`` 下有意义；未开 coverage 却传了 → 报错；TTK 链路忽略。
     """
     if framework != "atk":
-        return ("normal",), "ignored", ()
+        return ("normal",), "ignored"
     if not coverage_active:
         if raw:
             raise SystemExit(
                 "--atk-case-types 仅在 --atk-coverage 下有意义（fail-closed）")
-        return ("normal",), "legacy", ()
+        return ("normal",), "legacy"
     if raw is None:
-        wanted = ATK_CASE_TYPE_DEFAULTS[standard]
-        source = "default"
-    else:
-        parts = [part.strip().lower() for part in str(raw).split(",")]
-        if any(not part for part in parts):
-            raise SystemExit(
-                f"--atk-case-types 含空项: {raw!r}（合法值 {','.join(ATK_CASE_TYPES)}）")
-        unknown = sorted({part for part in parts if part not in ATK_CASE_TYPES})
-        if unknown:
-            raise SystemExit(
-                f"--atk-case-types 含未知类型 {unknown}（合法值 {','.join(ATK_CASE_TYPES)}）")
-        if len(set(parts)) != len(parts):
-            raise SystemExit(f"--atk-case-types 有重复项: {raw!r}")
-        wanted = tuple(parts)
-        source = "explicit"
-    skipped = tuple(item for item in wanted if item not in IMPLEMENTED_ATK_CASE_TYPES)
-    types = tuple(item for item in wanted if item in IMPLEMENTED_ATK_CASE_TYPES)
-    if source == "explicit" and skipped:
+        return ATK_CASE_TYPE_DEFAULTS[standard], "default"
+    parts = [part.strip().lower() for part in str(raw).split(",")]
+    if any(not part for part in parts):
         raise SystemExit(
-            f"--atk-case-types 显式要求 {','.join(skipped)}，本期未实现"
-            "（异常值 INVALID 不在范围内）")
-    if not types:
-        raise SystemExit(f"--atk-case-types={raw!r} 解析后没有可生成的类型")
-    return types, source, skipped
+            f"--atk-case-types 含空项: {raw!r}（合法值 {','.join(ATK_CASE_TYPES)}）")
+    unknown = sorted({part for part in parts if part not in ATK_CASE_TYPES})
+    if unknown:
+        raise SystemExit(
+            f"--atk-case-types 含未知类型 {unknown}（合法值 {','.join(ATK_CASE_TYPES)}）")
+    if len(set(parts)) != len(parts):
+        raise SystemExit(f"--atk-case-types 有重复项: {raw!r}")
+    return tuple(parts), "explicit"
 
 
 def _run_special_only(args, constraints_path: Path, output_dir: Path, *,
-                      case_types: tuple[str, ...], source: str,
-                      skipped: tuple[str, ...]) -> int:
-    """``--atk-case-types`` 不含 ``normal`` 时：只产出特殊值，不走正常用例生成链。"""
+                      case_types: tuple[str, ...], source: str) -> int:
+    """``--atk-case-types`` 不含 ``normal`` 时：按选择产出特殊值 / 异常值。"""
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = json.loads(constraints_path.read_text(encoding="utf-8"))
     platform = args.platform or _scene_platform_preference(output_dir)
-    try:
-        special = _run_special_value_generation(
-            constraints_path, output_dir, platform, args.atk_standard)
-    except Exception as exc:  # noqa: BLE001 - 如实记录，不产出半成品
-        logger.exception("special value generation failed")
-        special = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    if "special" not in case_types:
+        special = {
+            "status": "disabled",
+            "reason": f"--atk-case-types 未包含 special（{source}）",
+        }
+    else:
+        try:
+            special = _run_special_value_generation(
+                constraints_path, output_dir, platform, args.atk_standard)
+        except Exception as exc:  # noqa: BLE001 - 如实记录，不产出半成品
+            logger.exception("special value generation failed")
+            special = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    if "invalid" not in case_types:
+        invalid = {
+            "status": "disabled",
+            "reason": f"--atk-case-types 未包含 invalid（{source}）",
+        }
+    else:
+        try:
+            invalid = _run_invalid_generation(
+                constraints_path, output_dir, platform, args.atk_standard,
+                base_cases=None, seed=args.seed)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("invalid case generation failed")
+            invalid = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     summary = {
         "operator": payload.get("operator_name"),
         "test_framework": args.test_framework,
         "atk_standard": args.atk_standard,
         "atk_case_types": list(case_types),
         "atk_case_types_source": source,
-        "atk_case_types_skipped": list(skipped),
         "normal": {"status": "skipped", "reason": "--atk-case-types 未包含 normal"},
-        "selected_platform": special.get("platform"),
+        "selected_platform": (special.get("platform") or invalid.get("platform")
+                              or platform),
         "platform_selection_reason": "explicit_cli" if args.platform else "scene_or_product_support",
-        "total": int(special.get("cases") or 0),
+        "total": int(special.get("cases") or 0) + int(invalid.get("cases") or 0),
         "seed": args.seed,
         "special_value": special,
+        "invalid": invalid,
     }
     _atomic_write_json(output_dir / "generation_summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False))
@@ -2292,6 +2309,66 @@ def _run_special_value_generation(constraints_path: Path, output_dir: Path,
         "report_md": str(report_md_path),
         "report_ok": report.get("ok"),
         "not_green": report.get("not_green"),
+        "rule_summary": report.get("summary") or {},
+        "gap_rules": [r.get("rule_id") for r in rules if r.get("status") == "GAP"],
+        "gap_details": [
+            line for r in rules if r.get("status") == "GAP"
+            for line in (r.get("gap_detail") or [])
+        ],
+        "errors": report.get("errors"),
+    }
+
+
+def _run_invalid_generation(constraints_path: Path, output_dir: Path,
+                            platform: str | None, standard: str, *,
+                            base_cases: Path | None = None,
+                            seed: int = 42) -> dict[str, Any]:
+    """产出 ``cases_invalid.json`` + ``invalid_plan.json`` 并跑独立校验器。"""
+    from scripts.generate_invalid_cases import generate as generate_invalid
+    from scripts.validate_atk_invalid import validate as validate_invalid
+    from agent.generators.atk_coverage.invalid.report import render_markdown
+
+    result, actual_platform = generate_invalid(
+        constraints_path, platform=platform, standard=standard,
+        base_cases=str(base_cases) if base_cases else None, seed=seed)
+    # 显式执行链路（execute_cases --cases-scope explicit）会在用例同目录找
+    # constraints.json 生成 executor；独立入口的输出目录可能还没有快照。
+    snapshot = output_dir / "constraints.json"
+    if not snapshot.exists() and Path(constraints_path).is_file():
+        shutil.copyfile(constraints_path, snapshot)
+    cases_path = output_dir / "cases_invalid.json"
+    plan_path = output_dir / "invalid_plan.json"
+    report_path = output_dir / "atk_invalid_report.json"
+    report_md_path = output_dir / "atk_invalid_report.md"
+    _atomic_write_json(cases_path, result.cases)
+    _atomic_write_json(plan_path, result.plan_dict())
+    report = validate_invalid(
+        constraints_path, plan_path, cases_path,
+        platform=actual_platform, standard=result.standard)
+    _atomic_write_json(report_path, report)
+    report_md_path.write_text(
+        render_markdown(report, plan_path=plan_path, cases_path=cases_path,
+                        constraints_path=constraints_path),
+        encoding="utf-8")
+    rules = report.get("rules") or []
+    logger.info(
+        "invalid: %d cases (%s) -> %s; report ok=%s, rules=%s",
+        len(result.cases), result.counts(), cases_path,
+        report.get("ok"), report.get("summary"),
+    )
+    return {
+        "status": "ok" if not report.get("errors") else "report_errors",
+        "platform": actual_platform,
+        "standard": result.standard,
+        "spec_version": result.spec_version,
+        "spec_sha256": result.spec_sha256,
+        "counts": result.counts(),
+        "cases": len(result.cases),
+        "cases_file": str(cases_path),
+        "plan_file": str(plan_path),
+        "report_file": str(report_path),
+        "report_md": str(report_md_path),
+        "report_ok": report.get("ok"),
         "rule_summary": report.get("summary") or {},
         "gap_rules": [r.get("rule_id") for r in rules if r.get("status") == "GAP"],
         "gap_details": [

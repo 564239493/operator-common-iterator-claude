@@ -41,8 +41,7 @@ argument-hint: <项目内或外部算子文档路径> [--scenes "<场景描述>"
    `--atk-standard commercial|ecosystem`（缺省 commercial）与 `--atk-case-types
    normal,special,invalid`（逗号分隔、显式整体替换、缺省按标准解析）可选：决定生成
    正常 / 特殊 / 异常三类用例中的哪些；解析结果写入 `run_state.atk_standard` /
-   `run_state.atk_case_types`（及 `atk_case_types_source` / `atk_case_types_skipped`）。
-   显式传 `invalid` 会报错（本期未实现）。
+   `run_state.atk_case_types`（及 `atk_case_types_source`）。
 
    `--human-constraints-upload` 默认关闭；开启时检查点为**四选一**（人工修复 / 人工补充 / 自动修复 / 立即停止），
    前 `human_checkpoint_round` 轮仍纯自动迭代，检查点之后每个失败轮都重新弹该四选一 （可逐轮切换）。 

@@ -181,6 +181,13 @@ class ExecutionResult(BaseModel):
             "total / kept / excluded / excluded_ids / excluded_by_rule。"
         ),
     )
+    invalid_rule_filter: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "按 --exclude-invalid-rules 剔出用例的统计 (命中至少一条时填充): "
+            "total / kept / excluded / excluded_ids / excluded_by_rule。"
+        ),
+    )
     _generate_artifacts: dict[str, Path] | None = None
     _generate_atk_command: str | None = None
     _generate_remote_paths: dict[str, str] | None = None
@@ -264,6 +271,8 @@ class ExecutionResult(BaseModel):
             payload["metadata_only_filter"] = self.metadata_only_filter
         if self.special_rule_filter is not None:
             payload["special_rule_filter"] = self.special_rule_filter
+        if self.invalid_rule_filter is not None:
+            payload["invalid_rule_filter"] = self.invalid_rule_filter
         if self.execution_strategy == "fusion":
             payload["comparison_result"] = (
                 self.comparison_result.model_dump() if self.comparison_result else None
