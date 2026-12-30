@@ -47,6 +47,179 @@ def test_constructibility_and_byte_limit():
     assert tensor_bytes(base_payload(inputs=[tensor_entry("x", shape=(2, 3))])) == 12
 
 
+def test_malformed_shape_is_reported_not_raised():
+    from types import SimpleNamespace
+
+    from agent.generators.atk_coverage.invalid.config import load_spec
+    from agent.generators.atk_coverage.invalid.rules import build_rules
+    from agent.generators.atk_coverage.invalid.verify import (
+        Evaluator,
+        constructibility_problems,
+        review_candidate,
+    )
+
+    spec = load_spec()
+    effective = make_effective(inputs={"x": tensor_attr()}, outputs={})
+    ruleset = build_rules(effective)
+    evaluator = Evaluator(ruleset)
+    target = SimpleNamespace(source_rule_ids=[], guards=[])
+    for bad_shape in (("abc", 3), (None, 3), (2.5, 3), (True, 3)):
+        payload = base_payload(inputs=[tensor_entry("x", shape=bad_shape)])
+        problems = constructibility_problems(payload, spec.max_rank)
+        assert problems, bad_shape
+        review = review_candidate(target, payload, evaluator, ruleset, spec)
+        assert review.passed is False
+        assert review.constructible
+
+
+def test_dtype_limits_follow_project_table():
+    from agent.generators.atk_coverage.invalid.verify import (
+        dtype_limits,
+        value_representable,
+    )
+
+    assert dtype_limits("float6_e2m3", "attr") == (-7.5, 7.5)
+    assert dtype_limits("float4_e1m2", "attr") == (-3.5, 3.5)
+    assert dtype_limits("float8_e8m0", "attr") == (-1.70e38, 1.70e38)
+    assert value_representable(7.5, "float6_e2m3", "attr") is True
+    assert value_representable(7.75, "float6_e2m3", "attr") is False
+    assert value_representable(3.25, "float4_e1m2", "attr") is True
+    assert value_representable(3.75, "float4_e1m2", "attr") is False
+    assert dtype_limits("int8", "attr") == (-128, 127)
+    assert dtype_limits("bool", "attr") is None
+    assert dtype_limits("string", "attr") is None
+    assert value_representable(1.5, "int32", "attr") is False
+    assert value_representable(100, "int8", "attr") is True
+
+
+def test_unevaluable_guard_is_not_treated_as_guard_not_held():
+    from types import SimpleNamespace
+
+    from agent.generators.atk_coverage.invalid.config import load_spec
+    from agent.generators.atk_coverage.invalid.generate import (
+        REASON_GUARD_UNEVALUABLE,
+        REASON_WHEN_NOT_HELD,
+        _InvalidGenerator,
+    )
+    from agent.generators.atk_coverage.invalid.rules import build_rules
+    from agent.generators.atk_coverage.invalid.targets import TargetSet
+    from agent.generators.atk_coverage.invalid.verify import Evaluator, review_candidate
+
+    spec = load_spec()
+    effective = make_effective(
+        inputs={"x": tensor_attr(), "b": tensor_attr(optional=True)},
+        outputs={},
+        constraints=[constraint(
+            "C1", "x.shape[0] > 0 if b.dtype == 'fp16' else True", ["x", "b"])],
+    )
+    ruleset = build_rules(effective)
+    evaluator = Evaluator(ruleset)
+    source = ruleset.rule("expr:C1")
+    assert source.atom.guards == ("b.dtype == 'fp16'",)
+    target = SimpleNamespace(source_rule_ids=[source.rule_id], guards=list(source.atom.guards))
+
+    # b 缺席：守卫里的 b.dtype 取不到，守卫无法求值
+    payload = base_payload(inputs=[tensor_entry("x", shape=(2, 3))], outputs="")
+    review = review_candidate(target, payload, evaluator, ruleset, spec)
+    assert review.guard_held is False
+    assert review.guard_unevaluable == ["b.dtype == 'fp16'"]
+    assert review.passed is False
+
+    generator = _InvalidGenerator(
+        effective, spec, ruleset,
+        TargetSet(spec.version, spec.sha256, "P", "commercial", "synthetic"),
+        evaluator)
+    attempt = generator._attempt(None, review)
+    assert attempt["status"] == "GUARD_UNEVALUABLE"
+    assert attempt["guard_unevaluable"] == ["b.dtype == 'fp16'"]
+    for code in ("E7", "E2"):
+        reason = generator._failure_reason(review, SimpleNamespace(code=code))
+        assert reason == REASON_GUARD_UNEVALUABLE
+        assert reason != REASON_WHEN_NOT_HELD
+
+    # b 在场且守卫为假：守卫可求值，不算无法求值
+    held_false = base_payload(inputs=[
+        tensor_entry("x", shape=(2, 3)),
+        tensor_entry("b", dtype="fp32"),
+    ], outputs="")
+    review = review_candidate(target, held_false, evaluator, ruleset, spec)
+    assert review.guard_held is False
+    assert review.guard_unevaluable == []
+    assert generator._attempt(None, review)["status"] != "GUARD_UNEVALUABLE"
+    for code in ("E7", "E2"):
+        assert generator._failure_reason(
+            review, SimpleNamespace(code=code)) != REASON_GUARD_UNEVALUABLE
+
+
+def test_string_enum_candidate_stays_outside_allowed_values():
+    from agent.generators.atk_coverage.invalid.config import load_spec
+    from agent.generators.atk_coverage.invalid.generate import generate_invalid_cases
+
+    spec = load_spec()
+    effective = make_effective(
+        inputs={
+            "x": tensor_attr(),
+            "name": scalar_attr(dtype=("STRING",), allowed=["a", "a_invalid"],
+                                allowed_type="enum"),
+            "other": scalar_attr(dtype=("STRING",), allowed=["a", "b"],
+                                 allowed_type="enum"),
+        },
+        outputs={},
+    )
+    bases = [
+        base_payload(case_id=index, inputs=[
+            tensor_entry("x"),
+            scalar_entry("name", dtype="string", value="a"),
+            scalar_entry("other", dtype="string", value="a"),
+        ], outputs="")
+        for index in range(8)
+    ]
+    result = generate_invalid_cases(
+        effective, spec=spec, platform="P", base_cases=bases,
+        base_cases_source="manual", seed=42)
+    e7 = {target.param: target for target in result.targets.targets
+          if target.code == "E7"}
+    assert e7["name"].status == "HIT", e7["name"].reason
+    assert e7["other"].status == "HIT", e7["other"].reason
+    by_target = {case["invalid"]["target_id"]: case for case in result.cases}
+    assert by_target[e7["name"].target_id]["invalid"]["candidate"] == "a_invalid_invalid"
+    assert by_target[e7["other"].target_id]["invalid"]["candidate"] == "a_invalid"
+
+
+def test_base_cases_source_accepts_jsonl_and_wrapped_object(tmp_path):
+    import json
+
+    from agent.generators.atk_coverage.invalid.base_pool import payloads_from_source
+
+    cases = [
+        base_payload(case_id=index, inputs=[tensor_entry("x")], outputs="")
+        for index in range(3)
+    ]
+    array_path = tmp_path / "cases.json"
+    array_path.write_text(json.dumps(cases), encoding="utf-8")
+    wrapped_path = tmp_path / "wrapped.json"
+    wrapped_path.write_text(json.dumps({"cases": cases}), encoding="utf-8")
+    jsonl_path = tmp_path / "cases.jsonl"
+    jsonl_path.write_text(
+        "\n".join(json.dumps(case) for case in cases) + "\n", encoding="utf-8")
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    (single_dir / "cases.jsonl").write_text(json.dumps(cases[0]), encoding="utf-8")
+    two_dir = tmp_path / "two"
+    two_dir.mkdir()
+    (two_dir / "a.jsonl").write_text(json.dumps(cases[0]), encoding="utf-8")
+    (two_dir / "b.jsonl").write_text(json.dumps(cases[1]), encoding="utf-8")
+
+    for path in (array_path, wrapped_path, jsonl_path):
+        assert [item["id"] for item in payloads_from_source(path)] == [0, 1, 2]
+    assert [item["id"] for item in payloads_from_source(single_dir)] == [0]
+    with pytest.raises(ValueError):
+        payloads_from_source(two_dir)
+    # 内存里传入的对象仍按原口径处理
+    assert [item["id"] for item in payloads_from_source(cases)] == [0, 1, 2]
+    assert [item["id"] for item in payloads_from_source(cases[0])] == [0]
+
+
 def test_same_fact_duplicate_rule_is_not_collateral():
     from agent.generators.atk_coverage.invalid.config import load_spec
     from agent.generators.atk_coverage.invalid.generate import generate_invalid_cases
@@ -75,6 +248,33 @@ def test_same_fact_duplicate_rule_is_not_collateral():
               if target.code == "E1" and target.param == "x")
     assert e1.status == "HIT", e1.reason
     # 归一化后的同事实表达式不应出现在任何用例的连带证据里
+    assert all("expr:C1" not in case["invalid"]["unevaluable"]
+               for case in result.cases
+               if case["invalid"]["target_id"] == e1.target_id)
+
+
+def test_reversed_dtype_list_in_constraint_is_not_collateral():
+    from agent.generators.atk_coverage.invalid.config import load_spec
+    from agent.generators.atk_coverage.invalid.generate import generate_invalid_cases
+
+    spec = load_spec()
+    effective = make_effective(
+        inputs={"x": tensor_attr(dtype=("FLOAT16", "FLOAT32"))},
+        outputs={},
+        constraints=[constraint("C1", "x.dtype in ['FLOAT32', 'FLOAT16']", ["x"])],
+    )
+    bases = [
+        base_payload(case_id=index, inputs=[
+            tensor_entry("x", dtype="fp16"),
+        ], outputs="")
+        for index in range(8)
+    ]
+    result = generate_invalid_cases(
+        effective, spec=spec, platform="P", base_cases=bases,
+        base_cases_source="manual", seed=42)
+    e1 = next(target for target in result.targets.targets
+              if target.code == "E1" and target.param == "x")
+    assert e1.status == "HIT", e1.reason
     assert all("expr:C1" not in case["invalid"]["unevaluable"]
                for case in result.cases
                if case["invalid"]["target_id"] == e1.target_id)

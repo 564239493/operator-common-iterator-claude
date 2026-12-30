@@ -3,6 +3,9 @@
 
 从 constraints 与规则配置独立重算期望目标集，与台账逐条比对；逐条重验每个用例的
 目标为假 / 守卫为真 / 其余规则不为假，并核对 id、台账状态与用例一致。
+
+已知边界：目标状态由台账的槽位状态推出，不重跑候选搜索；本应可构造却被记成 GAP
+的槽位不会被本校验器发现。
 """
 from __future__ import annotations
 
@@ -292,7 +295,10 @@ def validate_data(constraints: Any, plan: Any, cases: Any, *,
                     problem(target_id, f"用例 {key} 不可构造: {review.constructible[:3]}")
                 if review.target_violated is not True:
                     problem(target_id, f"用例 {key} 目标未被违反")
-                if review.guard_held is not True:
+                if review.guard_unevaluable:
+                    problem(target_id, f"用例 {key} 守卫无法求值: "
+                                       f"{review.guard_unevaluable[:3]}")
+                elif review.guard_held is not True:
                     problem(target_id, f"用例 {key} 守卫不成立")
                 if review.collateral:
                     problem(target_id, f"用例 {key} 有连带违反: {review.collateral[:5]}")

@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import ast
-import itertools
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from ..common import build_subject_index
 from .candidates import (
     boundaries,
     constraint_violable,

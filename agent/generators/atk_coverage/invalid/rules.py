@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -207,6 +206,9 @@ class Rule:
     atom: Optional[Atom] = None
     constraint_id: Optional[str] = None
     must_be_null: bool = False
+    # 同事实归一的结果（None = 不是可归一的简单事实）；算过一次后复用
+    facts: Optional[frozenset] = None
+    facts_ready: bool = False
 
 
 @dataclass
@@ -218,6 +220,8 @@ class RuleSet:
     real_to_alias: Dict[str, str]
     card_rule_ids: Dict[Tuple[str, str], str] = field(default_factory=dict)
     notes: List[Dict[str, Any]] = field(default_factory=list)
+    same_fact_cache: Dict[str, frozenset] = field(
+        default_factory=dict, repr=False, compare=False)
 
     def rule(self, rule_id: str) -> Rule:
         for item in self.rules:
@@ -233,6 +237,19 @@ class RuleSet:
 
     def real_param_name(self, name: str) -> str:
         return self.alias_to_real.get(name, name)
+
+    def same_fact_exclusions(self, source_rule_id: str) -> frozenset:
+        """与来源规则归一化后相同的其它规则 id；按规则清单算一次后复用。"""
+        cached = self.same_fact_cache.get(source_rule_id)
+        if cached is None:
+            try:
+                source_rule = self.rule(source_rule_id)
+            except KeyError:
+                cached = frozenset()
+            else:
+                cached = frozenset(same_fact_exclusions(source_rule, self.rules, self))
+            self.same_fact_cache[source_rule_id] = cached
+        return cached
 
 
 def _atk_type_of(card: Dict[str, Any]) -> str:
@@ -437,7 +454,10 @@ def _simple_ref(node: ast.AST) -> Optional[Tuple[str, str]]:
     if isinstance(node, ast.Name):
         return node.id, "value"
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-        if node.attr in ("dtype", "format", "range_value", "dimension"):
+        if node.attr == "dimension":
+            # x.dimension 与 len(x.shape) 是同一个事实
+            return node.value.id, "ndim"
+        if node.attr in ("dtype", "format", "range_value"):
             return node.value.id, node.attr
         if node.attr == "shape":
             return node.value.id, "shape"
@@ -512,13 +532,16 @@ def _compare_facts(node: ast.Compare, atk_type_of) -> List[Tuple[Any, ...]]:
                         else:
                             bound_values = []
                             break
-                        if bound_values:
-                            bound = tuple(sorted(bound_values, key=repr))
-                            if len(bound) == 1 and op_name in ("in", "not in"):
-                                # 单元素 in/not in 与 ==/!= 是同一事实
-                                op_name = "==" if op_name == "in" else "!="
-                                bound = bound[0]
-                            facts.append((param, attr, op_name, bound))
+                    if bound_values:
+                        unique: Dict[str, Any] = {}
+                        for item in bound_values:
+                            unique.setdefault(repr(item), item)
+                        bound = tuple(sorted(unique.values(), key=repr))
+                        if len(bound) == 1 and op_name in ("in", "not in"):
+                            # 单元素 in/not in 与 ==/!= 是同一事实
+                            op_name = "==" if op_name == "in" else "!="
+                            bound = bound[0]
+                        facts.append((param, attr, op_name, bound))
                 elif isinstance(value, ast.Constant):
                     facts.append((param, attr, op_name,
                                   _canon_bound(value.value, attr, atk_type_of(param))))
@@ -527,7 +550,16 @@ def _compare_facts(node: ast.Compare, atk_type_of) -> List[Tuple[Any, ...]]:
 
 
 def rule_facts(rule: Rule, rule_set: RuleSet) -> Optional[frozenset]:
-    """把单参数简单事实归一成四元组集合；不符合范围返回 None。"""
+    """把单参数简单事实归一成四元组集合；不符合范围返回 None。每条规则只算一次。"""
+    if rule.facts_ready:
+        return rule.facts
+    facts = _compute_rule_facts(rule, rule_set)
+    rule.facts = facts
+    rule.facts_ready = True
+    return facts
+
+
+def _compute_rule_facts(rule: Rule, rule_set: RuleSet) -> Optional[frozenset]:
     node: Optional[ast.expr] = None
     if rule.kind == "atom":
         if rule.atom is None or rule.atom.guards or not rule.atom.parsed:

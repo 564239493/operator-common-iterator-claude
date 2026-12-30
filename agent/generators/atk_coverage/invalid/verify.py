@@ -17,11 +17,12 @@ from agent.generators.param_constraint_solve.case_expr_evaluator import (
 from ..common import (
     ELEMENT_LIMIT,
     LIST_ELEMENT_LIMIT,
+    DataMatchMap,
     dtype_bytes,
     flatten_inputs,
     normalize_dtype,
 )
-from .rules import Rule, RuleSet, same_fact_exclusions
+from .rules import Rule, RuleSet
 
 
 @dataclass
@@ -39,6 +40,7 @@ class Review:
     guard_held: Optional[bool] = None
     collateral: List[str] = field(default_factory=list)
     unevaluable: List[str] = field(default_factory=list)
+    guard_unevaluable: List[str] = field(default_factory=list)
     structure_error: Optional[str] = None
     constructible: List[str] = field(default_factory=list)
     metadata_only: bool = False
@@ -200,54 +202,36 @@ class Evaluator:
 # ---------------------------------------------------------------------------
 # 可构造性
 # ---------------------------------------------------------------------------
-_FLOAT_LIMITS = {
-    "fp16": 65504.0,
-    "bf16": 3.3895313892515355e38,
-    "fp32": 3.4028234663852886e38,
-    "float": 3.4028234663852886e38,
-    "fp64": 1.7976931348623157e308,
-    "double": 1.7976931348623157e308,
-    "hifloat8": 32768.0,
-    "float8_e5m2": 57344.0,
-    "float8_e4m3fn": 448.0,
-    "float8_e8m0": 3.4028234663852886e38,
-    "float6_e3m2": 28.0,
-    "float6_e2m3": 7.75,
-    "float4_e2m1": 6.0,
-    "float4_e1m2": 3.0,
+# DTYPE_SPECS 之外的写法；int/uint 按 ATK 标量的 32 位范围
+_ALIAS_LIMITS: Dict[str, Tuple[float, float]] = {
+    "int": (-2147483648, 2147483647),
+    "uint": (0, 4294967295),
+    "half": (-65504.0, 65504.0),
+    "float16": (-65504.0, 65504.0),
+    "float32": (-3.4028234663852886e38, 3.4028234663852886e38),
+    "float64": (-1.7976931348623157e308, 1.7976931348623157e308),
 }
-_INT_LIMITS = {
-    "int4": (-8, 7),
-    "int8": (-128, 127),
-    "uint4": (0, 15),
-    "uint8": (0, 255),
-    "int16": (-32768, 32767),
-    "uint16": (0, 65535),
-    "int32": (-2147483648, 2147483647),
-    "uint32": (0, 4294967295),
-    "int64": (-9223372036854775808, 9223372036854775807),
-    "uint64": (0, 18446744073709551615),
-}
+
+
+def _dtype_spec(name: str) -> Optional[Tuple[float, float, bool]]:
+    """dtype 的 (下限, 上限, 是否整数)；bool/string/未知类型返回 None。"""
+    alias = _ALIAS_LIMITS.get(name)
+    if alias is not None:
+        return alias[0], alias[1], name in ("int", "uint")
+    spec = DataMatchMap.DTYPE_SPECS.get(name)
+    if spec is None or spec[0] is None or spec[1] is None:
+        return None
+    return spec[0], spec[1], bool(spec[2])
 
 
 def dtype_limits(dtype: Any, atk_type: str = "tensor") -> Optional[Tuple[float, float]]:
     """dtype 的可表示范围；bool/string/未知类型返回 None。"""
     if not isinstance(dtype, str) or not dtype:
         return None
-    name = str(normalize_dtype(dtype, atk_type))
-    if name in _INT_LIMITS:
-        return _INT_LIMITS[name]
-    if name in _FLOAT_LIMITS:
-        return (-_FLOAT_LIMITS[name], _FLOAT_LIMITS[name])
-    aliases = {
-        "int": _INT_LIMITS["int32"],
-        "uint": (0, 4294967295),
-        "half": (-65504.0, 65504.0),
-        "float16": (-65504.0, 65504.0),
-        "float32": (-3.4028234663852886e38, 3.4028234663852886e38),
-        "float64": (-1.7976931348623157e308, 1.7976931348623157e308),
-    }
-    return aliases.get(name)
+    spec = _dtype_spec(str(normalize_dtype(dtype, atk_type)))
+    if spec is None:
+        return None
+    return spec[0], spec[1]
 
 
 def value_representable(value: Any, dtype: Any, atk_type: str = "attr") -> bool:
@@ -272,25 +256,24 @@ def value_representable(value: Any, dtype: Any, atk_type: str = "attr") -> bool:
     if isinstance(value, float):
         if not math.isfinite(value):
             return False
-        if low >= 0 and high == 4294967295:
-            pass
-    if isinstance(value, float) and value != int(value):
-        is_int_dtype = name in _INT_LIMITS or name in ("int", "uint")
-        if is_int_dtype:
+        if _dtype_spec(name)[2] and value != int(value):
             return False
     return low <= value <= high
 
 
 def _check_shape(shape: Any, what: str, max_rank: int, problems: List[str]) -> bool:
+    """shape 是数组且每一维都是非负整数时返回 True；否则记下问题并返回 False。"""
     if not isinstance(shape, list):
         problems.append(f"{what}: shape 不是数组")
         return False
     if len(shape) > max_rank:
         problems.append(f"{what}: rank {len(shape)} > max_rank {max_rank}")
+    ok = True
     for index, dim in enumerate(shape):
         if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
             problems.append(f"{what}: shape[{index}]={dim!r} 不是非负整数")
-    return True
+            ok = False
+    return ok
 
 
 def _product(shape: Sequence[int]) -> int:
@@ -408,7 +391,7 @@ def exclude_rule_ids(target, ruleset: RuleSet) -> set:
             source_rule = ruleset.rule(source_rule_id)
         except KeyError:
             return excluded
-        excluded |= same_fact_exclusions(source_rule, ruleset.rules, ruleset)
+        excluded |= ruleset.same_fact_exclusions(source_rule_id)
     return excluded
 
 
@@ -429,6 +412,7 @@ def review_candidate(target, payload: Dict[str, Any], evaluator: Evaluator,
     target_violated = source_eval.violated if source_eval is not None else None
     guard_results = evaluator.evaluate_texts(payload, target.guards or [])
     guard_held = all(item["ok"] is True for item in guard_results)
+    guard_unevaluable = [str(item["expr"]) for item in guard_results if item["ok"] is None]
     collateral: List[str] = []
     unevaluable: List[str] = []
     for rule in ruleset.rules:
@@ -448,6 +432,7 @@ def review_candidate(target, payload: Dict[str, Any], evaluator: Evaluator,
         guard_held=guard_held,
         collateral=collateral,
         unevaluable=unevaluable,
+        guard_unevaluable=guard_unevaluable,
         metadata_only=metadata_only,
         tensor_bytes=byte_count,
         error=source_eval.error if source_eval is not None else None,

@@ -8,7 +8,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ..common import normalize_dtype
 from .config import InvalidSpec
-from .verify import value_representable
+from .verify import dtype_limits, value_representable
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +382,7 @@ def _canon_enum_value(value: Any) -> Any:
     return value
 
 
-def _in_allowed(value: Any, allowed: Sequence[Any]) -> bool:
+def in_allowed(value: Any, allowed: Sequence[Any]) -> bool:
     target = _canon_enum_value(value)
     for item in allowed:
         if isinstance(item, bool) and isinstance(target, (int, float)):
@@ -448,16 +448,16 @@ def enum_candidates(info, spec: InvalidSpec) -> Tuple[List[Dict[str, Any]], bool
     ]
     has_string_allowed = any(isinstance(value, str) for value in allowed)
 
-    if dtype_name in ("bool", "int8", "uint8"):
+    if dtype_name in spec.small_enum_dtypes:
         if dtype_name == "bool":
             domain = [0, 1]
-        elif dtype_name == "int8":
-            domain = list(range(-128, 128))
         else:
-            domain = list(range(0, 256))
+            limits = dtype_limits(dtype, "attr")
+            domain = [] if limits is None else list(
+                range(int(limits[0]), int(limits[1]) + 1))
         values = [
             {"value": value, "synth": False}
-            for value in domain if not _in_allowed(value, allowed)
+            for value in domain if not in_allowed(value, allowed)
         ]
         return values, not values
 
@@ -475,7 +475,7 @@ def enum_candidates(info, spec: InvalidSpec) -> Tuple[List[Dict[str, Any]], bool
             if key in seen:
                 continue
             seen.add(key)
-            if _in_allowed(value, allowed):
+            if in_allowed(value, allowed):
                 continue
             candidates.append({"value": value, "synth": False})
             if len(candidates) >= spec.enum_large_max_candidates:
@@ -485,7 +485,7 @@ def enum_candidates(info, spec: InvalidSpec) -> Tuple[List[Dict[str, Any]], bool
     # 没有可枚举的数值域：按配置兜底值给出集合外候选
     candidates = []
     for value in spec.enum_fallback_values:
-        if not _in_allowed(value, allowed):
+        if not in_allowed(value, allowed):
             candidates.append({"value": value, "synth": False})
     return candidates, not candidates
 

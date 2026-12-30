@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.generators.negative_case_generator.generator import _load_base_cases
+
 from .verify import Evaluator, base_recheck
 
 
@@ -47,9 +49,8 @@ def _payload_from_object(item: Any) -> Optional[Dict[str, Any]]:
 
 def payloads_from_source(base_cases: Any) -> List[Dict[str, Any]]:
     if isinstance(base_cases, (str, Path)):
-        raw = json.loads(Path(base_cases).read_text(encoding="utf-8"))
-    else:
-        raw = base_cases
+        return _load_base_cases(base_cases)
+    raw = base_cases
     if isinstance(raw, dict):
         raw = [raw]
     if not isinstance(raw, (list, tuple)):

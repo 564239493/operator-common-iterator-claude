@@ -11,6 +11,7 @@ from iv_helpers import (
     make_effective,
     presence_effective,
     relation_effective,
+    scalar_attr,
     simple_effective,
     tensor_attr,
     tensor_entry,
@@ -161,6 +162,29 @@ def test_targets_e1_e3_e4_e7_complements():
         (0, "EXCLUDED"), (9, "PLANNED")]
     assert any(item.get("reason") == "ZERO_DIM_UNSUPPORTED"
                for item in default_targets.excluded)
+
+
+def test_small_enum_dtypes_come_from_spec():
+    from dataclasses import replace
+
+    from agent.generators.atk_coverage.invalid.candidates import enum_candidates
+    from agent.generators.atk_coverage.invalid.config import load_spec
+    from agent.generators.atk_coverage.invalid.rules import build_rules
+
+    spec = load_spec()
+    effective = make_effective(
+        inputs={"flag": scalar_attr(dtype=("INT8",), allowed=[0, 1], allowed_type="enum")},
+        outputs={},
+    )
+    info = build_rules(effective).subjects.by_name("flag")
+
+    full, empty = enum_candidates(info, spec)
+    assert not empty
+    assert {item["value"] for item in full} == set(range(-128, 128)) - {0, 1}
+
+    narrowed, empty = enum_candidates(info, replace(spec, small_enum_dtypes=()))
+    assert not empty
+    assert [item["value"] for item in narrowed] == [-1, 2]
 
 
 def test_relation_targets_select_e5_e6_and_operand_order():
@@ -348,3 +372,77 @@ def test_e2_unsatisfiable_constraints_are_consistent():
     atoms = parse_atoms("x.shape[0] < 2", ["x"])
     item = parse_axis_constraints(atoms[0].conclusion_node)[0]
     assert constraint_violable(item) is True
+
+
+def _fact_probe(ruleset, expr):
+    from agent.generators.atk_coverage.invalid.rules import Rule, rule_facts
+
+    return rule_facts(
+        Rule(rule_id="probe", kind="card", expr=expr, source=""), ruleset)
+
+
+def test_multi_value_membership_is_one_fact_in_any_order():
+    from agent.generators.atk_coverage.invalid.rules import (
+        Rule,
+        build_rules,
+        same_fact_exclusions,
+    )
+
+    effective = make_effective(
+        inputs={"x": tensor_attr(dtype=("FLOAT16", "FLOAT32", "BFLOAT16"))},
+        outputs={},
+    )
+    ruleset = build_rules(effective)
+
+    forward = _fact_probe(ruleset, "x.dtype in ['FLOAT16', 'FLOAT32', 'BFLOAT16']")
+    reverse = _fact_probe(ruleset, "x.dtype in ['BFLOAT16', 'FLOAT32', 'FLOAT16']")
+    assert forward is not None
+    assert len(forward) == 1
+    assert forward == reverse
+    assert forward == _fact_probe(ruleset, "x.dtype in ['FLOAT32', 'BFLOAT16', 'FLOAT16']")
+    assert forward == _fact_probe(ruleset, ruleset.card_rule("x", "dtype").expr)
+
+    excluded = same_fact_exclusions(
+        ruleset.card_rule("x", "dtype"),
+        [Rule(rule_id="expr:reversed", kind="card",
+              expr="x.dtype in ['BFLOAT16', 'FLOAT32', 'FLOAT16']", source="")],
+        ruleset)
+    assert excluded == {"expr:reversed"}
+
+
+def test_single_and_negated_membership_normalize_to_equality():
+    from agent.generators.atk_coverage.invalid.rules import build_rules
+
+    effective = make_effective(
+        inputs={"x": tensor_attr(dtype=("FLOAT16", "FLOAT32"))},
+        outputs={},
+    )
+    ruleset = build_rules(effective)
+
+    assert _fact_probe(ruleset, "x.dtype in ['FLOAT16']") == _fact_probe(
+        ruleset, "x.dtype == 'FLOAT16'")
+    assert _fact_probe(ruleset, "x.dtype not in ['FLOAT16']") == _fact_probe(
+        ruleset, "x.dtype != 'FLOAT16'")
+
+    negated = _fact_probe(ruleset, "x.dtype not in ['FLOAT16', 'FLOAT32']")
+    assert negated is not None
+    assert len(negated) == 1
+    assert negated == _fact_probe(ruleset, "x.dtype not in ['FLOAT32', 'FLOAT16']")
+    assert negated != _fact_probe(ruleset, "x.dtype in ['FLOAT16', 'FLOAT32']")
+
+
+def test_dimension_attribute_and_len_shape_are_the_same_fact():
+    from agent.generators.atk_coverage.invalid.rules import build_rules
+
+    effective = make_effective(
+        inputs={"x": tensor_attr(dimensions=(2, 4))},
+        outputs={},
+    )
+    ruleset = build_rules(effective)
+
+    assert _fact_probe(ruleset, "x.dimension in [2, 4]") == _fact_probe(
+        ruleset, "len(x.shape) in [2, 4]")
+    assert _fact_probe(ruleset, "x.dimension == 4") == _fact_probe(
+        ruleset, "len(x.shape) == 4")
+    assert _fact_probe(ruleset, "x.dimension in [4, 2]") == _fact_probe(
+        ruleset, ruleset.card_rule("x", "dimensions").expr)

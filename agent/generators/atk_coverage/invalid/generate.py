@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base_pool import BasePool, load_base_pool
 from .candidates import (
@@ -13,6 +13,7 @@ from .candidates import (
     constraint_from_dict,
     e5_candidates,
     e6_candidates,
+    in_allowed,
     search_values,
 )
 from .config import InvalidSpec, load_spec
@@ -51,6 +52,7 @@ REASON_NO_VIOLATING_CANDIDATE = "NO_VIOLATING_CANDIDATE"
 REASON_NO_CONSTRUCTIBLE_CANDIDATE = "NO_CONSTRUCTIBLE_CANDIDATE"
 REASON_COLLATERAL_ONLY = "COLLATERAL_ONLY"
 REASON_WHEN_NOT_HELD = "WHEN_NOT_HELD"
+REASON_GUARD_UNEVALUABLE = "GUARD_UNEVALUABLE"
 REASON_EXCEPTION = "EXCEPTION"
 
 COVERED_TARGET_STATUSES = (TARGET_HIT, TARGET_METADATA_ONLY)
@@ -264,6 +266,8 @@ class _InvalidGenerator:
         if status is None:
             if review.structure_error or review.constructible:
                 status = "EXCLUDED"
+            elif review.guard_unevaluable:
+                status = "GUARD_UNEVALUABLE"
             elif review.target_violated is not True:
                 status = "NO_VIOLATING_CANDIDATE"
             elif not review.guard_held:
@@ -280,6 +284,7 @@ class _InvalidGenerator:
             "status": status,
             "target_violated": review.target_violated,
             "guard_held": review.guard_held,
+            "guard_unevaluable": list(review.guard_unevaluable),
             "collateral": list(review.collateral),
             "unevaluable": list(review.unevaluable),
             "structure_error": review.structure_error,
@@ -320,6 +325,8 @@ class _InvalidGenerator:
         return payload
 
     def _failure_reason(self, review: Review, target: InvalidTarget) -> str:
+        if review.guard_unevaluable:
+            return REASON_GUARD_UNEVALUABLE
         if target.code == "E7" and review.target_violated is True \
                 and not review.guard_held:
             return REASON_WHEN_NOT_HELD
@@ -360,6 +367,11 @@ class _InvalidGenerator:
                     candidate = "invalid"
                 else:
                     candidate = str(current) + self.spec.enum_string_suffix
+                info = self.ruleset.subjects.by_name(target.param or "")
+                allowed = list(getattr(info, "allowed_values", ()) or ())
+                # 合成值落在允许集合里就继续加后缀，直到落在集合外
+                while in_allowed(candidate, allowed):
+                    candidate = candidate + self.spec.enum_string_suffix
                 slot.candidate = candidate
             try:
                 if target.code == "E1":
@@ -544,6 +556,8 @@ class _InvalidGenerator:
                 slot.reason = REASON_COLLATERAL_ONLY
             elif statuses and all(item == "ERROR" for item in statuses):
                 slot.reason = REASON_EXCEPTION
+            elif "GUARD_UNEVALUABLE" in statuses:
+                slot.reason = REASON_GUARD_UNEVALUABLE
             else:
                 slot.reason = REASON_NO_VIOLATING_CANDIDATE
 
@@ -624,6 +638,8 @@ class _InvalidGenerator:
             slot.reason = REASON_EXCEPTION
         elif any(item.get("status") == "COLLATERAL_ONLY" for item in attempts):
             slot.reason = REASON_COLLATERAL_ONLY
+        elif any(item.get("status") == "GUARD_UNEVALUABLE" for item in attempts):
+            slot.reason = REASON_GUARD_UNEVALUABLE
         else:
             slot.reason = REASON_NO_VIOLATING_CANDIDATE
 
@@ -656,6 +672,8 @@ class _InvalidGenerator:
             target.status = TARGET_ENGINE_ERROR
             target.reason = REASON_EXCEPTION
             return
+        elif any(reason == REASON_GUARD_UNEVALUABLE for reason in reasons):
+            target.reason = REASON_GUARD_UNEVALUABLE
         else:
             target.reason = REASON_NO_VIOLATING_CANDIDATE
         target.status = TARGET_GAP
