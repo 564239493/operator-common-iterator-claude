@@ -891,4 +891,46 @@ def run_postcheck(
             report["report_path"] = str(out_path)
         except Exception as exc:  # noqa: BLE001
             _warn("write generation report failed: %s", exc)
+        try:
+            _write_case_rule_index(directory, plan, kept)
+        except Exception as exc:  # noqa: BLE001 - 索引失败不影响生成
+            _warn("write case rule index failed: %s", exc)
     return kept, report
+
+
+def _write_case_rule_index(directory: Path, plan, cases) -> None:
+    """用例级索引：每条用例承担哪些规则（计划阶段给它分配取值时归属的规则）。"""
+    if plan is None:
+        return
+    slot_rules = getattr(plan, "slot_rules", None)
+    case_rules: Dict[str, List[str]] = {}
+    rule_cases: Dict[str, List[Any]] = {}
+    for case in cases or []:
+        case_id = getattr(case, "id", None)
+        if case_id is None:
+            continue
+        rules: List[str] = []
+        row = plan.case_row(case_id)
+        if row is not None and isinstance(slot_rules, list) and 0 <= row < len(slot_rules):
+            rules = sorted(str(rule_id) for rule_id in slot_rules[row])
+        case_rules[str(case_id)] = rules
+        for rule_id in rules:
+            rule_cases.setdefault(rule_id, []).append(case_id)
+    payload = {
+        "source": "cases.json",
+        "scope": (
+            "只登记计划阶段按槽位分配取值时归属的规则：规则 4 / 5 / 9 / 10（有界域）/ 11 / 12 / "
+            "13 / 14 / 16 / 18，含跨列联合规划改写的受控列。规则 1 / 2 / 3 / 6 / 7 / 8、"
+            "规则 10 的连续域、15 / 17 / 19 / 20 / 21 按整批用例或求解后校验判定，不登记到用例；"
+            "某条规则下没有用例不代表用例不承担该规则，判定以规则校验报告为准"
+            "（生成后是 atk_coverage_report.json，门禁后是 atk_coverage_gate_report.json）。"
+        ),
+        "n_cases": len(case_rules),
+        "cases": case_rules,
+        "rules": rule_cases,
+    }
+    path = directory / "atk_coverage_case_rules.json"
+    tmp = directory / "atk_coverage_case_rules.json.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False, default=str)
+    os.replace(tmp, path)

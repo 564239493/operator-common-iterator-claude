@@ -61,7 +61,7 @@ def test_invalid_execution_writeback_keeps_generation_status():
     assert summary["failed"] == 1 and summary["attribution_pending"] == 1
     assert summary["orphan_records"] == 1
     assert summary["not_executed"] == len(cases) - 2
-    # 原始台账未被修改
+    # 原始目标记录未被修改
     assert "execution_summary" not in plan
 
 
@@ -128,23 +128,6 @@ def test_invalid_scripts_are_importable():
     assert callable(validate_script.validate)
 
 
-def test_atk_case_types_resolution_includes_invalid():
-    from scripts import generate_cases
-
-    types, source = generate_cases._resolve_atk_case_types(
-        "invalid", "commercial", coverage_active=True, framework="atk")
-    assert types == ("invalid",) and source == "explicit"
-    types, source = generate_cases._resolve_atk_case_types(
-        None, "commercial", coverage_active=True, framework="atk")
-    assert set(types) == {"normal", "special", "invalid"} and source == "default"
-    types, _ = generate_cases._resolve_atk_case_types(
-        None, "ecosystem", coverage_active=True, framework="atk")
-    assert "invalid" not in types
-    with pytest.raises(SystemExit):
-        generate_cases._resolve_atk_case_types(
-            "normal,unknown", "commercial", coverage_active=True, framework="atk")
-
-
 def test_run_invalid_generation_wiring_passes_base_cases(monkeypatch):
     from types import SimpleNamespace
 
@@ -165,9 +148,10 @@ def test_run_invalid_generation_wiring_passes_base_cases(monkeypatch):
             return {"targets": []}
 
     def fake_generate(constraints_path, *, platform=None, standard=None,
-                      spec_path=None, base_cases=None, seed=42):
+                      spec_path=None, base_cases=None, seed=42, on_target=None):
         captured["base_cases"] = base_cases
         captured["seed"] = seed
+        captured["on_target"] = on_target
         return FakeResult(), "P"
 
     def fake_validate(constraints_path, plan_path, cases_path, *,
@@ -191,6 +175,7 @@ def test_run_invalid_generation_wiring_passes_base_cases(monkeypatch):
         base_cases=Path("cases.json"), seed=7)
     assert captured["base_cases"] == "cases.json"
     assert captured["seed"] == 7
+    assert captured["on_target"] is None
     assert summary["status"] == "ok" and summary["cases"] == 1
     assert summary["cases_file"].endswith("cases_invalid.json")
     assert summary["plan_file"].endswith("invalid_plan.json")

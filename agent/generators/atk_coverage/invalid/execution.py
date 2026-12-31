@@ -29,7 +29,7 @@ def _invalid_block(case: Any) -> Dict[str, Any]:
 def apply_execution(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
                     execution: Dict[str, Any], *, source: str = ""
                     ) -> Tuple[Dict[str, Any], List[str]]:
-    """把执行结果写入台账副本；不修改生成侧 status / reason。"""
+    """把执行结果写入目标记录副本；不修改生成侧 status / reason。"""
     updated = copy.deepcopy(plan)
     problems: List[str] = []
     records, record_problems = normalize_execution(execution if isinstance(execution, dict) else {})
@@ -92,7 +92,7 @@ def apply_execution(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
             if block.get("target_id") != target_id:
                 problems.append(
                     f"{target_id}: 用例 {key} 的 invalid.target_id="
-                    f"{block.get('target_id')!r} 与台账不一致")
+                    f"{block.get('target_id')!r} 与目标记录不一致")
             record = by_id.get(key)
             run_ok: Optional[bool] = None
             if record is not None:

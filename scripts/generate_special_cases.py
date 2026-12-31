@@ -22,6 +22,7 @@ from agent.generators.common_utils.logger_util import (  # noqa: E402
     get_logger,
     init_logger,
 )
+from scripts.atk_coverage_paths import coverage_path  # noqa: E402
 
 try:  # 生成器内部通过 get_logger() 取全局实例，未初始化会直接抛 RuntimeError
     get_logger()
@@ -37,8 +38,12 @@ from agent.generators.operator_handle_main import _build_constraint_data  # noqa
 
 def generate(constraints_path, *, platform: Optional[str] = None,
              standard: Optional[str] = None,
-             spec_path: Optional[str] = None) -> Tuple[Any, str]:
-    """推导目标并生成特殊值用例。返回 ``(GenerationResult, 实际平台)``。"""
+             spec_path: Optional[str] = None,
+             on_target=None) -> Tuple[Any, str]:
+    """推导目标并生成特殊值用例。返回 ``(GenerationResult, 实际平台)``。
+
+    ``on_target(done, total)`` 原样传给生成器，用来在生成期间报告逐目标进度。
+    """
     payload = json.loads(Path(constraints_path).read_text(encoding="utf-8"))
     rule = _build_constraint_data(payload)
     if rule is None:
@@ -51,14 +56,15 @@ def generate(constraints_path, *, platform: Optional[str] = None,
     spec = load_spec(spec_path)
     subjects = build_subject_index(effective)
     targets = derive_targets(spec, subjects, standard=standard, effective_rule=effective)
-    return (generate_special_cases(effective, targets, spec=spec, platform=target_platform),
+    return (generate_special_cases(effective, targets, spec=spec, platform=target_platform,
+                                   on_target=on_target),
             target_platform)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="生成特殊值（SPECIAL_VALUE）用例")
     parser.add_argument("--constraints", required=True, help="constraints.json 路径")
-    parser.add_argument("--output-dir", required=True, help="产物目录（写 cases_special.json / special_value_plan.json）")
+    parser.add_argument("--output-dir", required=True, help="迭代目录（用例写 <iter>/cases_special.json，目标记录写 <iter>/atk_coverage/special_value_plan.json）")
     parser.add_argument("--platform", default=None, help="执行平台；缺省取 product_support 第一项")
     parser.add_argument("--standard", choices=("commercial", "ecosystem"), default=None)
     parser.add_argument("--spec", default=None, help="特殊值规则配置；缺省用内置 atk_special_value_v2.json")
@@ -72,9 +78,11 @@ def main() -> int:
         return 2
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    plan_path = coverage_path(out, "special_value_plan.json")
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
     (out / "cases_special.json").write_text(
         json.dumps(result.cases(), ensure_ascii=False, indent=2), encoding="utf-8")
-    (out / "special_value_plan.json").write_text(
+    plan_path.write_text(
         json.dumps(result.plan_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(json.dumps({

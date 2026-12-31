@@ -827,7 +827,7 @@ def test_list_length_targets(foreach_result):
 
 
 def test_element_scope_list_targets_record_actual_length(foreach_result):
-    """list(Tensor) 主 Tensor 的元素作用域目标：台账记实际列表长度（不是 None）。"""
+    """list(Tensor) 主 Tensor 的元素作用域目标：目标记录里记实际列表长度（不是 None）。"""
     _spec, _targets, result = foreach_result
     main_info = result.main_tensor
     if main_info is None or not main_info.get("is_list_tensor"):
@@ -942,7 +942,7 @@ def test_engineering_clamp_is_recorded_not_treated_as_max(engineering_clamp_run)
 
 
 def test_validator_treats_engineering_clamp_as_not_green(engineering_clamp_run):
-    """校验器独立复算工程限额（不信台账 note）：被挡住就不能算全绿。"""
+    """校验器独立复算工程限额（不信目标记录 note）：被挡住就不能算全绿。"""
     from scripts.validate_atk_special_value import validate
 
     work, result = engineering_clamp_run
@@ -1204,3 +1204,23 @@ def test_related_params_follows_non_tensor_intermediate():
     only_value = SimpleNamespace(
         constraints_in_parameters=[SimpleNamespace(expr="out.range_value == self.range_value")])
     assert related_params(only_value, "self", ["self", "out"]) == set()
+
+
+def test_on_target_reports_progress(tmp_path):
+    payload = json.loads(constraints(CHUNKCAT).read_text(encoding="utf-8"))
+    path = tmp_path / "constraints.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    effective = effective_rule(path)
+    subjects = subjects_of(path)
+    spec = load_spec()
+    targets = derive_targets(spec, subjects, effective_rule=effective)
+    planned = sum(1 for target in targets.targets if target.status == STATUS_PLANNED)
+    calls = []
+
+    result = generate_special_cases(
+        effective, targets, spec=spec,
+        on_target=lambda done, total: calls.append((done, total)))
+
+    assert planned > 0
+    assert len(result.outcomes) == planned
+    assert calls == [(done, planned) for done in range(planned + 1)]

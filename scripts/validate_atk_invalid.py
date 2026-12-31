@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """异常值（INVALID）独立校验器。
 
-从 constraints 与规则配置独立重算期望目标集，与台账逐条比对；逐条重验每个用例的
-目标为假 / 守卫为真 / 其余规则不为假，并核对 id、台账状态与用例一致。
+从 constraints 与规则配置独立重算期望目标集，与目标记录逐条比对；逐条重验每个用例的
+目标为假 / 守卫为真 / 其余规则不为假，并核对 id、目标状态与用例一致。
 
-已知边界：目标状态由台账的槽位状态推出，不重跑候选搜索；本应可构造却被记成 GAP
+已知边界：目标状态由目标记录的槽位状态推出，不重跑候选搜索；本应可构造却被记成 GAP
 的槽位不会被本校验器发现。
 """
 from __future__ import annotations
@@ -78,7 +78,7 @@ def _target_field(item: Any, key: str) -> Any:
 def _compare_entries(name: str, expected: List[Dict[str, Any]],
                      ledger: Any, errors: List[str]) -> None:
     if not isinstance(ledger, list):
-        errors.append(f"台账 {name} 必须是数组")
+        errors.append(f"目标记录 {name} 必须是数组")
         return
 
     def key(item: Any) -> str:
@@ -87,9 +87,9 @@ def _compare_entries(name: str, expected: List[Dict[str, Any]],
     expected_keys = {key(item) for item in expected}
     ledger_keys = {key(item) for item in ledger if isinstance(item, dict)}
     for item in sorted(expected_keys - ledger_keys):
-        errors.append(f"台账 {name} 缺少期望条目: {item}")
+        errors.append(f"目标记录 {name} 缺少期望条目: {item}")
     for item in sorted(ledger_keys - expected_keys):
-        errors.append(f"台账 {name} 多出条目: {item}")
+        errors.append(f"目标记录 {name} 多出条目: {item}")
 
 
 def _compare_targets(expected_targets: List[Any], ledger_targets: List[Any],
@@ -98,17 +98,17 @@ def _compare_targets(expected_targets: List[Any], ledger_targets: List[Any],
     ledger_by_id: Dict[str, Dict[str, Any]] = {}
     for item in ledger_targets:
         if not isinstance(item, dict) or not item.get("target_id"):
-            errors.append("台账 targets 存在缺少 target_id 的条目")
+            errors.append("目标记录 targets 存在缺少 target_id 的条目")
             continue
         target_id = str(item["target_id"])
         if target_id in ledger_by_id:
-            errors.append(f"台账 target_id 重复: {target_id}")
+            errors.append(f"目标记录 target_id 重复: {target_id}")
             continue
         ledger_by_id[target_id] = item
     for target_id in sorted(set(expected_by_id) - set(ledger_by_id)):
-        errors.append(f"台账 targets 缺少期望目标: {target_id}")
+        errors.append(f"目标记录 targets 缺少期望目标: {target_id}")
     for target_id in sorted(set(ledger_by_id) - set(expected_by_id)):
-        errors.append(f"台账 targets 多出目标: {target_id}")
+        errors.append(f"目标记录 targets 多出目标: {target_id}")
     for target_id in sorted(set(expected_by_id) & set(ledger_by_id)):
         want = expected_by_id[target_id]
         got = ledger_by_id[target_id]
@@ -117,16 +117,16 @@ def _compare_targets(expected_targets: List[Any], ledger_targets: List[Any],
             want_value = _target_field(want, field_name)
             if want_value != got.get(field_name):
                 errors.append(
-                    f"台账目标 {target_id} 的 {field_name} 不一致: "
+                    f"目标记录里目标 {target_id} 的 {field_name} 不一致: "
                     f"{got.get(field_name)!r} != 期望 {want_value!r}")
         if want.code != "E7" and list(want.guards) != list(got.get("guards") or []):
             errors.append(
-                f"台账目标 {target_id} 的 guards 不一致: "
+                f"目标记录里目标 {target_id} 的 guards 不一致: "
                 f"{got.get('guards')!r} != 期望 {list(want.guards)!r}")
         if want.code == "E7" and list(want.guard_candidates) != list(
                 got.get("guard_candidates") or []):
             errors.append(
-                f"台账目标 {target_id} 的 guard_candidates 不一致")
+                f"目标记录里目标 {target_id} 的 guard_candidates 不一致")
         want_slots = {slot.slot_id: slot for slot in want.slots}
         got_slots = {
             str(slot.get("slot_id")): slot
@@ -134,7 +134,7 @@ def _compare_targets(expected_targets: List[Any], ledger_targets: List[Any],
         }
         if set(want_slots) != set(got_slots):
             errors.append(
-                f"台账目标 {target_id} 的 slots 集合不一致: "
+                f"目标记录里目标 {target_id} 的 slots 集合不一致: "
                 f"多 {sorted(set(got_slots) - set(want_slots))}, "
                 f"缺 {sorted(set(want_slots) - set(got_slots))}")
         for slot_id in sorted(set(want_slots) & set(got_slots)):
@@ -143,24 +143,24 @@ def _compare_targets(expected_targets: List[Any], ledger_targets: List[Any],
             if (want_slot.synth is None and want.code not in ("E2", "E5", "E6")
                     and want_slot.candidate != got_slot.get("candidate")):
                 errors.append(
-                    f"台账槽位 {slot_id} 的 candidate 不一致: "
+                    f"目标记录里槽位 {slot_id} 的 candidate 不一致: "
                     f"{got_slot.get('candidate')!r} != {want_slot.candidate!r}")
             if want_slot.boundary != got_slot.get("boundary"):
                 errors.append(
-                    f"台账槽位 {slot_id} 的 boundary 不一致: "
+                    f"目标记录里槽位 {slot_id} 的 boundary 不一致: "
                     f"{got_slot.get('boundary')!r} != {want_slot.boundary!r}")
             if want_slot.axis != got_slot.get("axis"):
                 errors.append(
-                    f"台账槽位 {slot_id} 的 axis 不一致: "
+                    f"目标记录里槽位 {slot_id} 的 axis 不一致: "
                     f"{got_slot.get('axis')!r} != {want_slot.axis!r}")
             if want_slot.synth != got_slot.get("synth"):
-                errors.append(f"台账槽位 {slot_id} 的 synth 不一致")
+                errors.append(f"目标记录里槽位 {slot_id} 的 synth 不一致")
         for key, value in (want.extra or {}).items():
             if key in ("base_index", "axis_index"):
                 continue
             if got.get("extra", {}).get(key) != value:
                 errors.append(
-                    f"台账目标 {target_id} 的 extra.{key} 不一致")
+                    f"目标记录里目标 {target_id} 的 extra.{key} 不一致")
 
 
 def _expected_target_status(target: Dict[str, Any]) -> Optional[str]:
@@ -184,7 +184,7 @@ def validate_data(constraints: Any, plan: Any, cases: Any, *,
     if rule is None:
         raise ValueError("constraints 无法解析")
     if not isinstance(plan, dict):
-        raise ValueError("台账必须是对象")
+        raise ValueError("目标记录必须是对象")
     if not isinstance(cases, list):
         raise ValueError("用例文件必须是数组")
     target_platform = platform or plan.get("platform") or (rule.product_support or [None])[0]
@@ -200,7 +200,7 @@ def validate_data(constraints: Any, plan: Any, cases: Any, *,
 
     ledger_targets = plan.get("targets")
     if not isinstance(ledger_targets, list):
-        errors.append("台账 targets 必须是数组")
+        errors.append("目标记录 targets 必须是数组")
         ledger_targets = []
     _compare_targets(expected.targets, ledger_targets, errors)
     _compare_entries("not_applicable", expected.not_applicable,
@@ -269,13 +269,13 @@ def validate_data(constraints: Any, plan: Any, cases: Any, *,
                 block = case.get("invalid") if isinstance(case.get("invalid"), dict) else {}
                 if block.get("target_id") != target_id:
                     problem(target_id, f"用例 {key} 的 invalid.target_id="
-                                       f"{block.get('target_id')!r} 与台账不一致")
+                                       f"{block.get('target_id')!r} 与目标记录不一致")
                 if block.get("rule_id") != target.get("rule_id"):
-                    problem(target_id, f"用例 {key} 的 invalid.rule_id 与台账不一致")
+                    problem(target_id, f"用例 {key} 的 invalid.rule_id 与目标记录不一致")
                 if block.get("candidate") != slot.get("candidate"):
                     problem(target_id, f"用例 {key} 的 candidate 与槽位不一致")
                 if block.get("base_case_id") != target.get("base_case_id"):
-                    problem(target_id, f"用例 {key} 的 base_case_id 与台账不一致")
+                    problem(target_id, f"用例 {key} 的 base_case_id 与目标记录不一致")
                 if bool(block.get("metadata_only")) != bool(slot.get("metadata_only")):
                     problem(target_id, f"用例 {key} 的 metadata_only 与槽位不一致")
                 review = review_candidate(
@@ -309,15 +309,15 @@ def validate_data(constraints: Any, plan: Any, cases: Any, *,
                     problem(target_id, f"槽位 {slot_id} 状态 {status!r} 但没有用例")
 
     for key in sorted(set(cases_by_id) - set(referenced_case_ids)):
-        errors.append(f"用例 {key} 未被台账任何槽位引用")
+        errors.append(f"用例 {key} 未被目标记录任何槽位引用")
 
     ledger_counts = plan.get("counts") or {}
     expected_not_applicable = len(expected.not_applicable)
     expected_excluded = len(expected.excluded)
     if ledger_counts.get("not_applicable") != expected_not_applicable:
-        errors.append("台账 counts.not_applicable 与重算不一致")
+        errors.append("目标记录 counts.not_applicable 与重算不一致")
     if ledger_counts.get("excluded") != expected_excluded:
-        errors.append("台账 counts.excluded 与重算不一致")
+        errors.append("目标记录 counts.excluded 与重算不一致")
 
     rules, summary = build_rule_results(
         spec, expected=expected, ledger_items=ledger_targets,
@@ -364,7 +364,7 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="校验异常值用例与目标台账")
+    parser = argparse.ArgumentParser(description="校验异常值用例与目标记录")
     parser.add_argument("--constraints", required=True)
     parser.add_argument("--plan", required=True)
     parser.add_argument("--cases", required=True)

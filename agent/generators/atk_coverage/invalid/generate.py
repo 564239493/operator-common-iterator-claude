@@ -1,5 +1,5 @@
 # -*- coding: UTF-8 -*-
-"""INVALID 生成编排：目标 → 基准 → 单点改动 → 复查 → 台账/用例。"""
+"""INVALID 生成编排：目标 → 基准 → 单点改动 → 复查 → 目标记录/用例。"""
 from __future__ import annotations
 
 import copy
@@ -678,9 +678,15 @@ class _InvalidGenerator:
             target.reason = REASON_NO_VIOLATING_CANDIDATE
         target.status = TARGET_GAP
 
-    def run(self, pool: BasePool) -> None:
+    def run(self, pool: BasePool, on_target=None) -> None:
+        """逐目标生成；``on_target(done, total)`` 可选，每完成一个目标报一次进度。"""
         self.allocate_bases(pool)
+        total = len(self.targets.targets)
+        done = 0
         for target in self.targets.targets:
+            if on_target is not None:
+                on_target(done, total)
+            done += 1
             if target.status == TARGET_GAP:
                 continue
             base_index = target.extra.get("base_index")
@@ -700,6 +706,8 @@ class _InvalidGenerator:
                     "target_id": target.target_id,
                     "error": f"{type(exc).__name__}: {exc}",
                 })
+        if on_target is not None:
+            on_target(done, total)
         # 还停在 PLANNED 的目标统一补状态
         for target in self.targets.targets:
             if target.status == "PLANNED":
@@ -715,7 +723,9 @@ def generate_invalid_cases(effective, *, spec: Optional[InvalidSpec] = None,
                            base_cases: Any = None,
                            base_cases_source: str = "",
                            seed: int = 42,
-                           base_pool_max: Optional[int] = None) -> InvalidGenerationResult:
+                           base_pool_max: Optional[int] = None,
+                           on_target=None) -> InvalidGenerationResult:
+    """``on_target(done, total)`` 可选：开始时报一次 ``(0, 目标数)``，之后每完成一个目标报一次。"""
     spec = spec or load_spec()
     ruleset = ruleset or build_rules(effective)
     target_set = targets or derive_targets(
@@ -732,7 +742,7 @@ def generate_invalid_cases(effective, *, spec: Optional[InvalidSpec] = None,
         base_pool_max=base_pool_max,
     )
     generator = _InvalidGenerator(effective, spec, ruleset, target_set, evaluator)
-    generator.run(pool)
+    generator.run(pool, on_target=on_target)
     return InvalidGenerationResult(
         standard=target_set.standard,
         spec_version=spec.version,

@@ -18,6 +18,7 @@ from agent.generators.common_utils.logger_util import (  # noqa: E402
     get_logger,
     init_logger,
 )
+from scripts.atk_coverage_paths import coverage_path  # noqa: E402
 
 def _init_logging() -> None:
     try:
@@ -50,7 +51,9 @@ def generate(constraints_path, *, platform: Optional[str] = None,
              standard: Optional[str] = None,
              spec_path: Optional[str] = None,
              base_cases: Optional[str] = None,
-             seed: int = 42) -> Tuple[Any, str]:
+             seed: int = 42,
+             on_target=None) -> Tuple[Any, str]:
+    """``on_target(done, total)`` 原样传给生成器，用来在生成期间报告逐目标进度。"""
     payload = json.loads(Path(constraints_path).read_text(encoding="utf-8"))
     rule = _build_constraint_data(payload)
     if rule is None:
@@ -69,14 +72,15 @@ def generate(constraints_path, *, platform: Optional[str] = None,
         effective, spec=spec, standard=standard or "commercial",
         platform=target_platform, ruleset=ruleset, targets=target_set,
         base_cases=base_cases, base_cases_source=("provided" if base_cases else ""),
-        seed=seed)
+        seed=seed, on_target=on_target)
     return result, target_platform
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="生成异常值（INVALID）用例")
     parser.add_argument("--constraints", required=True)
-    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--output-dir", required=True,
+                        help="迭代目录（用例写 <iter>/cases_invalid.json，目标记录与报告写 <iter>/atk_coverage/）")
     parser.add_argument("--platform", default=None)
     parser.add_argument("--standard", choices=("commercial", "ecosystem"), default=None)
     parser.add_argument("--spec", default=None)
@@ -94,7 +98,8 @@ def main() -> int:
     if not snapshot.exists() and Path(args.constraints).is_file():
         shutil.copyfile(args.constraints, snapshot)
     cases_path = out / "cases_invalid.json"
-    plan_path = out / "invalid_plan.json"
+    plan_path = coverage_path(out, "invalid_plan.json")
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
     cases_path.write_text(
         json.dumps(result.cases, ensure_ascii=False, indent=2), encoding="utf-8")
     plan_path.write_text(
@@ -106,10 +111,10 @@ def main() -> int:
     report = validate(Path(args.constraints), plan_path, cases_path,
                       platform=platform, standard=result.standard,
                       spec_path=args.spec)
-    report_path = out / "atk_invalid_report.json"
+    report_path = coverage_path(out, "atk_invalid_report.json")
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    (out / "atk_invalid_report.md").write_text(
+    coverage_path(out, "atk_invalid_report.md").write_text(
         render_markdown(report, plan_path=plan_path, cases_path=cases_path,
                         constraints_path=Path(args.constraints)),
         encoding="utf-8")

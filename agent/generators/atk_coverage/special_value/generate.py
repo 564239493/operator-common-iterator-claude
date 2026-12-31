@@ -43,7 +43,7 @@ from .targets import (
     TargetSet,
 )
 
-# 台账状态
+# 目标状态
 STATUS_HIT = "HIT"
 STATUS_METADATA_ONLY = "METADATA_ONLY"
 STATUS_EXEMPT = "EXEMPT"
@@ -201,7 +201,7 @@ class TargetOutcome:
 
 @dataclass
 class GenerationResult:
-    """一次特殊值生成的全量结果：台账 + 用例。"""
+    """一次特殊值生成的全量结果：目标记录 + 用例。"""
 
     standard: str
     spec_version: str
@@ -664,11 +664,14 @@ def _engineering_length_clamps(utils) -> Dict[str, int]:
 
 def generate_special_cases(effective, target_set: TargetSet, *,
                            spec: Optional[SpecialSpec] = None,
-                           platform: Optional[str] = None) -> GenerationResult:
+                           platform: Optional[str] = None,
+                           on_target=None) -> GenerationResult:
     """按目标集生成特殊值用例。
 
     ``effective`` 是已选平台的规则对象；``target_set`` 来自 :func:`derive_targets`。
-    ``platform`` 只写进台账（校验器据此复核平台一致性），不参与求解。
+    ``platform`` 只写进目标记录（校验器据此复核平台一致性），不参与求解。
+    ``on_target(done, total)`` 可选：进入逐目标循环前报一次 ``(0, 计划目标数)``，
+    之后每完成一个目标报一次；不传则不回调。
     """
     spec = spec or load_spec()
     byte_limit = spec.byte_limit_bytes()
@@ -1147,6 +1150,9 @@ def generate_special_cases(effective, target_set: TargetSet, *,
             })
 
     case_index = 0
+    planned_total = sum(1 for t in target_set.targets if t.status == STATUS_PLANNED)
+    if on_target is not None:
+        on_target(0, planned_total)
     for target in target_set.targets:
         if target.status != STATUS_PLANNED:
             continue
@@ -1163,5 +1169,7 @@ def generate_special_cases(effective, target_set: TargetSet, *,
             outcome.case["id"] = case_index
             case_index += 1
         result.outcomes.append(outcome)
+        if on_target is not None:
+            on_target(len(result.outcomes), planned_total)
 
     return result

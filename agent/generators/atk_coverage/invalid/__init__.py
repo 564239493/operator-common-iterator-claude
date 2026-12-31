@@ -1,5 +1,5 @@
 # -*- coding: UTF-8 -*-
-"""异常用例（INVALID）包：目标推导、生成、台账、报告与执行回写。"""
+"""异常用例（INVALID）包：目标推导、生成、目标记录、报告与执行回写。"""
 from .config import (
     DEFAULT_SPEC_PATH,
     InvalidRule,

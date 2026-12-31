@@ -61,10 +61,30 @@ real 模式下按 **generate → real-run** 两子步骤执行；CPU golden 已�
 ## 特殊值批次（`run_state.atk_case_types` 含 `special` 时，正常执行完成后追加）
 
 按 `execute-cases` 技能的"特殊值批次"一节执行：显式模式跑 `<iter>/cases_special.json` →
-`<iter>/execution_result_special.json`（日志落 `execution_logs_special`），随后
-`scripts/apply_special_value_execution.py` 回写台账 + `scripts/validate_atk_special_value.py
+`<iter>/atk_coverage/execution/execution_result_special.json`（日志落
+`atk_coverage/execution/execution_logs_special`），随后
+`scripts/apply_special_value_execution.py` 回写目标记录 + `scripts/validate_atk_special_value.py
 --execution` 复核。特殊值执行失败**不阻塞**门禁，但必须如实记录；通过 = ATK 运行成功
 （精度只记录）。`boundary_top` 用例不要并发执行（落盘输出大）。
+
+## 异常值批次（仅 `run_state.atk_coverage == true` 且 `run_state.atk_case_types` 含 `invalid`）
+
+正常 / 特殊值之后追加：按 `execute-cases` 技能的"异常值批次"一节，显式模式跑
+`<iter>/cases_invalid.json` → `<iter>/atk_coverage/execution/execution_result_invalid.json`（日志落
+`atk_coverage/execution/execution_logs_invalid`），再执行 `scripts/apply_invalid_execution.py --plan
+<iter>/atk_coverage/invalid_plan.json --cases <iter>/cases_invalid.json --execution
+<iter>/atk_coverage/execution/execution_result_invalid.json --output
+<iter>/atk_coverage/invalid_plan.executed.json` 回写新目标记录。`cases_invalid.json` 不存在或为空时跳过。
+**异常用例执行失败即成功**，失败原因由人工核对；异常值执行失败不阻塞门禁、暂不进 DIAGNOSE。
+
+## 多用例 / 大占用用例分批（仅 `run_state.atk_coverage == true`）
+
+三类用例按 `execute-cases` 技能「多用例 / 大占用用例分批执行」一节调用
+`scripts/execute_case_batches.py plan / launch / status / merge`（`--class normal|special|invalid`）：
+先 plan，再用 `launch` 把 `run` 作为脱离会话的子进程启动、`status` / `watch` 查看进度（短任务可
+前台 `run`）；未完成时再次 `run` / `launch` 即续跑（没有 `--resume`），全部批次 done 后 merge；
+未完成时停在 EXECUTE，不写合并结果。`--run-timeout` 在显式模式下已接到 ATK；分批的超时、
+过滤规则、大占用阈值都取批次计划。
 
 ## mock 模式
 

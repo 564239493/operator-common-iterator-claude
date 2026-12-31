@@ -916,6 +916,7 @@ def main() -> int:
         help=(
             "TTK/ATK 远端整批执行的客户端等待超时（秒），默认 1800。"
             "大批量或单用例超时较长时应调大，避免作业已完成但客户端先断开。"
+            "ATK 仅在 --cases-scope explicit 下生效；默认 auto 路径不读本参数。"
         ),
     )
     parser.add_argument(
@@ -1550,7 +1551,7 @@ def main() -> int:
             if args.cases_scope == "explicit"
             else ""
         )
-        request = RunRequest(
+        request_kwargs: dict[str, Any] = dict(
             cases_path=cases_path,
             server_info=selected_server,
             operator_name=args.operator,
@@ -1568,6 +1569,11 @@ def main() -> int:
             exclude_special_rules=exclude_special_rules,
             exclude_invalid_rules=exclude_invalid_rules,
         )
+        # 只有显式用例文件模式（ATK 覆盖的特殊值 / 异常值 / 批次执行）才把
+        # --run-timeout 传给 ATK；默认 auto 路径保持不读该参数。
+        if args.cases_scope == "explicit":
+            request_kwargs["atk_timeout"] = args.run_timeout
+        request = RunRequest(**request_kwargs)
 
         result = run_cases(effective_mode, cases, request=request)
 

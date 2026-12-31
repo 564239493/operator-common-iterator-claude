@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把特殊值执行结果回写进目标台账（special_value_plan.json）。
+"""把特殊值执行结果回写进目标记录（special_value_plan.json）。
 
 通过 = ATK 运行结果 SUCCESS，精度只记录；运行失败的目标从 HIT / METADATA_ONLY 降级为
 NOT_EXECUTABLE（带失败原因证据）。缺省原地回写 --plan，--output 给定时写新文件。
@@ -28,19 +28,19 @@ def _load_json(path: Path, what: str) -> Any:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="特殊值执行结果回写台账")
+    parser = argparse.ArgumentParser(description="特殊值执行结果回写目标记录")
     parser.add_argument("--plan", required=True, help="special_value_plan.json")
     parser.add_argument("--cases", required=True, help="cases_special.json")
     parser.add_argument("--execution", required=True, help="execution_result_special.json")
-    parser.add_argument("--output", default=None, help="回写后的台账路径；缺省原地覆盖 --plan")
+    parser.add_argument("--output", default=None, help="回写后的目标记录路径；缺省原地覆盖 --plan")
     parser.add_argument("--spec", default=None, help="特殊值规则配置；缺省用内置配置（决定 Inf/NaN 模式）")
     args = parser.parse_args()
 
-    plan = _load_json(Path(args.plan), "台账")
+    plan = _load_json(Path(args.plan), "目标记录")
     cases = _load_json(Path(args.cases), "用例")
     execution = _load_json(Path(args.execution), "执行结果")
     if not isinstance(plan, dict) or not isinstance(plan.get("targets"), list):
-        raise SystemExit("台账必须是含 targets 数组的对象")
+        raise SystemExit("目标记录必须是含 targets 数组的对象")
     if not isinstance(cases, list):
         raise SystemExit("用例必须是数组")
     if not isinstance(execution, dict):

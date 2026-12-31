@@ -76,6 +76,18 @@ def main(argv=None) -> int:
         traceback.print_exc()
         return 3
 
+    # 门禁报告带执行结果，生成期那份（不带执行结果）已被取代
+    if args.execution and output_path.name == "atk_coverage_gate_report.json":
+        for superseded in (output_path.parent / "generation" / "atk_coverage_report.json",
+                           output_path.parent / "atk_coverage_report.json"):
+            if not superseded.is_file():
+                continue
+            try:
+                superseded.unlink()
+                print(f"已删除被取代的生成期报告 -> {superseded}")
+            except OSError as exc:
+                print(f"生成期报告删除失败（不影响门禁结果）: {exc}")
+
     # 控制台摘要
     print(f"ATK coverage report -> {output_path}")
     summary = report.get("summary", {})

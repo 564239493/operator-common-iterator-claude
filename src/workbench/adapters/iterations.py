@@ -64,7 +64,7 @@ def summarize_iteration(iter_dir, n):
     # 模板子目录名单独列出供前端提示。
     scene_subdirs = sorted(
         child.name for child in iter_dir.iterdir()
-        if child.is_dir() and child.name not in ("execution_logs", "jsonl_checkpoints")
+        if child.is_dir() and child.name not in ("execution_logs", "jsonl_checkpoints", "atk_coverage")
     ) if iter_dir.is_dir() else []
 
     view = {

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """特殊值（SPECIAL_VALUE）独立校验器。
 
-从 constraints 与规则配置独立重算期望目标，与台账逐条比对；重验每个已构造目标的 dtype /
-shape / 内容 / 长度 / 无负维 / 全部关系约束；另校验台账自洽、执行侧三态（--execution）
+从 constraints 与规则配置独立重算期望目标，与目标记录逐条比对；重验每个已构造目标的 dtype /
+shape / 内容 / 长度 / 无负维 / 全部关系约束；另校验目标记录自洽、执行侧三态（--execution）
 并输出逐规则 PASS / GAP / NOT_APPLICABLE / UNREACHABLE 统计与 Markdown 报告。
 
 用法：
@@ -131,38 +131,38 @@ def _compare_side_list(name: str, expected_items: List[Any], ledger_items: Any,
                        errors: List[str]) -> None:
     """``excluded_by_matrix`` / ``not_generated``：与独立重算逐条比对（id + reason）。"""
     if not isinstance(ledger_items, list):
-        errors.append(f"台账 {name} 必须是数组")
+        errors.append(f"目标记录 {name} 必须是数组")
         return
     expected = {item.target_id: item for item in expected_items}
     ledger: Dict[str, Dict[str, Any]] = {}
     for item in ledger_items:
         if not isinstance(item, dict) or not item.get("target_id"):
-            errors.append(f"台账 {name} 存在缺少 target_id 的条目")
+            errors.append(f"目标记录 {name} 存在缺少 target_id 的条目")
             continue
         target_id = item["target_id"]
         if target_id in ledger:
-            errors.append(f"台账 {name} target_id 重复: {target_id}")
+            errors.append(f"目标记录 {name} target_id 重复: {target_id}")
             continue
         ledger[target_id] = item
     for target_id in sorted(set(expected) - set(ledger)):
-        errors.append(f"台账 {name} 缺少期望条目: {target_id}")
+        errors.append(f"目标记录 {name} 缺少期望条目: {target_id}")
     for target_id in sorted(set(ledger) - set(expected)):
-        errors.append(f"台账 {name} 多出条目: {target_id}")
+        errors.append(f"目标记录 {name} 多出条目: {target_id}")
     for target_id in sorted(set(expected) & set(ledger)):
         want, got = expected[target_id], ledger[target_id]
         if got.get("reason") != want.reason:
             errors.append(
-                f"台账 {name} {target_id}: reason {got.get('reason')!r} != 期望 {want.reason!r}")
+                f"目标记录 {name} {target_id}: reason {got.get('reason')!r} != 期望 {want.reason!r}")
         if got.get("status") != want.status:
             errors.append(
-                f"台账 {name} {target_id}: status {got.get('status')!r} != 期望 {want.status!r}")
+                f"目标记录 {name} {target_id}: status {got.get('status')!r} != 期望 {want.status!r}")
 
 
 def _length_upper_blocked(effective: Any, main_tensor: str,
                           chosen: Optional[int] = None) -> Optional[str]:
     """规则 6 的候选上界是否被 sum 窗口静态展开上限（工程限额）挡住。
 
-    独立复算（不信台账 note）：声明上界超过 ``MAX_STATIC_UNROLL`` 的 sum 窗口参数会被
+    独立复算（不信目标记录 note）：声明上界超过 ``MAX_STATIC_UNROLL`` 的 sum 窗口参数会被
     截断成 ``len(p) <= 窗口`` 硬约束。已证实的最大可行长度 ``chosen`` 小于窗口时，
     说明是算子约束而不是工程限额在限制长度，不算被挡住。
     """
@@ -247,21 +247,21 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
         return _report(errors=[f"未知 standard: {std!r}（合法值 {list(spec.standards)}）"],
                        warnings=warnings, standard=std)
 
-    # platform：台账必须记录实际生成平台；显式传入与台账不一致时记错
+    # platform：目标记录里必须有实际生成平台；显式传入与目标记录不一致时记错
     plan_platform = plan.get("platform")
     if platform and plan_platform and platform != plan_platform:
-        errors.append(f"平台 {platform!r} 与台账记录的 {plan_platform!r} 不一致")
+        errors.append(f"平台 {platform!r} 与目标记录里的 {plan_platform!r} 不一致")
     target_platform = platform or plan_platform or (rule.product_support or [None])[0]
     effective = DataHandleUtil.select_effective_parameters(rule, target_platform=target_platform)
     if effective is None:
         return _report(errors=[f"平台 {target_platform!r} 无有效参数"], warnings=warnings,
                        standard=std, platform=target_platform)
 
-    # 规则配置身份：台账与校验器必须用同一份规则
+    # 规则配置身份：目标记录与校验器必须用同一份规则
     if plan.get("spec_version") != spec.version:
         errors.append(f"spec_version {plan.get('spec_version')!r} != 规则配置 {spec.version!r}")
     if plan.get("spec_sha256") != spec.sha256:
-        errors.append("spec_sha256 与规则配置不一致（台账不是用当前规则配置生成的）")
+        errors.append("spec_sha256 与规则配置不一致（目标记录不是用当前规则配置生成的）")
 
     subjects = build_subject_index(effective)
     try:
@@ -283,15 +283,15 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
     ledger: Dict[str, Dict[str, Any]] = {}
     ledger_items = plan.get("targets")
     if not isinstance(ledger_items, list):
-        return _report(errors=["台账 targets 必须是数组"], warnings=warnings,
+        return _report(errors=["目标记录 targets 必须是数组"], warnings=warnings,
                        standard=std, platform=target_platform)
     for item in ledger_items:
         if not isinstance(item, dict) or not item.get("target_id"):
-            errors.append("台账 targets 存在缺少 target_id 的条目")
+            errors.append("目标记录 targets 存在缺少 target_id 的条目")
             continue
         target_id = item["target_id"]
         if target_id in ledger:
-            errors.append(f"台账 target_id 重复: {target_id}")
+            errors.append(f"目标记录 target_id 重复: {target_id}")
             continue
         ledger[target_id] = item
 
@@ -299,26 +299,26 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
     missing = sorted(set(expected_by_id) - set(ledger))
     extra = sorted(set(ledger) - set(expected_by_id))
     for target_id in missing:
-        errors.append(f"台账缺少期望目标: {target_id}")
+        errors.append(f"目标记录缺少期望目标: {target_id}")
     for target_id in extra:
-        errors.append(f"台账多出目标: {target_id}")
+        errors.append(f"目标记录多出目标: {target_id}")
     _compare_side_list("excluded_by_matrix", expected.excluded,
                        plan.get("excluded_by_matrix"), errors)
     _compare_side_list("not_generated", expected.not_generated,
                        plan.get("not_generated"), errors)
 
-    # 2) counts 与台账条目一致
+    # 2) counts 与目标记录条目一致
     recomputed = recount(ledger_items)
     counts = plan.get("counts")
     if not isinstance(counts, dict):
-        errors.append("台账 counts 必须是对象")
+        errors.append("目标记录 counts 必须是对象")
     else:
         for status, value in sorted(recomputed.items()):
             if int(counts.get(status, 0) or 0) != int(value):
-                errors.append(f"counts.{status} = {counts.get(status)!r} != 台账实际 {value}")
+                errors.append(f"counts.{status} = {counts.get(status)!r} != 目标记录实际 {value}")
         for status, value in sorted(counts.items()):
             if status not in recomputed and value not in (0, None, ""):
-                errors.append(f"counts.{status} 不是台账里的状态（伪造计数 {value!r}）")
+                errors.append(f"counts.{status} 不是目标记录里的状态（伪造计数 {value!r}）")
 
     # 3) 状态与证据
     for target_id, item in ledger.items():
@@ -344,7 +344,7 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
             continue
         target_id = block["target_id"]
         if target_id not in ledger:
-            errors.append(f"用例 #{index} 的 target_id {target_id} 不在台账里（孤儿用例）")
+            errors.append(f"用例 #{index} 的 target_id {target_id} 不在目标记录里（孤儿用例）")
             continue
         if target_id in cases_by_target:
             errors.append(f"{target_id}: 同一目标有多条用例")
@@ -368,7 +368,7 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
             errors.append(f"{target_id}: {status} 但没有对应用例")
             continue
         if target is None:
-            continue  # 已在"台账多出目标"里报过
+            continue  # 已在"目标记录多出目标"里报过
         block = case.get("special_value")
         if isinstance(block, dict):
             for key, want in (("rule_id", target.rule_id),
@@ -388,10 +388,10 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
             if item.get("axis") is not None and block.get("axis") is not None \
                     and item.get("axis") != block.get("axis"):
                 errors.append(
-                    f"{target_id}: special_value.axis={block.get('axis')!r} != 台账 axis {item.get('axis')!r}")
+                    f"{target_id}: special_value.axis={block.get('axis')!r} != 目标记录 axis {item.get('axis')!r}")
         if item.get("case_id") is not None and str(case.get("id")) != str(item.get("case_id")):
             errors.append(
-                f"{target_id}: 台账 case_id {item.get('case_id')!r} != 用例 id {case.get('id')!r}")
+                f"{target_id}: 目标记录 case_id {item.get('case_id')!r} != 用例 id {case.get('id')!r}")
 
         entries = _entries(case)
         main_name = target.main_tensor
@@ -419,7 +419,7 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
         if target.kind == KIND_LIST_LENGTH:
             recorded = item.get("length") or (item.get("evidence") or {}).get("length")
             if recorded is not None and int(getattr(main_entry, "length", 0) or 0) != int(recorded):
-                errors.append(f"{target_id}: 长度 {main_entry.length} != 台账 {recorded}")
+                errors.append(f"{target_id}: 长度 {main_entry.length} != 目标记录 {recorded}")
             blocked = _length_upper_blocked(effective, target.main_tensor, chosen=recorded)
             if blocked:
                 length_blocked.add(target_id)
@@ -463,7 +463,7 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
         "not_executed": None,
     }
 
-    # 6) 执行侧三态（可选）：独立重算，不信台账的 execution 块
+    # 6) 执行侧三态（可选）：独立重算，不信目标记录的 execution 块
     generation_error_count = len(errors)
     execution_report: Optional[Dict[str, Any]] = None
     execution_ok: Optional[bool] = None
@@ -478,12 +478,12 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
             item = ledger.get(target_id) or {}
             recorded = item.get("execution")
             if not isinstance(recorded, dict):
-                errors.append(f"{target_id}: 台账缺少 execution 块（执行结果未回写）")
+                errors.append(f"{target_id}: 目标记录缺少 execution 块（执行结果未回写）")
                 writeback_ok = False
             elif recorded.get("run_result") != block["run_result"] \
                     or recorded.get("passed") != block["passed"]:
                 errors.append(
-                    f"{target_id}: 台账 execution（run_result={recorded.get('run_result')!r}, "
+                    f"{target_id}: 目标记录 execution（run_result={recorded.get('run_result')!r}, "
                     f"passed={recorded.get('passed')!r}）!= 独立重算 "
                     f"（run_result={block['run_result']!r}, passed={block['passed']!r}）")
                 writeback_ok = False
@@ -561,7 +561,7 @@ def validate(constraints_path: Path, plan_path: Path, cases_path: Path, *,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="校验特殊值用例与目标台账")
+    parser = argparse.ArgumentParser(description="校验特殊值用例与目标记录")
     parser.add_argument("--constraints", required=True)
     parser.add_argument("--plan", required=True)
     parser.add_argument("--cases", required=True)
@@ -569,7 +569,7 @@ def main() -> int:
     parser.add_argument("--platform", default=None)
     parser.add_argument("--standard", default=None)
     parser.add_argument("--execution", default=None,
-                        help="execution_result_special.json；给定时校验执行侧三态与台账回写")
+                        help="execution_result_special.json；给定时校验执行侧三态与目标记录回写")
     parser.add_argument("--output", default=None,
                         help="JSON 报告输出路径；缺省写 cases 同目录 atk_special_value_report.json")
     parser.add_argument("--md-output", default=None,

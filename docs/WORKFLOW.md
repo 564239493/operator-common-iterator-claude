@@ -329,7 +329,8 @@ advance` 进入 EXECUTE 前，必须完成一轮用例体检：
 
 长时间生成由脱离会话的 `generation_progress.py launch` 启动。主协调器用 Monitor
 执行单条 `generation_progress.py watch --output-dir <iter-absolute> --interval 60`
-持续读取结构化进度；Monitor 命令不得包含变量、管道或 shell
+持续读取结构化进度（默认输出一行人类可读进度；ATK coverage 生成时运行中显示三类用例
+进度与预计剩余时间、完成时显示三类计数；`--json` 保留原机器接口）；Monitor 命令不得包含变量、管道或 shell
 `while`/`grep`/`sleep` 循环，避免触发与业务无关的安全审批。Monitor 中断不影响已经
 脱离会话的生成进程，之后可重新运行 `watch` 或单次运行 `status` 继续观察。
 

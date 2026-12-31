@@ -133,7 +133,7 @@ def test_apply_execution_downgrades_failed_target():
     # xlsx 的 failure_reason 只有泛化信息，真正原因从 atk.log 摘出来
     assert "RuntimeError: Expected 2D or 3D tensor, but got: [0, 2]" in evidence["failure_detail"]
     assert 'File "' not in evidence["failure_detail"]
-    # 原台账不被修改
+    # 原目标记录不被修改
     assert plan["targets"][1]["status"] == "HIT"
     assert "execution" not in plan["targets"][1]
 
@@ -376,7 +376,7 @@ def test_validator_flags_unwritten_execution(artifacts, tmp_path):
 
     report = validate(constraints_path, plan_path, cases_path, execution_path=execution_path)
 
-    assert any("台账缺少 execution 块" in err for err in report["errors"])
+    assert any("目标记录缺少 execution 块" in err for err in report["errors"])
     assert report["execution_ok"] is False
 
 
@@ -445,13 +445,13 @@ def test_validator_detects_missing_target(artifacts, tmp_path):
 
     report = validate(path, trimmed, cases)
     assert report["ok"] is False
-    assert any("台账缺少期望目标" in err for err in report["errors"])
+    assert any("目标记录缺少期望目标" in err for err in report["errors"])
 
 
 def test_validator_detects_missing_case(artifacts, tmp_path):
     path, plan, cases = artifacts
     payload = json.loads(cases.read_text(encoding="utf-8"))
-    # 删掉一条 HIT 用例 → 台账说 HIT 但没有对应用例
+    # 删掉一条 HIT 用例 → 目标记录说 HIT 但没有对应用例
     for index, case in enumerate(payload):
         if case["special_value"]["rule_id"] == "tensor_rank0.v2":
             payload.pop(index)
@@ -539,7 +539,7 @@ def test_validator_detects_platform_mismatch(artifacts, tmp_path):
         lambda ledger: ledger.__setitem__("platform", "别的平台"))
     report = validate(path, tampered, cases, platform=real_platform)
     assert report["ok"] is False
-    assert any("与台账记录的" in err for err in report["errors"])
+    assert any("与目标记录里的" in err for err in report["errors"])
 
 
 def test_validator_reports_per_rule_statuses_and_summary(artifacts):
@@ -654,7 +654,7 @@ def test_validator_counts_reject_unknown_status_key(artifacts, tmp_path):
         plan, tmp_path, "plan_extra_counts.json",
         lambda ledger: ledger["counts"].__setitem__("FAKE_STATUS", 5))
     report = validate(path, tampered, cases)
-    assert any("不是台账里的状态" in err for err in report["errors"]), report["errors"]
+    assert any("不是目标记录里的状态" in err for err in report["errors"]), report["errors"]
 
 
 def test_validator_allows_not_executable_without_new_verdict(artifacts, tmp_path):

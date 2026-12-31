@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""把 INVALID 执行结果回写进目标台账（invalid_plan.json）。
+"""把 INVALID 执行结果回写进目标记录（invalid_plan.json）。
 
-台账保留生成侧状态，另记执行通过 / 失败 / 未执行与原报错；失败原因标为待归因。
+目标记录保留生成侧状态，另记执行通过 / 失败 / 未执行与原报错；失败原因标为待归因。
 """
 from __future__ import annotations
 
@@ -26,19 +26,19 @@ def _load_json(path: Path, what: str) -> Any:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="INVALID 执行结果回写台账")
+    parser = argparse.ArgumentParser(description="INVALID 执行结果回写目标记录")
     parser.add_argument("--plan", required=True, help="invalid_plan.json")
     parser.add_argument("--cases", required=True, help="cases_invalid.json")
     parser.add_argument("--execution", required=True, help="execution_result_invalid.json")
     parser.add_argument("--output", default=None,
-                        help="回写后的台账路径；缺省原地覆盖 --plan")
+                        help="回写后的目标记录路径；缺省原地覆盖 --plan")
     args = parser.parse_args()
 
-    plan = _load_json(Path(args.plan), "台账")
+    plan = _load_json(Path(args.plan), "目标记录")
     cases = _load_json(Path(args.cases), "用例")
     execution = _load_json(Path(args.execution), "执行结果")
     if not isinstance(plan, dict) or not isinstance(plan.get("targets"), list):
-        raise SystemExit("台账必须是含 targets 数组的对象")
+        raise SystemExit("目标记录必须是含 targets 数组的对象")
     if not isinstance(cases, list):
         raise SystemExit("用例必须是数组")
     if not isinstance(execution, dict):

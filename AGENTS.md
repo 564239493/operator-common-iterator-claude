@@ -123,8 +123,9 @@ opencode 是顶层运行时；Python 只承担确定性业务（校验、用例�
 > 迭代用 Python CLI 的短任务优先 bash 前台运行并给足 timeout。已知可能超过
 > 前台上限的长任务一律走「脱离会话的子进程 + `generation_progress.py` 监听」模式
 > （见 `generate-cases` 技能）；监听/等待命令写成一条裸命令（无变量/管道/循环），
-> 用 bash 前台阻塞执行，超时原样重跑；禁止用 `while`/`ps`/`sleep`/`grep` 轮询，
-> 禁止重复启动仍在运行的同一任务。
+> 用 bash 前台阻塞执行，超时原样重跑；`generation_progress.py watch/status` 默认输出
+> compact 文本行（`--json` 取机器格式；ATK coverage 生成时含三类用例进度与预计剩余时间），回复只转述进度行，不复述命令/JSON、不写等待或重跑的过程说明；
+> 禁止用 `while`/`ps`/`sleep`/`grep` 轮询，禁止重复启动仍在运行的同一任务。
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt

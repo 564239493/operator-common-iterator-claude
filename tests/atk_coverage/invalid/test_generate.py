@@ -546,3 +546,34 @@ def test_validator_accepts_generated_artifacts(scenario):
         doc, result.plan_dict(), result.cases, platform="P", standard="commercial")
     assert report["ok"], report["errors"][:5]
     assert report["cases"] == len(result.cases)
+
+
+def test_on_target_reports_progress():
+    from agent.generators.atk_coverage.invalid.config import load_spec
+    from agent.generators.atk_coverage.invalid.generate import generate_invalid_cases
+
+    spec = load_spec()
+    effective = make_effective(
+        inputs={
+            "x": tensor_attr(),
+            "name": scalar_attr(dtype=("STRING",), allowed=["a", "a_invalid"],
+                                allowed_type="enum"),
+        },
+        outputs={},
+    )
+    bases = [
+        base_payload(case_id=index, inputs=[
+            tensor_entry("x"),
+            scalar_entry("name", dtype="string", value="a"),
+        ], outputs="")
+        for index in range(4)
+    ]
+    calls = []
+    result = generate_invalid_cases(
+        effective, spec=spec, platform="P", base_cases=bases,
+        base_cases_source="manual", seed=42,
+        on_target=lambda done, total: calls.append((done, total)))
+
+    total = len(result.targets.targets)
+    assert total > 0
+    assert calls == [(done, total) for done in range(total + 1)]

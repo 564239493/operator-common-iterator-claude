@@ -14,11 +14,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-# 降级后的台账状态（生成侧状态集合之外，执行侧新增）
+# 降级后的目标状态（生成侧状态集合之外，执行侧新增）
 STATUS_NOT_EXECUTABLE = "NOT_EXECUTABLE"
 REASON_EXECUTION_FAILED = "EXECUTION_FAILED"
 
-# 有用例（已构造）的台账状态：生成侧的 HIT / METADATA_ONLY + 执行侧降级的 NOT_EXECUTABLE
+# 有用例（已构造）的目标状态：生成侧的 HIT / METADATA_ONLY + 执行侧降级的 NOT_EXECUTABLE
 CONSTRUCTED_STATUSES: Tuple[str, ...] = ("HIT", "METADATA_ONLY", STATUS_NOT_EXECUTABLE)
 
 _PRECISION_PASS_ALIASES = ("精度通过", "精度是否通过", "accuracy_pass", "precision_pass")
@@ -279,7 +279,7 @@ def _entries_named(inputs: Any, name: str) -> List[Dict[str, Any]]:
 
 def record_case_problems(case: Dict[str, Any], record: ExecutionRecord,
                          block: Dict[str, Any]) -> List[str]:
-    """比对执行记录里的 case_json 与台账用例（主 Tensor dtype / shape / 列表长度）。"""
+    """比对执行记录里的 case_json 与目标记录里的用例（主 Tensor dtype / shape / 列表长度）。"""
     problems: List[str] = []
     case_json = record.case_json
     if not isinstance(case_json, dict) or "inputs" not in case_json:
@@ -333,7 +333,7 @@ def _case_block(case: Dict[str, Any]) -> Dict[str, Any]:
 def summarize(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
               execution: Dict[str, Any], *,
               inf_nan_modes: Iterable[str] = ()) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any], List[str]]:
-    """独立计算每个已构造目标的执行状态，返回 (blocks, summary, problems)；不读台账 execution 块。"""
+    """独立计算每个已构造目标的执行状态，返回 (blocks, summary, problems)；不读目标记录 execution 块。"""
     problems: List[str] = []
     inf_nan_mode_set = (inf_nan_modes if isinstance(inf_nan_modes, (set, frozenset))
                         else frozenset(inf_nan_modes or ()))
@@ -369,14 +369,14 @@ def summarize(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
         case_id = item.get("case_id")
         case = case_by_id.get(str(case_id).strip()) if case_id is not None else None
         if case is None:
-            problems.append(f"{target_id}: 台账状态 {status} 但找不到 case_id={case_id!r} 的用例")
+            problems.append(f"{target_id}: 目标状态 {status} 但找不到 case_id={case_id!r} 的用例")
             continue
         key = str(case_id).strip()
         used_ids.add(key)
         block = _case_block(case)
         if block.get("target_id") != target_id:
             problems.append(
-                f"{target_id}: 用例 special_value.target_id={block.get('target_id')!r} 与台账不一致")
+                f"{target_id}: 用例 special_value.target_id={block.get('target_id')!r} 与目标记录不一致")
         record = by_id.get(key)
         mismatch = record_case_problems(case, record, block) if record is not None else []
         problems.extend(f"{target_id}: {text}" for text in mismatch)
@@ -438,7 +438,7 @@ def summarize(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
 
 
 def recount(targets: Sequence[Dict[str, Any]]) -> Dict[str, int]:
-    """按台账条目重算状态计数（``planned`` = 条目数）。"""
+    """按目标记录条目重算状态计数（``planned`` = 条目数）。"""
     counts: Dict[str, int] = {}
     planned = 0
     for item in targets:
@@ -455,7 +455,7 @@ def apply_execution(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
                     execution: Dict[str, Any], *,
                     inf_nan_modes: Iterable[str] = (),
                     source: str = "") -> Tuple[Dict[str, Any], List[str]]:
-    """把执行结果回写进台账副本（不修改入参），返回 (新台账, 问题列表)。
+    """把执行结果回写进目标记录副本（不修改入参），返回 (新目标记录, 问题列表)。
 
     已构造目标追加 execution 块；运行失败降级 NOT_EXECUTABLE（保留 generated_status）；
     重跑成功恢复原状态；顶层写入 execution_summary 并重算 counts。
@@ -464,7 +464,7 @@ def apply_execution(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
     blocks, summary, problems = summarize(updated, cases, execution, inf_nan_modes=inf_nan_modes)
     targets = updated.get("targets")
     if not isinstance(targets, list):
-        return updated, problems + ["台账缺少 targets 数组"]
+        return updated, problems + ["目标记录缺少 targets 数组"]
 
     seen: set = set()
     downgraded = 0
@@ -474,7 +474,7 @@ def apply_execution(plan: Dict[str, Any], cases: Sequence[Dict[str, Any]],
             continue
         target_id = item.get("target_id")
         if target_id in seen:
-            problems.append(f"台账 target_id 重复: {target_id}")
+            problems.append(f"目标记录 target_id 重复: {target_id}")
         seen.add(target_id)
         block = blocks.get(target_id)
         if block is None:

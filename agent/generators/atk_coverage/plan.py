@@ -652,8 +652,10 @@ class SlotPlan:
         self.targets: Dict[str, Dict[str, SubjectTarget]] = {}
         self.unreachable: List[Dict[str, Any]] = []
         self.notes: List[Dict[str, Any]] = []
-        # 行登记：postcheck 的锚定/意图台账用 case→slot 映射
+        # 行登记：postcheck 的锚定/意图记录用 case→slot 映射
         self._case_row: Dict[int, int] = {}
+        # slot -> 该行承担的规则 id（用例级索引 atk_coverage_case_rules.json 用）
+        self.slot_rules: List[set] = [set() for _ in range(self.n)]
         self.used_shapes: Dict[str, set] = {}
         # 可选输入参数 -> 出现的槽位（规则 9 先排；其它配额只在这些槽位上排）
         self._present_slots: Dict[str, List[int]] = {}
@@ -958,6 +960,8 @@ class SlotPlan:
             slot = active[pos]
             for name in group_names:
                 self.assignments[slot].setdefault(name, {})[attr] = value
+        # 直接分配值的槽位归到这条配额规则下（跟随者另有 follows 标记）
+        self.note_slot_rule(rule.id, active)
         target = SubjectTarget(
             rule.id, param.name,
             values={v: int(targets.get(v, 0)) for v in values},
@@ -1448,6 +1452,7 @@ class SlotPlan:
             for name, sequence in presence.items():
                 for slot, flag in enumerate(sequence):
                     self.assignments[slot].setdefault(name, {})["is_present"] = flag
+                self.note_slot_rule(rule.id, range(n))
                 self._present_slots[name] = [slot for slot, flag in enumerate(sequence) if flag]
                 present = sum(1 for flag in sequence if flag)
                 q_present = n * ratio
@@ -1512,6 +1517,7 @@ class SlotPlan:
                     self.assignments[slot].setdefault(param.name, {})["length"] = length
                     chosen_lengths[slot] = length
                 length_done[param.name] = chosen_lengths
+                self.note_slot_rule(rule.id, active)
                 self._add_target(SubjectTarget(
                     rule.id, param.name,
                     values={bucket_idx: int(targets.get(bucket_idx, 0)) for bucket_idx in bucket_keys},
@@ -1604,6 +1610,7 @@ class SlotPlan:
                         value = max(values, key=lambda k: remaining.get(k, 0))
                     self.assignments[slot].setdefault(param.name, {})[column] = value
                     remaining[value] = remaining.get(value, 0) - int(lengths[slot])
+                self.note_slot_rule(rule.id, order)
                 # 贪心只看“剩余缺口”，长行会把某个取值顶出判定带；分配后回查一遍，
                 # 超上限的取值挪给低于下限的取值。
                 repaired = self._repair_slot_share(param, column, values, lengths, bands, order)
@@ -1680,6 +1687,7 @@ class SlotPlan:
                 for slot, bucket in zip(eligible, sequence):
                     self.intents[slot]["distribution"] = bucket
                     self.intents[slot]["float_params"] = float_names
+                self.note_slot_rule(rule.id, eligible)
                 self._add_target(SubjectTarget(
                     rule.id, "__float_group__",
                     values={name: int(targets[name]) for name in buckets},
@@ -1733,6 +1741,7 @@ class SlotPlan:
                     continue
                 self.assignments[slot].setdefault(name, {})[attr] = new_value
                 applied += 1
+                self.note_slot_rule(rule_id, [slot])
             # 跟随者的目标：支持集沿用主参数已排的值（度量据此过滤），状态标 follows
             rule = rules.get(rule_id)
             owner_target = (self.targets.get(self._rule_for(owner_info, attr)) or {}).get(owner)
@@ -1761,6 +1770,13 @@ class SlotPlan:
                 "kind": "follows", "param": name, "attr": attr, "owner": owner,
                 "offset": offset, "conditional": conditional, "slots": applied, "skipped": skipped,
             })
+
+    def note_slot_rule(self, rule_id: Any, slots: Iterable[int]) -> None:
+        if not rule_id:
+            return
+        for slot in slots:
+            if isinstance(slot, int) and 0 <= slot < len(self.slot_rules):
+                self.slot_rules[slot].add(str(rule_id))
 
     def intent_for_row(self, row: int) -> Dict[str, Any]:
         if 0 <= row < len(self.intents):

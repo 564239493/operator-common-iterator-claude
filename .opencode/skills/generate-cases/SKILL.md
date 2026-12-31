@@ -17,8 +17,9 @@ python scripts/generate_cases.py --constraints <constraints.json> --output <case
 和 `generation_summary.json.atk_coverage.mode`，没有任何逻辑读它，门禁也不按覆盖 GAP
 阻断，所以可以不传。生成后自动跑 21 条规则的
 `scripts/validate_atk_coverage.py`（显式 UTF-8），摘要写入
-`generation_summary.json.atk_coverage`，报告落 `cases.json` 同目录
-`atk_coverage_report.json`；逐规则报告（含 GAP 明细）不要手工修改。
+`generation_summary.json.atk_coverage`，报告落 `<iter>/atk_coverage/generation/atk_coverage_report.json`；
+逐规则报告（含 GAP 明细）不要手工修改。这份是生成期报告，门禁报告
+`<iter>/atk_coverage/atk_coverage_gate_report.json` 写出后会被取代并删除。
 
 **用例类型（`--atk-case-types`）与特殊值（SPECIAL_VALUE）**：仅 ATK + `--atk-coverage`。
 `--atk-standard commercial|ecosystem`（缺省 commercial）决定缺省生成哪几类；
@@ -29,13 +30,15 @@ python scripts/generate_cases.py --constraints <constraints.json> --output <case
 不要求 `--count`、不产出 `cases.json`，但**仅支持独立调用本脚本**；`init_run.py` 会拒绝
 这种组合，因为编排流程的 `flow_control` 门禁要求 `cases.json`。
 
-类型含 `special` 时额外产出 `<iter>/cases_special.json` + `special_value_plan.json`，并自动跑
-独立校验器 `scripts/validate_atk_special_value.py`（报告 `atk_special_value_report.json` +
+类型含 `special` 时额外产出 `<iter>/cases_special.json` + `<iter>/atk_coverage/special_value_plan.json`，并自动跑
+独立校验器 `scripts/validate_atk_special_value.py`（报告 `<iter>/atk_coverage/atk_special_value_report.json` +
 `atk_special_value_report.md`：逐规则 PASS / GAP / NOT_APPLICABLE / UNREACHABLE 统计与缺口明细，
 与 NORMAL 的 `atk_coverage_report.*` 同风格），摘要写入
 `generation_summary.json.special_value`（含 `rule_summary` / `gap_rules` / `gap_details`）；
 条数完全由规则 + 标准算出，**不吃 `--count`**。
 特殊值生成失败只记成 `generation_summary.json.special_value.status=error`，不阻断正常用例。
+类型含 `invalid` 时产出 `<iter>/cases_invalid.json` + `<iter>/atk_coverage/invalid_plan.json`，报告
+`<iter>/atk_coverage/atk_invalid_report.json` + `atk_invalid_report.md`。
 
 **dim_axes 场景（命中时）**：场景由 `run_state.scene` 解析，无需额外 scene 参数。
 - 未在场景 `layouts` 声明的张量（如 `learnableSink`/`pseShift`/左padding/公共前缀）按
@@ -70,8 +73,15 @@ python scripts/generation_progress.py launch --output-dir <iter> \
 
 launcher 在 ~1 秒内 stdout 打印**一行** JSON 标记（`pid`/`started_epoch`/`requested`/
 `breakaway`/`state=running`）并写同名 `generation_progress.json`，然后 exit 0。
+**launch 的 JSON 输出保持不变**（仓库外有驱动在解析）；`status`/`watch` 默认输出文本行，
+`--json` 取原来的机器格式。
 逐条 flush 的 JSONL 断点行数由后续 `status` 轮询读出，作为真实进度写入极小的
 `generation_progress.json`（含 `state`/`per_platform.done`/`pid_alive`/`elapsed_seconds`）。
+ATK coverage 生成时，进度行按本次 `--atk-case-types` 涉及的类型显示，不涉及的类型不出现：
+running 期间每类一段（`正常值 done/requested`、`特殊值 已完成目标/计划目标`、`异常值 …`，
+未开始的写"未开始"）并附预计剩余时间（后面的阶段还没开始时带 `≥`，表示下限）；
+完成行从 `generation_summary.json` 读取各类的条数与状态（未启用/生成失败/无），不新增 summary 字段。
+不带覆盖规则的运行只有平台进度。
 
 ### 监控纪律（关键，违反即前功尽弃或弹非业务询问）
 
@@ -84,13 +94,21 @@ launcher 在 ~1 秒内 stdout 打印**一行** JSON 标记（`pid`/`started_epoc
 
 - **等待完成（无业务询问）**：用 `bash` 工具**前台阻塞**执行一条无 shell 包装的绝对路径命令：
   `<python-absolute> <repo-absolute>/scripts/generation_progress.py watch --output-dir <iter-absolute> --interval 60`
-  （给足 timeout）。`watch` 立即采样，随后每约 60 秒输出一行 JSON，`complete`/`failed` 自动退出；
+  （给足 timeout）。`watch` 立即采样，随后每约 60 秒默认输出一行紧凑文本进度
+  （`elapsed=… state=… pid=… pid_alive=… | <平台> done=x/y`），`complete`/`failed` 自动退出；
+  ATK coverage 生成时 `|` 后改为本次涉及的三类用例进度与预计剩余时间
+  （`正常值 67/100 | 特殊值 目标 37/270 | 异常值 未开始 | 预计剩余 ≥1m20s`），
+  完成时同一行输出各类条数（`正常值 100 条 特殊值 267 条 异常值 71 条`）。
   超时未出事件就原样重跑同一条命令，不轮询、不 kill。**禁止**在该命令里
   使用变量、`cd`、管道、命令替换、`while`/`case`/`sleep`/`grep`/`head`/`ps`；否则守卫插件
   无法静态分析，向用户弹出非业务询问。
-- **查进度（无询问，主协调器适用）**：每次 `watch`/`status` 采样返回后**必须**向用户报告
-  `per_platform.done`/`total`/`elapsed_seconds`/`pid_alive`（递增即活跃），再发起下一次——每 ~60 秒给用户一次
-  进度，**不得**用"平台名看起来不对"之类的旁支判断替换进度数字。不循环 read。
+- **进度展示（无询问，主协调器适用）**：每次 `watch`/`status` 采样返回后，**只**把进度行
+  原样转述给用户（含 `elapsed`/`state`/`pid`/`pid_alive`；running 时各平台
+  `done/requested` 递增即活跃，ATK coverage 生成时为三类用例进度与预计剩余时间，
+  complete 时为完成计数）；需要单次复核时用
+  `python scripts/generation_progress.py status --output-dir <iter-absolute>`。
+  **不要**在回复里复述执行的命令行、贴 JSON 原文或写等待/超时的过程说明——超时就直接重新发起
+  同一条 `watch` 命令。不循环 read。
 - **轮询回合排他（强制，防进度丢失）**：`state=running` 期间主协调器每回合**只**做"跑 status → 报进度
   → 决定下回合"；禁止在轮询回合发起探查性 read/grep/平台选择调查/记忆回溯/长思考——旁支疑虑推迟到
   complete/failed 之后，**绝不用调查取代一次轮询**。进度一旦从某回合起长时间空白，根因几乎都是
@@ -112,8 +130,8 @@ launcher 在 ~1 秒内 stdout 打印**一行** JSON 标记（`pid`/`started_epoc
 - **禁止**：用 `bash` 跑 `until`/`grep`/`tail -f`/`while`/`sleep`/`ps` 循环监视任何日志
   （弹非业务询问且是 verbose 源）；`python -c`/shell 查活；`read` `generation_console.log` 或
   `logs/generate_case_*.log` 全文；重复启动仍在运行的同任务（`status` 的 `pid_alive=true` 即仍在跑）。
-- 失败时：`status` JSON 的 `error` 字段已含**有界**错误摘录（≤20 行），据此报告 `generator_bug`，
-  不自行解析日志。
+- 失败时：`status` 默认文本在 `|` 后给出错误首行（截 200 字符）；需要**有界**错误摘录（≤20 行）时
+  用 `status --json` 的 `error` 字段，据此报告 `generator_bug`，不自行解析日志。
 
 生成过程中默认把每个成功用例立即写入
 `<output-dir>/jsonl_checkpoints/<platform>/<operator>.jsonl` 并 flush；各平台目录隔离，

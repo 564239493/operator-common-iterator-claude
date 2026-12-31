@@ -8,6 +8,7 @@ import functools
 import math
 import random
 import time
+from pathlib import Path
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from types import SimpleNamespace
@@ -1442,9 +1443,10 @@ def _solve_failure_limit() -> int:
         return 30
 
 
-def _generate_direct_cases(effective, plan, runner, cg, param_order, model, operator_name: str, n: int,
-                           byte_limit: Optional[int] = None,
-                           pin_warnings: Optional[List[Dict[str, Any]]] = None):
+def _generate_direct_cases_impl(effective, plan, runner, cg, param_order, model, operator_name: str, n: int,
+                                byte_limit: Optional[int] = None,
+                                pin_warnings: Optional[List[Dict[str, Any]]] = None,
+                                on_case=None):
     """逐槽位造 CaseConfig → correct_case；失败用下一个槽位补位。
 
     返回 (final_cases, errors, substitutions, attempts, pin_fallbacks)。``byte_limit`` 给定时，
@@ -1467,6 +1469,7 @@ def _generate_direct_cases(effective, plan, runner, cg, param_order, model, oper
     while case_index < n:
         slot = attempts % n
         attempts += 1
+        written = None
         try:
             inputs = _make_inputs(slot, plan, cg, param_order)
             case = CaseConfig(name=operator_name, aclnn_name=operator_name, inputs=inputs)
@@ -1528,6 +1531,7 @@ def _generate_direct_cases(effective, plan, runner, cg, param_order, model, oper
                 substitutions.append({"case": case_index, "slot": slot})
             plan.note_case_row(case_index, slot)
             final_cases.append(corrected)
+            written = corrected
             case_index += 1
             consecutive_failures = 0
         except Exception as exc:  # noqa: BLE001
@@ -1538,7 +1542,55 @@ def _generate_direct_cases(effective, plan, runner, cg, param_order, model, oper
             if len(errors) <= 3:
                 import traceback
                 traceback.print_exc()
+        if written is not None and on_case is not None:
+            on_case(written)
     return final_cases, errors, substitutions, attempts, pin_fallbacks
+
+
+def _generate_direct_cases(effective, plan, runner, cg, param_order, model, operator_name: str, n: int,
+                           byte_limit: Optional[int] = None,
+                           pin_warnings: Optional[List[Dict[str, Any]]] = None,
+                           jsonl_save_path=None, json_file_name=None):
+    """逐槽位生成；指定 ``jsonl_save_path`` 时逐条写 JSONL 供进度观察。
+
+    写入失败或进程收到中断时删除半截文件，保持覆盖路径原先“异常不产出平台文件”的行为
+    （旧路径会保留半截成果并转成平台文件）；正常返回时 ``run_postcheck`` 会用最终保留的
+    用例原子重写同一个文件。
+    """
+    jsonl_fh = None
+    jsonl_target: Optional[Path] = None
+
+    def _on_case(case) -> None:
+        if jsonl_fh is not None:
+            jsonl_fh.write(case.model_dump_json(serialize_as_any=True) + "\n")
+            jsonl_fh.flush()
+
+    try:
+        if jsonl_save_path:
+            directory = Path(jsonl_save_path)
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / f"{json_file_name or operator_name}.jsonl"
+            jsonl_fh = open(target, "w", encoding="utf-8")
+            jsonl_target = target
+        return _generate_direct_cases_impl(
+            effective, plan, runner, cg, param_order, model, operator_name, n,
+            byte_limit=byte_limit, pin_warnings=pin_warnings, on_case=_on_case)
+    except BaseException:
+        if jsonl_fh is not None:
+            try:
+                jsonl_fh.close()
+            except OSError:
+                pass
+            jsonl_fh = None
+        if jsonl_target is not None:
+            try:
+                jsonl_target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        if jsonl_fh is not None:
+            jsonl_fh.close()
 
 
 def _route_b_report(n: int, final_cases, errors, substitutions, attempts,
@@ -1642,7 +1694,8 @@ def _generate_from_model(effective, spec, model, length_fallbacks, build_warning
     pin_warnings: List[Dict[str, Any]] = []
     final_cases, errors, substitutions, attempts, pin_fallbacks = _generate_direct_cases(
         effective, plan, runner, cg, param_order, model, operator_name, n,
-        byte_limit=byte_limit, pin_warnings=pin_warnings)
+        byte_limit=byte_limit, pin_warnings=pin_warnings,
+        jsonl_save_path=jsonl_save_path, json_file_name=json_file_name)
 
     timing = {"total_s": round(time.perf_counter() - t0, 3), "route": "B_direct"}
     route_b = _route_b_report(n, final_cases, errors, substitutions, attempts, pin_fallbacks)

@@ -29,6 +29,15 @@ case，禁止用一条自由文本结论覆盖性质不同的失败。
 `param_failure_locations` 参数级失败定位与 `plog_error_info`/`atk_or_ttk_error_info`
 报错原文摘录）与聚合规则、源码证据与两级补救均以 skill 为准。
 
+当 `run_state.atk_coverage == true` 时，还必须读 `<iter>/atk_coverage/atk_coverage_summary.json`、
+`<iter>/atk_coverage_case_rules.json`（正常用例 → 规则 id）以及 `<iter>/atk_coverage/` 下特殊值 / 异常值目标记录里的
+`rule_id` / `target_id` / `case_id` 对应，在 finding 里注明失败用例承担的覆盖规则；
+该索引只登记计划阶段按槽位分配取值的规则（见文件 `scope` 字段），`cases[case_id]` 为空或
+缺某条规则不等于用例不承担它，以规则校验报告的结果为准（门禁后是
+`<iter>/atk_coverage/atk_coverage_gate_report.json`；只有生成期报告时是
+`<iter>/atk_coverage/generation/atk_coverage_report.json`）；
+不得提出会让某条原 PASS 规则失去唯一来源的约束删改（只报告、不阻断）。
+
 落盘方式：
 用 **write 工具**把完整 JSON 一次写入 `<iter-dir>/analysis.json`（重新诊断时覆盖写），
 写完 read 回读确认 JSON 完整可解析。

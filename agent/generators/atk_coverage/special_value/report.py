@@ -64,7 +64,7 @@ def build_rule_results(
     """按 ``spec.rules`` 顺序计算逐规则结果与状态汇总。
 
     ``expected`` 是独立重算的 :class:`TargetSet`（或同属性对象）；
-    ``ledger_items`` 是台账 ``targets`` 数组；``problem_targets`` 是校验器复核
+    ``ledger_items`` 是目标记录 ``targets`` 数组；``problem_targets`` 是校验器复核
     失败的目标（target_id → 错误列表），命中即该规则记 GAP。
     """
     blocked = set(length_blocked or ())
@@ -236,14 +236,14 @@ def render_markdown(
     lines.append("| 项目 | 值 |")
     lines.append("|---|---|")
     lines.append(f"| 用例文件 | `{cases_path}` |" if cases_path else "| 用例文件 | — |")
-    lines.append(f"| 台账文件 | `{plan_path}` |" if plan_path else "| 台账文件 | — |")
+    lines.append(f"| 目标记录文件 | `{plan_path}` |" if plan_path else "| 目标记录文件 | — |")
     lines.append(f"| 约束文件 | `{constraints_path}` |" if constraints_path
                  else "| 约束文件 | — |")
     lines.append(f"| 校验时间 | {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} |")
     lines.append(f"| 标准 / 平台 | {report.get('standard', '')} / {report.get('platform', '')} |")
     lines.append(f"| 规范版本 | {report.get('spec_version', '')} |")
     lines.append(
-        f"| 目标数（期望 / 台账） | {report.get('expected_targets', '')} / "
+        f"| 目标数（期望 / 目标记录） | {report.get('expected_targets', '')} / "
         f"{report.get('ledger_targets', '')} |")
     if not report.get("applicable", True):
         lines.append(

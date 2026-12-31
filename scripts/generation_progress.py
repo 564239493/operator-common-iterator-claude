@@ -49,15 +49,25 @@ returns in ~1 second):
      signal (generate_cases.py writes it on success right before exit) and
      ``generation_status.json`` ``state=failed`` as the authoritative failure
      signal.
-  5. Rewrite ``generation_progress.json`` with current state and print one JSON
-     line. The orchestrator decides done/keep-polling/failed from this line;
-     it never reads the verbose console log or the multi-MB cases files.
+  5. Rewrite ``generation_progress.json`` with current state and print one line
+     (compact text by default; ``--json`` keeps the old machine format). The
+     orchestrator decides done/keep-polling/failed from this line; it never
+     reads the verbose console log or the multi-MB cases files.
+  6. In a terminal state ``elapsed_seconds`` is frozen at the finish time
+     (complete: ``generation_summary.json`` mtime; failed:
+     ``generation_status.json`` mtime, else the console log's last write), so
+     later samples do not keep inflating it.
 
 ``watch`` (run as one simple bash command by the orchestrator):
   1. Perform the same status sample immediately and then every ``--interval``
      seconds.
-  2. Print one compact JSON line for every sample and exit automatically when
-     state becomes ``complete`` or ``failed``.
+  2. Print one compact text line for every sample by default (``--json`` for
+     the old machine format) and exit automatically when state becomes
+     ``complete`` or ``failed``. In an ATK coverage run the running line shows
+     every involved case class (``正常值 67/100 | 特殊值 目标 37/270 | 异常值 未开始``)
+     plus the estimated remaining time, and the final complete sample shows
+     the per-class case counts; JSON mode carries the same data in ``phases`` /
+     ``eta_seconds`` / ``case_counts`` / ``case_types``.
   3. Keep all polling logic in Python, so the bash command contains no shell
      variables, pipes, ``while``/``case`` blocks, command substitutions, or
      ``sleep`` that would trigger a non-business security approval prompt.
@@ -103,6 +113,15 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.atk_coverage_paths import (  # noqa: E402
+    GENERATION_PHASES_NAME,
+    GENERATION_SUBDIR,
+    resolve,
+)
+
 GENERATE_CASES = ROOT / "scripts" / "generate_cases.py"
 
 _IS_WINDOWS = sys.platform == "win32"
@@ -142,13 +161,285 @@ def _is_non_platform_cases_file(name: str) -> bool:
 # small helpers
 # ---------------------------------------------------------------------------
 
-def _emit(payload: dict[str, Any]) -> None:
-    """Print exactly one compact JSON line -- the sole stdout content.
+_DISPLAY_FORMATS = ("json", "compact")
+
+_CLASS_ORDER = ("normal", "special", "invalid")
+_CLASS_LABELS = {"normal": "正常值", "special": "特殊值", "invalid": "异常值"}
+
+
+def _format_line(payload: dict[str, Any]) -> str:
+    """One human-readable progress line (status/watch 默认输出)."""
+    try:
+        elapsed = float(payload.get("elapsed_seconds") or 0.0)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    head = (
+        f"elapsed={elapsed:.1f}s state={payload.get('state')} "
+        f"pid={payload.get('pid')} "
+        f"pid_alive={str(bool(payload.get('pid_alive'))).lower()}"
+    )
+    state = payload.get("state")
+    tail = ""
+    if state == "running":
+        phases = payload.get("phases")
+        if isinstance(phases, dict):
+            tail = _format_phases(payload, phases)
+        else:
+            per_platform = payload.get("per_platform")
+            items: list[str] = []
+            if isinstance(per_platform, dict):
+                for name in sorted(per_platform):
+                    info = per_platform.get(name)
+                    if not isinstance(info, dict):
+                        continue
+                    done = info.get("done")
+                    requested = info.get("requested")
+                    if requested is not None:
+                        items.append(f"{name} done={done}/{requested}")
+                    else:
+                        items.append(f"{name} done={done}")
+            tail = "  ".join(items) if items else "(暂无平台进度)"
+    elif state == "complete":
+        counts = payload.get("case_counts")
+        types = payload.get("case_types")
+        if isinstance(counts, dict) and (
+                "special_value" in counts or "invalid" in counts):
+            tail = _format_case_counts(
+                counts, types if isinstance(types, list) else None)
+        else:
+            total = payload.get("total")
+            if not isinstance(total, int) or isinstance(total, bool):
+                total = counts.get("normal") if isinstance(counts, dict) else 0
+            if not isinstance(total, int) or isinstance(total, bool):
+                total = 0
+            tail = f"total={total}"
+    elif state == "failed":
+        error = str(payload.get("error") or "").strip()
+        first_line = next(
+            (line.strip() for line in error.splitlines() if line.strip()), "")
+        tail = first_line[:200] if first_line else "未知错误"
+    return f"{head} | {tail}" if tail else head
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total // 3600}h{(total % 3600) // 60:02d}m"
+
+
+def _format_phases(payload: dict[str, Any], phases: dict[str, Any]) -> str:
+    """覆盖模式的运行中进度：涉及的每类用例一段，最后是预计剩余时间。"""
+    names = phases.get("case_types")
+    states = phases.get("phases")
+    if not isinstance(names, list):
+        names = list(_CLASS_ORDER)
+    if not isinstance(states, dict):
+        states = {}
+    items: list[str] = []
+    for name in _CLASS_ORDER:
+        if name not in names:
+            continue
+        phase = states.get(name)
+        text = _phase_text(name, phase if isinstance(phase, dict) else {}, payload)
+        items.append(f"{_CLASS_LABELS[name]} {text}")
+    eta = payload.get("eta_seconds")
+    if isinstance(eta, (int, float)) and not isinstance(eta, bool) and eta > 0:
+        mark = "≥" if payload.get("eta_lower_bound") else ""
+        items.append(f"预计剩余 {mark}{_format_duration(float(eta))}")
+    return " | ".join(items) if items else "(暂无平台进度)"
+
+
+def _phase_text(name: str, phase: dict[str, Any], payload: dict[str, Any]) -> str:
+    if name == "normal":
+        per_platform = payload.get("per_platform")
+        entries = ([v for v in per_platform.values() if isinstance(v, dict)]
+                   if isinstance(per_platform, dict) else [])
+        done = sum(int(v.get("done") or 0) for v in entries)
+        requested = sum(int(v["requested"]) for v in entries
+                        if _is_int(v.get("requested")))
+        if not requested and _is_int(payload.get("requested")):
+            requested = int(payload["requested"])
+        return f"{done}/{requested}" if requested else f"{done}"
+    state = phase.get("state")
+    if state == "error":
+        return "失败"
+    if state == "done":
+        return f"{phase['cases']} 条" if _is_int(phase.get("cases")) else "完成"
+    if state != "running":
+        return "未开始"
+    if _is_int(phase.get("total")) and _is_int(phase.get("done")):
+        return f"目标 {phase['done']}/{phase['total']}"
+    return "生成中"
+
+
+def _format_case_counts(counts: dict[str, Any],
+                        case_types: list[str] | None = None) -> str:
+    """完成行的三类条数；``case_types`` 给出时只列涉及的类型。"""
+
+    def _normal(value: Any) -> str:
+        if _is_int(value):
+            return f"正常值 {value} 条"
+        return "正常值 无"
+
+    def _typed(label: str, key: str) -> str:
+        entry = counts.get(key)
+        if not isinstance(entry, dict):
+            return f"{label} 无"
+        status = entry.get("status")
+        cases = entry.get("cases")
+        if status in ("ok", "report_errors") and _is_int(cases):
+            return f"{label} {cases} 条"
+        if status == "disabled":
+            return f"{label} 未启用"
+        if status == "error":
+            return f"{label} 生成失败"
+        return f"{label} 无"
+
+    parts: list[str] = []
+    if case_types is None or "normal" in case_types:
+        parts.append(_normal(counts.get("normal")))
+    if case_types is None or "special" in case_types:
+        parts.append(_typed("特殊值", "special_value"))
+    if case_types is None or "invalid" in case_types:
+        parts.append(_typed("异常值", "invalid"))
+    return " ".join(parts)
+
+
+def _case_counts(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Build the `case_counts` block read from ``generation_summary.json``.
+
+    NORMAL 取选中执行平台的条数（``cases.json`` 的真实条数）；没有
+    ``selected_platform`` 时回退到 ``total``。覆盖模式额外保留两类目标记录的
+    ``status``/``cases``，供完成行区分 未启用 / 生成失败 / 无。
+    """
+    if not isinstance(summary, dict):
+        return None
+    total = summary.get("total")
+    normal = total if isinstance(total, int) and not isinstance(total, bool) else None
+    if "atk_coverage" not in summary:
+        return {"normal": normal}
+    platforms = summary.get("platforms")
+    if isinstance(platforms, dict):
+        selected = summary.get("selected_platform")
+        if isinstance(selected, str) and selected in platforms:
+            candidate = platforms.get(selected)
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                normal = candidate
+    counts: dict[str, Any] = {"normal": normal}
+    for key in ("special_value", "invalid"):
+        block = summary.get(key)
+        entry: dict[str, Any] = {}
+        if isinstance(block, dict):
+            status = block.get("status")
+            if isinstance(status, str):
+                entry["status"] = status
+            cases = block.get("cases")
+            if isinstance(cases, int) and not isinstance(cases, bool):
+                entry["cases"] = cases
+        counts[key] = entry
+    return counts
+
+
+def _involved_types(summary: dict[str, Any] | None) -> list[str] | None:
+    """覆盖模式下本次涉及的用例类型；非覆盖模式或字段缺失返回 None（三类都列）。"""
+    if not isinstance(summary, dict) or "atk_coverage" not in summary:
+        return None
+    raw = summary.get("atk_case_types")
+    if not isinstance(raw, list):
+        return None
+    names = [name for name in _CLASS_ORDER if name in raw]
+    return names or None
+
+
+def _read_phases(output_dir: Path, run_started: Any = None) -> dict[str, Any] | None:
+    """读 ``generate_cases.py`` 写的阶段进度；没有（不带覆盖规则的运行）返回 None。
+
+    ``run_started`` 是本次运行的启动时刻：阶段进度全部早于它的文件来自更早的一次运行，
+    不采用（同一迭代目录里先跑过覆盖模式、又重跑不带覆盖规则的生成时）。
+    """
+    data = _read_json_object(
+        resolve(output_dir, GENERATION_PHASES_NAME, GENERATION_SUBDIR))
+    if not isinstance(data, dict):
+        return None
+    names = data.get("case_types")
+    states = data.get("phases")
+    if not isinstance(names, list) or not isinstance(states, dict):
+        return None
+    phases = {name: state for name, state in states.items()
+              if isinstance(state, dict)}
+    if isinstance(run_started, (int, float)) and not isinstance(run_started, bool):
+        stamps = [state["started_epoch"] for state in phases.values()
+                  if isinstance(state.get("started_epoch"), (int, float))
+                  and not isinstance(state.get("started_epoch"), bool)]
+        if stamps and max(stamps) < run_started:
+            return None
+    return {
+        "case_types": [name for name in _CLASS_ORDER if name in names],
+        "phases": phases,
+    }
+
+
+def _estimate_remaining(phases: dict[str, Any], per_platform: dict[str, Any],
+                        requested: Any, now: float) -> tuple[float, bool] | None:
+    """按当前阶段的实测速率估剩余时间；后面的阶段还没开始时结果是下限。
+
+    返回 ``(秒, 是否下限)``；当前阶段没有可测进度时返回 None。
+    """
+    names = phases["case_types"]
+    states = phases["phases"]
+    running = [name for name in names
+               if states.get(name, {}).get("state") == "running"]
+    if len(running) != 1:
+        return None
+    name = running[0]
+    phase = states[name]
+    started = phase.get("started_epoch")
+    if (not isinstance(started, (int, float)) or isinstance(started, bool)
+            or now <= started):
+        return None
+    elapsed = now - float(started)
+    if name == "normal":
+        entries = [v for v in per_platform.values() if isinstance(v, dict)]
+        done = sum(int(v.get("done") or 0) for v in entries)
+        total = sum(int(v["requested"]) for v in entries
+                    if _is_int(v.get("requested")))
+        if not total and _is_int(requested):
+            total = int(requested)
+    else:
+        done, total = phase.get("done"), phase.get("total")
+    if not _is_int(done) or not _is_int(total) or done <= 0 or total <= done:
+        return None
+    remaining = elapsed / done * (total - done)
+    index = names.index(name)
+    later = [other for other in names[index + 1:]
+             if states.get(other, {}).get("state") == "pending"]
+    return remaining, bool(later)
+
+
+def _emit(payload: dict[str, Any], fmt: str = "json") -> None:
+    """Print one status event. JSON is the default machine interface.
 
     Writes raw UTF-8 bytes to fd 1 so it never trips the Windows console
     codec (cp936/GBK) when the payload carries non-ASCII platform names or
     traceback excerpts.
     """
+    if fmt == "compact":
+        line = _format_line(payload)
+        data = (line + "\n").encode("utf-8")
+        try:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except AttributeError:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        return
     data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         sys.stdout.buffer.write(data)
@@ -370,6 +661,13 @@ def _pid_alive(pid: int | None) -> bool:
     return True
 
 
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
 def _console_recently_written(
     console_log: Path | None, now_epoch: float, threshold: float = 90.0,
 ) -> bool:
@@ -560,7 +858,9 @@ def _status_payload(output_dir: Path) -> dict[str, Any]:
     now = time.time()
     elapsed = round(now - float(started), 1) if isinstance(started, (int, float)) else 0.0
     per_platform = _per_platform_progress(output_dir, requested if isinstance(requested, int) else None)
-    summary_exists = (output_dir / "generation_summary.json").is_file()
+    summary_path = output_dir / "generation_summary.json"
+    summary_exists = summary_path.is_file()
+    summary_payload = _read_json_object(summary_path) if summary_exists else None
     status_file = _read_status_file(output_dir)
     # console.log mtime is the most robust "still running" signal; pid_alive
     # is secondary (it can misfire on Windows breakaway children).
@@ -588,6 +888,15 @@ def _status_payload(output_dir: Path) -> dict[str, Any]:
                "no generation_summary.json"
         )
 
+    if state != "running" and isinstance(started, (int, float)):
+        # 终态把耗时冻结在结束时刻：之后任何一次采样都不会把 elapsed 越算越大
+        finished = _mtime(summary_path) if state == "complete" else _mtime(
+            output_dir / "generation_status.json")
+        if finished is None and state != "complete":
+            finished = _mtime(console_log)
+        if finished is not None:
+            elapsed = round(max(0.0, finished - float(started)), 1)
+
     final_counts = _final_counts(output_dir) if state in ("complete", "failed") else {}
     total = sum(int(v) for v in final_counts.values()) if final_counts else sum(
         int(v.get("done", 0)) for v in per_platform.values()
@@ -602,23 +911,39 @@ def _status_payload(output_dir: Path) -> dict[str, Any]:
         "elapsed_seconds": elapsed,
         "pid_alive": alive,
         "per_platform": per_platform if state == "running" else {
-            k: {"done": v, "status": state} for k, v in final_counts.items()
+            k: {"done": v, "status": state}
+            for k, v in final_counts.items()
         },
         "total": total,
     }
     if error:
         payload["error"] = error
+    if state == "running":
+        phases = _read_phases(output_dir, started)
+        if phases is not None:
+            payload["phases"] = phases
+            eta = _estimate_remaining(phases, per_platform, requested, now)
+            if eta is not None:
+                payload["eta_seconds"] = round(eta[0], 1)
+                payload["eta_lower_bound"] = eta[1]
+    if state == "complete":
+        case_counts = _case_counts(summary_payload)
+        if case_counts is not None:
+            payload["case_counts"] = case_counts
+        involved = _involved_types(summary_payload)
+        if involved is not None:
+            payload["case_types"] = involved
     _write_progress(output_dir, payload)
     return payload
 
 
-def cmd_status(output_dir: Path) -> int:
+def cmd_status(output_dir: Path, fmt: str = "compact") -> int:
     payload = _status_payload(output_dir)
-    _emit(payload)
+    _emit(payload, fmt)
     return 0  # status always exits 0; state carries the verdict
 
 
-def cmd_watch(output_dir: Path, interval: float) -> int:
+def cmd_watch(output_dir: Path, interval: float, fmt: str = "compact") -> int:
     """Emit status samples until generation reaches a terminal state.
 
     This deliberately replaces shell-level ``while``/``grep``/``sleep``
@@ -629,7 +954,7 @@ def cmd_watch(output_dir: Path, interval: float) -> int:
         raise ValueError("--interval must be greater than 0 seconds")
     while True:
         payload = _status_payload(output_dir)
-        _emit(payload)
+        _emit(payload, fmt)
         if payload.get("state") in {"complete", "failed"}:
             return 0
         time.sleep(interval)
@@ -667,24 +992,28 @@ def _parse_launch(argv: list[str]) -> tuple[Path, Path, list[str]]:
     return output_dir, console_log, passthrough
 
 
-def _parse_status(argv: list[str]) -> Path:
+def _parse_status(argv: list[str]) -> tuple[Path, str]:
     parser = argparse.ArgumentParser(prog="generation_progress status", add_help=False)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--format", choices=_DISPLAY_FORMATS, default="compact")
+    parser.add_argument("--json", action="store_const", const="json", dest="format")
     flags, _ = parser.parse_known_args(argv)
     p = Path(flags.output_dir).expanduser()
-    return p if p.is_absolute() else (ROOT / p).resolve()
+    return (p if p.is_absolute() else (ROOT / p).resolve()), flags.format
 
 
-def _parse_watch(argv: list[str]) -> tuple[Path, float]:
+def _parse_watch(argv: list[str]) -> tuple[Path, float, str]:
     parser = argparse.ArgumentParser(prog="generation_progress watch", add_help=False)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--interval", type=float, default=60.0)
+    parser.add_argument("--format", choices=_DISPLAY_FORMATS, default="compact")
+    parser.add_argument("--json", action="store_const", const="json", dest="format")
     flags, _ = parser.parse_known_args(argv)
     p = Path(flags.output_dir).expanduser()
     output_dir = p if p.is_absolute() else (ROOT / p).resolve()
     if flags.interval <= 0:
         raise ValueError("--interval must be greater than 0 seconds")
-    return output_dir, flags.interval
+    return output_dir, flags.interval, flags.format
 
 
 def main() -> int:
@@ -693,8 +1022,8 @@ def main() -> int:
         raise SystemExit(
             "usage: generation_progress launch|status|watch ...\n"
             "  launch --output-dir <dir> [--console-log <p>] -- <gen_cases_args>\n"
-            "  status --output-dir <dir>\n"
-            "  watch --output-dir <dir> [--interval 60]"
+            "  status --output-dir <dir> [--json]\n"
+            "  watch --output-dir <dir> [--interval 60] [--json]"
         )
     sub = argv[0]
     rest = argv[1:]
@@ -703,11 +1032,11 @@ def main() -> int:
             output_dir, console_log, passthrough = _parse_launch(rest)
             return cmd_launch(output_dir, console_log, passthrough)
         if sub == "status":
-            output_dir = _parse_status(rest)
-            return cmd_status(output_dir)
+            output_dir, fmt = _parse_status(rest)
+            return cmd_status(output_dir, fmt)
         if sub == "watch":
-            output_dir, interval = _parse_watch(rest)
-            return cmd_watch(output_dir, interval)
+            output_dir, interval, fmt = _parse_watch(rest)
+            return cmd_watch(output_dir, interval, fmt)
     except KeyboardInterrupt:
         # Stopping the observer must not be reported as a generation failure;
         # the detached generate_cases.py child continues independently.

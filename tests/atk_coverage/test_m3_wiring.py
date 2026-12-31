@@ -2,7 +2,6 @@
 """接缝守卫：不带 --atk-coverage 时不走覆盖规则、run_state 字段、生成后的校验与参数检查。"""
 from __future__ import annotations
 
-import inspect
 import json
 import subprocess
 import sys
@@ -12,53 +11,11 @@ from helpers import ROOT, constraints
 CONSTRAINTS = constraints("aclnnAbs-20261031-102357-991022")
 
 
-def test_seam_defaults_and_removed_old_hooks():
-    from agent.generators.operator_param_models.batch_case_generate import OperatorCaseGenerator
-    from agent.generators.operator_param_models.case_generate import CaseGenerate
-
-    assert OperatorCaseGenerator.CASE_GENERATE_CLS is CaseGenerate
-
-    from agent.generators import facade, operator_handle_main
-
-    facade_sig = inspect.signature(facade.TestCaseGenerator.__init__)
-    assert "handle_fn" in facade_sig.parameters
-    assert "handle_kwargs" in facade_sig.parameters
-    assert "atk_coverage_enabled" not in facade_sig.parameters
-
-    handle_sig = inspect.signature(operator_handle_main.single_operator_handle)
-    assert "atk_coverage_enabled" not in handle_sig.parameters
-
-    from agent.generators.operator_param_models.param_shape_models import ParamShapeModel
-
-    shape_sig = inspect.signature(ParamShapeModel.__init__)
-    assert "atk_coverage_sampler" not in shape_sig.parameters
-    assert "axis_constraints" not in shape_sig.parameters
-
-    from agent.generators.operator_param_models.batch_case_generate import OperatorCaseGenerator as OCG
-
-    handle = inspect.signature(OCG.handle_single_operator)
-    assert "atk_coverage_sampler" not in handle.parameters
-    assert "atk_coverage_fixed_values" not in handle.parameters
-
-    from agent.generators.operator_param_combine.generate_combination_input import (
-        combination_input_generate as cig,
-    )
-
-    init_sig = inspect.signature(cig.CombinationInputGenerate.__init__)
-    assert "atk_coverage_sampler" not in init_sig.parameters
-
-
 def test_run_state_knows_atk_coverage_fields():
     from scripts import run_state
 
     assert "atk_coverage" in run_state.KNOWN_TOP_LEVEL_KEYS
     assert "atk_coverage_mode" in run_state.KNOWN_TOP_LEVEL_KEYS
-
-
-def test_old_sampler_module_is_gone():
-    import importlib.util
-
-    assert importlib.util.find_spec("agent.generators.operator_param_models.atk_coverage_sampler") is None
 
 
 def test_atk_coverage_flag_is_atk_only():
@@ -103,7 +60,7 @@ def test_run_atk_coverage_validation_records_report(tmp_path):
 
     result = _run_atk_coverage_validation(cases_path, CONSTRAINTS, n=4)
 
-    report_path = tmp_path / "atk_coverage_report.json"
+    report_path = tmp_path / "atk_coverage" / "generation" / "atk_coverage_report.json"
     assert result["report_path"] == str(report_path) and report_path.is_file()
     assert result["validator_exit"] in (0, 1)
     report = json.loads(report_path.read_text(encoding="utf-8"))

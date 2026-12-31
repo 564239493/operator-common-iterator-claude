@@ -230,7 +230,7 @@ def test_drift_and_intent_ledgers_are_active():
     assert report["route_b"]["slot_errors"] == 0
     # alpha.shape == [1] 在建模时就收窄成 1 维，规划与求解一致 → 没有漂移
     assert report["anchor_drift"] == []
-    # 台账本身要真实生效：把计划里 alpha 的维度锚定改成 2，再跑一次后处理，必须记出漂移
+    # 锚定记录本身要真实生效：把计划里 alpha 的维度锚定改成 2，再跑一次后处理，必须记出漂移
     from agent.generators.atk_coverage.postcheck import run_postcheck
 
     plan.assignments[0]["alpha"]["dimension"] = 2

@@ -47,6 +47,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.atk_coverage_paths import (  # noqa: E402
+    GENERATION_SUBDIR,
+    coverage_path,
+    generation_phases_path,
+)
+
 logger = logging.getLogger("generate_cases")
 
 
@@ -341,10 +347,9 @@ def _setup_iter_log(iter_dir: Path) -> Path | None:
         handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
         )
-        logger.addHandler(handler)
-        # The retained generator logs through module/root loggers. Mirror them
-        # into the iteration artifact as well; the former logs/generate_case_*
-        # file is no longer the authoritative log for this CLI pipeline.
+        # 只挂根 logger：本脚本的 logger 记录会冒泡到根，两个 logger 各挂同一个
+        # handler 会把每条记录写两遍。生成器库的 logger 不向根传播（propagate=False），
+        # 它的逐条日志只进控制台输出与 logs/ 下的轮转文件。
         logging.getLogger().addHandler(handler)
         logging.getLogger().setLevel(logging.INFO)
         logger.setLevel(logging.INFO)
@@ -1027,6 +1032,62 @@ def _log_ranksize_distribution(
         )
 
 
+class _PhaseProgress:
+    """覆盖模式三类用例的阶段进度，落盘 ``<iter>/atk_coverage/generation/generation_phases.json``。
+
+    只登记 ``--atk-case-types`` 涉及的类型；状态按 pending → running → done / error 迁移。
+    写盘失败只记一次告警，不影响生成。
+    """
+
+    def __init__(self, output_dir: Path, case_types) -> None:
+        self._path = generation_phases_path(output_dir)
+        names = [name for name in ATK_CASE_TYPES if name in case_types]
+        self._data: dict[str, Any] = {
+            "case_types": names,
+            "phases": {name: {"state": "pending"} for name in names},
+        }
+        self._warned = False
+        self._flush()
+
+    def start(self, name: str) -> None:
+        phase = self._data["phases"].get(name)
+        if phase is None:
+            return
+        phase.update({"state": "running", "started_epoch": round(time.time(), 3)})
+        self._flush()
+
+    def callback(self, name: str):
+        """返回 ``on_target(done, total)``：逐目标进度写入该阶段。"""
+
+        def _report(done: int, total: int) -> None:
+            phase = self._data["phases"].get(name)
+            if phase is None or phase.get("state") != "running":
+                return
+            phase["done"] = int(done)
+            phase["total"] = int(total)
+            self._flush()
+
+        return _report
+
+    def finish(self, name: str, *, cases: int | None = None, state: str = "done") -> None:
+        phase = self._data["phases"].get(name)
+        if phase is None:
+            return
+        phase["state"] = state
+        phase["ended_epoch"] = round(time.time(), 3)
+        if cases is not None:
+            phase["cases"] = int(cases)
+        self._flush()
+
+    def _flush(self) -> None:
+        try:
+            _atomic_write_json(self._path, self._data)
+        except OSError as exc:
+            if not self._warned:
+                self._warned = True
+                logger.warning("phase progress not written: %s", exc)
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--constraints", required=True)
@@ -1178,6 +1239,8 @@ def _main() -> int:
     csv_plugin_path = (
         _resolve_csv_plugin_path(args.csv_plugin) if args.csv_plugin else None
     )
+    phases = (_PhaseProgress(Path(args.output).parent, atk_case_types)
+              if atk_coverage_active else None)
 
     iter_dir = Path(args.iter_dir) if args.iter_dir else None
     iter_log_path = _setup_iter_log(iter_dir) if iter_dir else None
@@ -1200,7 +1263,9 @@ def _main() -> int:
         # 只生成特殊值：独立分支，不进正常用例生成链（也不产出 cases.json）
         return _run_special_only(
             args, constraints_path, output_path.parent,
-            case_types=atk_case_types, source=atk_case_types_source)
+            case_types=atk_case_types, source=atk_case_types_source, phases=phases)
+    if phases is not None:
+        phases.start("normal")
     jsonl_save_path = (
         Path(args.jsonl_save_path)
         if args.jsonl_save_path
@@ -2095,6 +2160,8 @@ def _main() -> int:
         ),
         "id_format": "platform 内 0 基整数 (per-platform 0,1,2,...)",
     }
+    if phases is not None:
+        phases.finish("normal", cases=summary["total"])
     dim_axes_coverage = _dim_axes_coverage(
         cases_json_path, operator_name, dim_axes_scenes, args.dim_axes_config,
     )
@@ -2122,8 +2189,11 @@ def _main() -> int:
         else:
             try:
                 summary["special_value"] = _run_special_value_generation(
-                    constraints_path, output_dir, selected_platform, args.atk_standard)
+                    constraints_path, output_dir, selected_platform, args.atk_standard,
+                    phases=phases)
             except Exception as exc:  # noqa: BLE001 - 附加产物失败不拖垮正常用例
+                if phases is not None:
+                    phases.finish("special", state="error")
                 logger.exception("special value generation failed")
                 summary["special_value"] = {
                     "status": "error", "error": f"{type(exc).__name__}: {exc}"}
@@ -2137,8 +2207,11 @@ def _main() -> int:
             try:
                 summary["invalid"] = _run_invalid_generation(
                     constraints_path, output_dir, selected_platform,
-                    args.atk_standard, base_cases=cases_json_path, seed=args.seed)
+                    args.atk_standard, base_cases=cases_json_path, seed=args.seed,
+                    phases=phases)
             except Exception as exc:  # noqa: BLE001 - 附加产物失败不拖垮正常用例
+                if phases is not None:
+                    phases.finish("invalid", state="error")
                 logger.exception("invalid case generation failed")
                 summary["invalid"] = {
                     "status": "error", "error": f"{type(exc).__name__}: {exc}"}
@@ -2214,7 +2287,8 @@ def _resolve_atk_case_types(raw, standard: str, *, coverage_active: bool,
 
 
 def _run_special_only(args, constraints_path: Path, output_dir: Path, *,
-                      case_types: tuple[str, ...], source: str) -> int:
+                      case_types: tuple[str, ...], source: str,
+                      phases: "_PhaseProgress | None" = None) -> int:
     """``--atk-case-types`` 不含 ``normal`` 时：按选择产出特殊值 / 异常值。"""
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = json.loads(constraints_path.read_text(encoding="utf-8"))
@@ -2227,8 +2301,10 @@ def _run_special_only(args, constraints_path: Path, output_dir: Path, *,
     else:
         try:
             special = _run_special_value_generation(
-                constraints_path, output_dir, platform, args.atk_standard)
+                constraints_path, output_dir, platform, args.atk_standard, phases=phases)
         except Exception as exc:  # noqa: BLE001 - 如实记录，不产出半成品
+            if phases is not None:
+                phases.finish("special", state="error")
             logger.exception("special value generation failed")
             special = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     if "invalid" not in case_types:
@@ -2240,8 +2316,10 @@ def _run_special_only(args, constraints_path: Path, output_dir: Path, *,
         try:
             invalid = _run_invalid_generation(
                 constraints_path, output_dir, platform, args.atk_standard,
-                base_cases=None, seed=args.seed)
+                base_cases=None, seed=args.seed, phases=phases)
         except Exception as exc:  # noqa: BLE001
+            if phases is not None:
+                phases.finish("invalid", state="error")
             logger.exception("invalid case generation failed")
             invalid = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     summary = {
@@ -2265,7 +2343,8 @@ def _run_special_only(args, constraints_path: Path, output_dir: Path, *,
 
 
 def _run_special_value_generation(constraints_path: Path, output_dir: Path,
-                                  platform: str | None, standard: str) -> dict[str, Any]:
+                                  platform: str | None, standard: str, *,
+                                  phases: "_PhaseProgress | None" = None) -> dict[str, Any]:
     """产出 ``cases_special.json`` + ``special_value_plan.json`` 并跑独立校验器。
 
     走独立入口 ``scripts/generate_special_cases.py``（不改动正常用例生成链）；平台取
@@ -2275,12 +2354,15 @@ def _run_special_value_generation(constraints_path: Path, output_dir: Path,
     from scripts.validate_atk_special_value import validate as validate_special_value
     from agent.generators.atk_coverage.special_value.report import render_markdown
 
+    if phases is not None:
+        phases.start("special")
     result, actual_platform = generate_special_cases(
-        constraints_path, platform=platform, standard=standard)
+        constraints_path, platform=platform, standard=standard,
+        on_target=(phases.callback("special") if phases is not None else None))
     cases_path = output_dir / "cases_special.json"
-    plan_path = output_dir / "special_value_plan.json"
-    report_path = output_dir / "atk_special_value_report.json"
-    report_md_path = output_dir / "atk_special_value_report.md"
+    plan_path = coverage_path(output_dir, "special_value_plan.json")
+    report_path = coverage_path(output_dir, "atk_special_value_report.json")
+    report_md_path = coverage_path(output_dir, "atk_special_value_report.md")
     _atomic_write_json(cases_path, result.cases())
     _atomic_write_json(plan_path, result.plan_dict())
     report = validate_special_value(
@@ -2297,6 +2379,8 @@ def _run_special_value_generation(constraints_path: Path, output_dir: Path,
         len(result.cases()), result.counts(), cases_path, report.get("ok"),
         report.get("summary"),
     )
+    if phases is not None:
+        phases.finish("special", cases=len(result.cases()))
     return {
         "status": "ok" if not report.get("errors") else "report_errors",
         "platform": actual_platform,
@@ -2322,24 +2406,28 @@ def _run_special_value_generation(constraints_path: Path, output_dir: Path,
 def _run_invalid_generation(constraints_path: Path, output_dir: Path,
                             platform: str | None, standard: str, *,
                             base_cases: Path | None = None,
-                            seed: int = 42) -> dict[str, Any]:
+                            seed: int = 42,
+                            phases: "_PhaseProgress | None" = None) -> dict[str, Any]:
     """产出 ``cases_invalid.json`` + ``invalid_plan.json`` 并跑独立校验器。"""
     from scripts.generate_invalid_cases import generate as generate_invalid
     from scripts.validate_atk_invalid import validate as validate_invalid
     from agent.generators.atk_coverage.invalid.report import render_markdown
 
+    if phases is not None:
+        phases.start("invalid")
     result, actual_platform = generate_invalid(
         constraints_path, platform=platform, standard=standard,
-        base_cases=str(base_cases) if base_cases else None, seed=seed)
+        base_cases=str(base_cases) if base_cases else None, seed=seed,
+        on_target=(phases.callback("invalid") if phases is not None else None))
     # 显式执行链路（execute_cases --cases-scope explicit）会在用例同目录找
     # constraints.json 生成 executor；独立入口的输出目录可能还没有快照。
     snapshot = output_dir / "constraints.json"
     if not snapshot.exists() and Path(constraints_path).is_file():
         shutil.copyfile(constraints_path, snapshot)
     cases_path = output_dir / "cases_invalid.json"
-    plan_path = output_dir / "invalid_plan.json"
-    report_path = output_dir / "atk_invalid_report.json"
-    report_md_path = output_dir / "atk_invalid_report.md"
+    plan_path = coverage_path(output_dir, "invalid_plan.json")
+    report_path = coverage_path(output_dir, "atk_invalid_report.json")
+    report_md_path = coverage_path(output_dir, "atk_invalid_report.md")
     _atomic_write_json(cases_path, result.cases)
     _atomic_write_json(plan_path, result.plan_dict())
     report = validate_invalid(
@@ -2356,6 +2444,8 @@ def _run_invalid_generation(constraints_path: Path, output_dir: Path,
         len(result.cases), result.counts(), cases_path,
         report.get("ok"), report.get("summary"),
     )
+    if phases is not None:
+        phases.finish("invalid", cases=len(result.cases))
     return {
         "status": "ok" if not report.get("errors") else "report_errors",
         "platform": actual_platform,
@@ -2388,15 +2478,16 @@ def _run_atk_coverage_validation(
     """生成后自动跑 ATK 用例覆盖规则 Validator（advisory，不阻断生成）。
 
     仅 --atk-coverage 启用时调用；GAP 摘要返回给调用方写入 generation_summary
-    的 atk_coverage 字段，报告落盘 cases.json 同目录 atk_coverage_report.json
-    （validator 默认行为）。校验失败时返回 {"error": ...}，不抛出（生成期 advisory；
-    阻断由 GATE 门禁负责）。
+    的 atk_coverage 字段，报告落盘 cases.json 同目录的
+    atk_coverage/generation/atk_coverage_report.json。校验失败时返回 {"error": ...}，
+    不抛出（生成期 advisory；阻断由 GATE 门禁负责）。
     """
     try:
         import subprocess
         import sys as _sys
 
-        report_path = cases_path.parent / "atk_coverage_report.json"
+        report_path = coverage_path(
+            cases_path.parent, "atk_coverage_report.json", GENERATION_SUBDIR)
         try:
             # 先删旧报告，避免校验器崩溃时读到上一轮
             report_path.unlink(missing_ok=True)

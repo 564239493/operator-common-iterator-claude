@@ -91,36 +91,162 @@ python scripts/execute_cases.py --mode mock --cases <cases.json> --output <execu
 
 ```text
 python scripts/execute_cases.py --generate --cases-scope explicit \
-  --cases <iter>/cases_special.json --output <iter>/execution_result_special_generate.json \
-  --artifact-dir <iter>/execution_logs_special --doc <run>/inputs/<doc>.md --operator <op>
+  --cases <iter>/cases_special.json --output <iter>/atk_coverage/execution/execution_result_special_generate.json \
+  --artifact-dir <iter>/atk_coverage/execution/execution_logs_special --doc <run>/inputs/<doc>.md --operator <op>
 python scripts/execute_cases.py --cases-scope explicit \
-  --cases <iter>/cases_special.json --output <iter>/execution_result_special.json \
-  --artifact-dir <iter>/execution_logs_special --doc <run>/inputs/<doc>.md --operator <op> --run-timeout 900
+  --cases <iter>/cases_special.json --output <iter>/atk_coverage/execution/execution_result_special.json \
+  --artifact-dir <iter>/atk_coverage/execution/execution_logs_special --doc <run>/inputs/<doc>.md --operator <op> --run-timeout <T>
 ```
 
+- `--run-timeout` 已接到 ATK 的 `RunRequest.atk_timeout`（仅 `--cases-scope explicit` 生效，默认 auto
+  路径不读它）：单批缺省 1800 秒；分批执行时 `<T>` 取批次计划里该批的 `timeout_seconds`。
 - `--generate` 与 real 用**不同的 `--output`**：过滤发生在 generate 的展开产物上，统计
   （`metadata_only_filter` / `special_rule_filter`）只随 generate 的结果文件返回；real 覆盖写会
   把它们冲掉。`--include-metadata-only` / `--exclude-special-rules` 要**传给 generate**（real 再传
-  不会把已被 generate 剔掉的用例找回来）。
+  不会把已被 generate 剔掉的用例找回来）。分批执行时这些过滤改成 `execute_case_batches.py plan`
+  的批次计划参数，generate 与 real 用同一份计划，不再分别传（见下文「多用例 / 大占用用例分批执行」）。
 - METADATA_ONLY（单用例字节超限）默认不随批；要一起跑才加 `--include-metadata-only`。
 - 大内存用例（如 `boundary_top.v2` 的 4～8 GB top）先白盒核对用例正确性，再执行其余规则时
   加 `--exclude-special-rules boundary_top.v2`（逗号分隔多个 rule_id；未知规则名报错）。
 - `cases_special.json` 为空（无 Tensor 输入算子）时跳过本批次。
-- 跑完把执行结果回写台账（真机运行失败的目标降级 `NOT_EXECUTABLE`）并复核三态：
+- 跑完把执行结果回写目标记录（真机运行失败的目标降级 `NOT_EXECUTABLE`）并复核三态：
 
 ```text
-python scripts/apply_special_value_execution.py --plan <iter>/special_value_plan.json \
-  --cases <iter>/cases_special.json --execution <iter>/execution_result_special.json
+python scripts/apply_special_value_execution.py --plan <iter>/atk_coverage/special_value_plan.json \
+  --cases <iter>/cases_special.json --execution <iter>/atk_coverage/execution/execution_result_special.json
 python scripts/validate_atk_special_value.py --constraints <constraints.json> \
-  --plan <iter>/special_value_plan.json --cases <iter>/cases_special.json \
-  --execution <iter>/execution_result_special.json
+  --plan <iter>/atk_coverage/special_value_plan.json --cases <iter>/cases_special.json \
+  --execution <iter>/atk_coverage/execution/execution_result_special.json
 ```
 
 - 特殊值执行失败不阻塞门禁（`flow_control.py` 只读 `execution_result.json`），但必须如实记录。
-- 校验器写 `atk_special_value_report.json` 与同名 `.md`（缺省 `<iter>/` 下，可 `--output` /
+- 校验器写 `atk_special_value_report.json` 与同名 `.md`（缺省 `<iter>/atk_coverage/` 下，可 `--output` /
   `--md-output` 改路径）：逐规则给 `PASS / GAP / NOT_APPLICABLE / UNREACHABLE` 状态、目标状态
   分布与缺口/豁免明细；控制台打印规则一览与 `summary` 计数。`--execution` 会把真机失败的
   `NOT_EXECUTABLE` 目标计入对应规则的 GAP。
+
+## 异常值批次（`<iter>/cases_invalid.json`，仅当 `run_state.atk_coverage == true` 且 `run_state.atk_case_types` 含 `invalid`）
+
+必须用显式模式，输出与日志和正常 / 特殊值隔离；`cases_invalid.json` 不存在或为空数组时跳过本批次：
+
+```text
+python scripts/execute_cases.py --generate --cases-scope explicit \
+  --cases <iter>/cases_invalid.json --output <iter>/atk_coverage/execution/execution_result_invalid_generate.json \
+  --artifact-dir <iter>/atk_coverage/execution/execution_logs_invalid --doc <run>/inputs/<doc>.md --operator <op>
+python scripts/execute_cases.py --cases-scope explicit \
+  --cases <iter>/cases_invalid.json --output <iter>/atk_coverage/execution/execution_result_invalid.json \
+  --artifact-dir <iter>/atk_coverage/execution/execution_logs_invalid --doc <run>/inputs/<doc>.md --operator <op> --run-timeout <T>
+python scripts/apply_invalid_execution.py --plan <iter>/atk_coverage/invalid_plan.json \
+  --cases <iter>/cases_invalid.json --execution <iter>/atk_coverage/execution/execution_result_invalid.json \
+  --output <iter>/atk_coverage/invalid_plan.executed.json
+```
+
+- 回写用 `--output` 写新目标记录 `<iter>/atk_coverage/invalid_plan.executed.json`，生成侧
+  `<iter>/atk_coverage/invalid_plan.json` 保持原样；
+  执行通过 / 失败 / 未执行与原报错记在目标记录 `execution_summary` 与各槽位 `execution` 块里。
+- `validate_atk_invalid.py` 没有 `--execution`；执行信息从回写后的目标记录读。生成侧仍用
+  `validate_atk_invalid.py` 校验 `<iter>/atk_coverage/invalid_plan.json`（报告 `<iter>/atk_coverage/atk_invalid_report.json`）。
+- **异常用例执行失败即成功**：失败原因（`failure_reason` / `failure_detail`）由人工核对，汇总报告
+  列出待人工核对清单；执行通过或无法判读的用例**记为异常，交人工核查**（汇总里 `anomaly=true`、
+  `review=记为异常，人工核查`），并算未通过。
+- 特殊值批次：正式交付时必须执行全部目标，不能屏蔽；临时测试用 `--exclude-special-rules` 或
+  metadata_only 屏蔽的目标也要如实记录未执行——汇总报告列出 `execution.not_green`
+  （如 `EXECUTION_NOT_RUN`）与未执行目标清单，不会算作通过。
+- 异常值执行失败不阻塞门禁、暂不进 DIAGNOSE（`flow_control.py` 只读 `execution_result.json`），
+  但必须如实记录。
+- 分批执行见下一节（`--class invalid`）；分批后回写与复核用合并后的
+  `<iter>/atk_coverage/execution/execution_result_invalid.json`。
+
+## 多用例 / 大占用用例分批执行（仅 `run_state.atk_coverage == true`）
+
+正常 / 特殊值 / 异常值三类用例各自用 `scripts/execute_case_batches.py`（显式模式）分批，
+批次目录 `<iter>/atk_coverage/execution/batches/<class>/`（`<class>` = `normal` / `special` / `invalid`），
+每批一个 `batch_NNN/` 目录，远端文件名带 `--remote-suffix _bNNN` 隔离；批次必须**串行**。
+
+1. 切批（三类各一次）：
+
+```text
+python scripts/execute_case_batches.py plan --iter-dir <iter> --class normal
+```
+
+- 默认参数：`max_cases=500`、`max_bytes=8 GiB`、`large_bytes=2 GiB`、`smoke_cases=3`、
+  `run_timeout=1800`、`large_run_timeout=3600`、`retry_on_timeout=1`；可用 `--max-cases` /
+  `--max-bytes` / `--large-bytes` / `--smoke-cases` / `--run-timeout` / `--large-run-timeout` /
+  `--retry-on-timeout` 覆盖，参数写进 `batch_plan.json`。
+- `metadata_only`（单用例字节超 32 GiB）缺省不进任何批、记入 `excluded.metadata_only`；要随批才加
+  `--include-metadata-only`。`--exclude-special-rules` / `--exclude-invalid-rules` 也在 plan 时
+  一次传入（记入 `excluded.special_rules` / `excluded.invalid_rules`），generate 与 real 用同一份计划。
+- 估算字节 > `large_bytes` 的用例一条一批（`kind=large`，超时用 `large_run_timeout`），排在普通批
+  之后；冒烟批取最前 `smoke_cases` 条普通用例先跑；不洗牌，保持源文件顺序。
+- 白盒核对后整批屏蔽：`--skip-batch <batch_id>`（可重复），该批记 `skipped`，不执行也不进合并结果。
+- 输出里的 `runnable_batches` 是非 skipped 的批次数；为 0（全部 skipped）时跳过 run 与 merge。
+- 重新 plan 时沿用上一版里用例完全相同且仍有效的 `done` / `skipped` 批次（`carried_over` 计数；
+  批次 `cases.json` 指纹对不上或结果不再判 done 的不沿用）；`--fresh` 不沿用。plan 之后用例文件
+  变了，`run` / `merge` 会拒绝（退出码 2），需重新 plan。
+
+2. 执行、查看进度与续跑：
+
+```text
+python scripts/execute_case_batches.py launch --iter-dir <iter> --class normal
+python scripts/execute_case_batches.py status --iter-dir <iter> --class normal
+python scripts/execute_case_batches.py watch --iter-dir <iter> --class normal --interval 60
+```
+
+- 批次执行可能远超前台上限：用 `launch` 把 `run` 作为**脱离会话**的子进程启动后立即返回
+  （输出落 `<iter>/atk_coverage/execution/batches/<class>/run_console.log`，进度落 `run_progress.json`），
+  再用 `status` / `watch` 查看；不要把 `run` 挂成长寿命后台任务。`watch` 写成一条裸命令前台
+  阻塞执行，超时原样重跑。短任务可直接前台 `run`。
+- `status` / `watch` 默认每个采样输出一行文本进度：
+
+  ```text
+  elapsed=512.3s | normal 247/1000 (25%) 19/76批 running b020(13条) 95s/1800s eta≈42m | special 0/182 (0%) 0/14批 pending | invalid 0/10 (0%) 0/10批 pending
+  ```
+
+  每段依次是：已完成用例 / 应执行用例（百分比）、已完成批 / 总批、状态、当前批次（条数、
+  已用时 / 超时）、按已完成批次估的剩余时间。状态取值：`running` 在跑、`pending` 没启动、
+  `done` 全部完成、`stopped` 停在某批（带批次号、状态和原因）、`ended` 进程已不在、
+  `crashed` 进程异常退出。
+  采样行原样转述给用户即可，不复述命令行、不贴 JSON、不写等待或超时的过程说明。
+  `--json` 输出完整字段（未完成批次列表、日志尾部、`exit_code`）。
+- 逐批 generate → `validate_artifacts.py executor` 自检 → real。完成判定同时满足：`status` 为
+  `success`/`failed`、报告记录数 == 本批上传条数、`engine_error` 为空。超时或记录数不符记
+  `incomplete` 并按 `retry_on_timeout` 重试（超时每次加倍）；SSH / 上传 / executor 自检 / 报告缺失等
+  硬故障记 `failed` 不重试。任一未完成即停、**不写合并结果**，流程停在 EXECUTE；再次运行 `run`
+  （或 `launch`）就是续跑，跳过 `done` 的批，只做 `pending` / `incomplete` / `failed`
+  （`running` 按 `pending` 重做）。没有 `--resume` 参数。
+  客户端超时后远端是否残留 atk 进程尚未真机确认，续跑前先人工确认。
+- 同一轮同一时刻只允许一个 `plan` / `run` / `merge`（锁 `<iter>/atk_coverage/execution/batches/.lock`，不分类别）；
+  被占用时退出码 2，等它结束再跑。迁移前建的旧计划留在 `<iter>/execution_batches/<class>/`，本类后续命令跟着
+  旧位置走，不搬历史目录。锁文件里只留当前持有者一条记录，命令结束时清空。
+- `run_progress.json` 记 `running` 但进程已不在时，下一个 `plan` / `run` / `merge` / `launch`
+  会补记 `crashed`；`status` / `watch` 不改文件，耗时按最后一次写入时间冻结。
+- 本地过期产物清理：每次 real 前清掉本批 `execution_logs/` 里上一次运行留下的旧 xlsx / atk.log /
+  PLOG 原始日志（只清本批本地产物，不动远端，也不动本轮新产物）；用例内容变了或合并前也会清掉
+  对应旧产物。合并时先清空合并 plog 的 `raw/`，只保留本轮各批的原始日志。
+- 多余产物清理：批次 done 后删掉本批 `execution_logs/result.json`（执行器留的同一次结果副本，
+  与本批 `execution_result.json` 重复）；合并成功后删掉被屏蔽批次在中断运行里留下的目录
+  （没有执行结果，重新启用该批次时会重新生成）。合并结果 `input_artifacts` 引用的每批
+  `cases.json` / `cases_executor.py` / `cases_expanded.json` / `constraints.json` 不动。
+
+3. 合并（全部非 skipped 批次 done 后）：
+
+```text
+python scripts/execute_case_batches.py merge --iter-dir <iter> --class normal
+```
+
+写 `<iter>/execution_result.json`（normal）/ `<iter>/atk_coverage/execution/execution_result_special.json`（special）/
+`<iter>/atk_coverage/execution/execution_result_invalid.json`（invalid）：`passed/failed/total` 求和、`records` 拼接、
+`task_report_data` 重算、PLOG 合并到 `<iter>/execution_logs/plog/`（normal）或
+`<iter>/atk_coverage/execution/execution_logs_*/plog/`（special / invalid；串接 `error_summary.log`、
+汇总 `manifest.json`、按批 `raw/batch_NNN/`）、新增 `batches` 字段；合并结果自动过
+`validate_artifacts.py execution`。未完成时不写目标文件。
+
+4. 三类后续：normal 直接作为最终 `execution_result.json`；special 用合并后的
+   `<iter>/atk_coverage/execution/execution_result_special.json` 执行 `apply_special_value_execution.py` 回写目标记录 +
+   `validate_atk_special_value.py --execution` 复核；invalid 用合并后的
+   `<iter>/atk_coverage/execution/execution_result_invalid.json` 执行 `apply_invalid_execution.py --output
+   <iter>/atk_coverage/invalid_plan.executed.json` 回写。
+   正常用例的 `cases.json` 规则校验读完整文件（不是批次文件），分批不改变规则口径。
 
 ## TTK 分支
 

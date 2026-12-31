@@ -6,12 +6,32 @@ description: 基于落盘证据将失败分类为 constraint_extraction、genera
 # 失败诊断规范
 
 按顺序读取当前提示词、原始文档、constraints.json、cases.json、存在时的
-cases_expanded.json、execution_result.json；当前 iteration 存在
+cases_expanded.json、execution_result.json（分批模式下展开文件按批存放在
+`atk_coverage/execution/batches/<class>/<batch_dir>/cases_expanded.json`；迁移前建的旧计划在
+`execution_batches/<class>/<batch_dir>/`）；当前 iteration 存在
 `relation_examples.json`（aclnn CHECK 阶段 Z3 正反例报告）时也必须读取。真实 TTK/ATK
 执行还必须读取
 `execution_result.plog.manifest`、`execution_result.plog.error_summary`，需要上下文时再读
 `plog.raw_dir` 中对应原始日志。先检查 engine_error，再检查生成用例是否违反已提取约束，
 最后检查约束是否遗漏或误解文档。
+
+**ATK 覆盖规则关联（仅 `run_state.atk_coverage == true`）**：当前 iteration 存在
+`<iter>/atk_coverage/atk_coverage_summary.json` / `<iter>/atk_coverage_case_rules.json` /
+`<iter>/atk_coverage/atk_special_value_report.json` / `<iter>/atk_coverage/invalid_plan.executed.json`
+时必须先读取，弄清每个失败用例承担着哪些覆盖规则目标：
+- 正常用例查 `atk_coverage_case_rules.json` 的 `cases[case_id]`（用例 → 规则 id）与 `rules` 反查；
+  特殊值 / 异常值查各目标记录的 `rule_id` / `target_id` / `case_id` 对应。
+- 索引只登记计划阶段按槽位分配取值的规则（文件 `scope` 字段列出口径）；其余规则按整批用例或
+  求解后校验判定，不在索引里。`cases[case_id]` 为空或缺某条规则，不等于该用例不承担它，
+  判定以规则校验报告的结果为准（门禁后是 `<iter>/atk_coverage/atk_coverage_gate_report.json`；只有
+  生成期报告时是 `<iter>/atk_coverage/generation/atk_coverage_report.json`）。
+- 汇总里的 `batches.batches` 只列未完成批次（完整清单在
+  `atk_coverage/execution/batches/<class>/batch_plan.json`）；
+  异常类 `human_review.failed_reasons[].failure_reason` 只留首行，完整原文在
+  `<iter>/atk_coverage/invalid_plan.executed.json`。
+- 在 finding 的说明里写明受影响规则；禁止只凭失败现象提出删除或收窄某条约束，而不检查它是否
+  是某条覆盖规则目标的唯一来源（导致该规则原来 PASS 变 GAP / UNREACHABLE）。
+- 特殊值、异常值的执行失败暂不进 DIAGNOSE，只作为背景如实记录。
 
 PLOG 分析规则：
 
@@ -87,7 +107,8 @@ constraint_extraction/补充表达错误，不得归为生成器忽略约束。�
 - 带 `length` 的输入允许 `range_values` 为标量，语义是每个元素共用该取值规格。
   不得仅凭 `range_values` 是标量就判定 generator_bug，也不得建议在
   `ListVar.resolve_model()` 中按 `length`/`seq_len` 复制为列表。
-- 必须对照同一 case 在 `cases.json` 与 `cases_expanded.json` 中的表示，并结合
+- 必须对照同一 case 在 `cases.json` 与 `cases_expanded.json`（分批模式取失败用例所在批次的
+  `atk_coverage/execution/batches/<class>/<batch_dir>/cases_expanded.json`）中的表示，并结合
   异常栈确认实际失败参数。紧凑表示已正确展开时，应继续查找真实根因；展开逻辑
   本身错误时归为 executor_bug。
 

@@ -40,10 +40,11 @@ description: 对单轮 constraints、constraint_check、cases、execution 和 an
 `generation_summary.json.atk_coverage`。必须对**带执行结果的最终 cases** 运行：
 
 ```text
-python scripts/validate_atk_coverage.py --cases <iter>/cases.json --constraints <iter>/constraints.json --execution <iter>/execution_result.json --output <iter>/atk_coverage_gate_report.json --n <run_state.case_count> --strict
+python scripts/validate_atk_coverage.py --cases <iter>/cases.json --constraints <iter>/constraints.json --execution <iter>/execution_result.json --output <iter>/atk_coverage/atk_coverage_gate_report.json --n <run_state.case_count> --strict
 ```
 
-（生成期的 `atk_coverage_report.json` 不能替代这份 GATE 报告；规则 1 以有效用例数终判。）
+（生成期的 `<iter>/atk_coverage/generation/atk_coverage_report.json` 不能替代这份 GATE 报告；规则 1 以有效用例数终判。
+门禁报告写出后，脚本会把它删掉。）
 
 **2026-12-24 用户决定：覆盖规则不达标不阻断流程。** 用例生成后必须能继续执行，不达标靠
 后面的执行修复来完善，所以本项的任何结果都**不写 `blocking_issues`**：
@@ -58,6 +59,20 @@ python scripts/validate_atk_coverage.py --cases <iter>/cases.json --constraints 
 - `--n`（`run_state.case_count`）小于规范目标 200 时在摘要记 `n_below_spec: true` 并提示。
 - `--strict` 只影响退出码；模式由本检查决定不拦。
 
+**汇总与总结论（仅 `run_state.atk_coverage == true` 且 `test_framework == atk`）**：完成上面的
+覆盖规则检查后（此时执行结果已在），运行：
+
+```text
+python scripts/atk_coverage_summary.py --iter-dir <iter> [--prev-iter-dir <run>/iter_<上一轮补零三位>]
+```
+
+汇总三类（正常 / 特殊值 / 异常值）报告状态计数、GAP / 豁免明细、执行统计与总结论
+（通过 / 未通过 / 未完成），写 `<iter>/atk_coverage/atk_coverage_summary.json` 与 `atk_coverage_summary.md`。
+把 `overall.conclusion`、三类结论与待人工核对清单（异常类执行通过 / 无法判读用例**记为异常、待人工核查**、
+执行失败原因含 `failure_detail` 摘要；特殊值 `execution.not_green` 与未执行目标清单如实记录，
+未执行目标不会算通过）写入 `checks[].atk_coverage_summary` 及其 `warnings`；**同样不写入 `blocking_issues`**。
+总结论只写报告，不改 `flow_control.py` 状态迁移。未带 `--atk-coverage` 时跳过本项。
+
 real 模式额外追加 executor 门禁：对 `iter_dir/cases_executor.py` 运行
 `python scripts/validate_artifacts.py executor <iter>/cases_executor.py`，命中
 `_dummy_output` / `# [FALLBACK]` / `# TODO: CPU_GOLDEN` 任一标记或语法错误 →
@@ -65,6 +80,12 @@ real 模式额外追加 executor 门禁：对 `iter_dir/cases_executor.py` 运�
 不含这些标记；dummy 残留说明生成模板回归或产物被手工破坏，real 上传的会是假参考，
 passed/failed 无业务语义，必须阻断。另注意 mock 化后精度比对本身无业务语义
 （NPU 结果对比的是 mock zeros），passed/failed 反映的是执行成败而非精度。
+
+分批模式（`run_state.atk_coverage == true` 且 `<iter>/atk_coverage/execution/batches/<class>/batch_plan.json`
+存在；迁移前建的旧计划在 `<iter>/execution_batches/<class>/batch_plan.json`）没有迭代目录级
+`cases_executor.py`：改为对计划里每个非 skipped 批次的
+`<批次目录>/<dir>/cases_executor.py` 运行同一校验，任一命中标记、语法错误
+或文件不存在都使 `blocking_issues` 非空。
 
 用 **write 工具**将完整 JSON 一次写入 `<iter-dir>/quality_gate.json`，
 写完 read 回读确认 JSON 完整可解析；

@@ -455,16 +455,19 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
      可被会话生命周期（中断/重启/上下文压缩，无 60 分钟上限）杀死；唯一长寿命进程是脱离的
      `generate_cases.py`，`scripts/probe_breakaway.py` 已证其在 launcher 退出后存活到完成。
      当 case-generator 报告"生成在脱离会话的进程里跑（pid=…）"时，主协调器**接管等待**：
-       1. 优先启动一个 `Monitor`，其 command 必须是无 shell 包装的单条绝对路径命令：
-          `<venv-python-absolute> <repo-absolute>/scripts/generation_progress.py watch --output-dir <iter-absolute> --interval 60`。
-          `watch` 立即采样、每约 60 秒输出一行 JSON，并在 `complete`/`failed` 时自动退出；Monitor
-          中断不影响已经脱离会话的生成子进程。不能使用 Monitor 时，才每 ~60 秒**前台**运行一次同样
-          使用绝对路径的 `generation_progress.py status --output-dir <iter-absolute>`。
-          **Monitor command 禁止包含**变量赋值/展开、`cd`、管道、命令替换、shell
-          `while`/`case`/`sleep`/`grep`/`head`/`ps`；这些结构会触发非业务安全审批询问。
-       2. **每次 `watch`/`status` 采样返回后必须向用户报告** `per_platform` 各平台 `done`/`total`/`elapsed`/
-          `pid_alive`（`done` 递增、`pid_alive=true` 即活跃）——输出这四项是**强制**，**不得**用"平台名
-          看起来不对"之类的旁支判断替换进度数字。这样用户每 ~60 秒看到一次进度，而不是长时间空白。
+        1. 优先启动一个 `Monitor`，其 command 必须是无 shell 包装的单条绝对路径命令：
+           `<venv-python-absolute> <repo-absolute>/scripts/generation_progress.py watch --output-dir <iter-absolute> --interval 60`。
+           `watch` 立即采样、每约 60 秒默认输出一行 compact 文本进度（`--json` 保留机器格式），
+           并在 `complete`/`failed` 时自动退出；Monitor
+           中断不影响已经脱离会话的生成子进程。不能使用 Monitor 时，才每 ~60 秒**前台**运行一次同样
+           使用绝对路径的 `generation_progress.py status --output-dir <iter-absolute>`。
+           **Monitor command 禁止包含**变量赋值/展开、`cd`、管道、命令替换、shell
+           `while`/`case`/`sleep`/`grep`/`head`/`ps`；这些结构会触发非业务安全审批询问。
+        2. **每次 `watch`/`status` 采样返回后，只把进度行原样转述给用户**（该行含
+           `elapsed`/`state`/`pid`/`pid_alive`；running 时各平台 `done/requested`
+           （ATK coverage 生成时为三类用例进度与预计剩余时间），complete 时三类计数；
+           `done` 递增、`pid_alive=true` 即活跃）。**不要**复述执行的命令行、贴 JSON 原文或写等待/超时的过程说明；
+           超时就直接重新发起同一条命令。不得用"平台名看起来不对"之类的旁支判断替换进度数字。
        2a. **轮询回合排他（强制，防进度丢失）**：`state=running` 期间，主协调器每回合的**唯一**动作
           是——跑一次 `status` → 报告进度 → 决定下一回合。**禁止**在轮询回合发起探查性
           `read`/`grep`/源码或平台选择调查/记忆回溯/长思考；任何旁支疑虑推迟到 `state=complete`/`failed`
@@ -484,9 +487,10 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
           或 kill 重启——平台是否选对只在 `state=complete` 后、`generation_summary.json.selected_platform`
           与预期执行平台（场景单选设备，或 `servers.json` 首个可执行平台）不符时才处理（EXECUTE 前的事）。
        4. `state=complete`（`generation_summary.json` 已产出）后跑
-          `python scripts/validate_artifacts.py cases <cases 路径>`，通过后运行
-          `python scripts/flow_control.py advance --run-dir <run-dir>` 进入 EXECUTE；
-          `state=failed` 读 `status` JSON 的 `error` 字段（已有界摘录）报告 `generator_bug`，不自行解析日志。
+           `python scripts/validate_artifacts.py cases <cases 路径>`，通过后运行
+           `python scripts/flow_control.py advance --run-dir <run-dir>` 进入 EXECUTE；
+           `state=failed` 读 `status` 默认文本 `|` 后的错误首行；需要完整的有界摘录（≤20 行）时
+           用 `status --json` 的 `error` 字段，据此报告 `generator_bug`，不自行解析日志。
        4a. **FA 融合算子用例体检（仅 TTK + dim_axes，EXECUTE 前）**：`validate_artifacts.py cases` 通过后、
            `flow_control.py advance` 之前，运行
            `python scripts/fa_case_review.py --run-dir <run-dir>`（**ATK/dim_axes 未启用时该脚本
@@ -504,13 +508,15 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
            - 全部完成后 `flow_control.py advance` 才会放行（`decide_GENERATE` 已内置
              `fa_case_review` 门禁：FA 算子缺 decision/apply_result 时 HOLD）。
            - 判读结论**不合理**（`reasonable=false`）时整条 finding 按 skip 处理，不改 dim_axes/用例。
-           `state=failed` 读 `status` JSON 的 `error` 字段（已有界摘录）报告 `generator_bug`，不自行解析日志。
-       4b. **ATK 覆盖规则体检（生成完成后自动执行一次）**：`state=complete` 且
+       4b. **ATK 覆盖规则体检与汇总（生成完成后自动执行一次）**：`state=complete` 且
           `validate_artifacts.py cases` 通过后，若 `run_state.atk_coverage == true` 且
           `run_state.test_framework == atk`：加载 `atk-coverage-check` 技能并执行
-          `python scripts/atk_coverage_md_report.py --cases <iter>/cases.json`
-          → 生成 `<iter>/atk_coverage_report.md`（同目录），并把控制台输出的检查概要
-          （各状态计数 + GAP 规则与 gap_detail + md 路径）转述给用户。
+          `python scripts/atk_coverage_summary.py --iter-dir <iter>`（`current_iteration > 1`
+          时追加 `--prev-iter-dir <run>/iter_<上一轮补零三位>`，用于输出「与上一轮相比」）。
+          生成 `<iter>/atk_coverage/atk_coverage_summary.json` + `atk_coverage_summary.md`，汇总三类（正常 /
+          特殊值 / 异常值）各自报告的状态计数、GAP 明细、豁免明细、执行统计与总结论；把控制台
+          输出的总结论、三类计数、GAP 明细和两个报告路径转述给用户（某类报告缺失记「缺报告」，
+          不抛错）。
           这是生成后的覆盖检查，**不是门禁**：GAP 如实记录、不阻断 advance；
           GATE 阶段的检查由 validate-run 的「ATK 覆盖规则 v2 检查」负责，只记 warnings、不阻断。
           未开启 atk_coverage 时跳过本步。
@@ -544,9 +550,19 @@ Optional 参数必须产出 `param is None`；**仅提取所选设备/所选场�
        持久化到 `run_state.ttk_plugin`，然后重试真实执行（`execute_cases.py` 会自动
        读取该字段；也可显式追加 `--plugin <路径>`）。不得自行猜测路径。
        未检测到前置参数时不要主动追加 `--plugin`。
+     - **ATK 覆盖三类执行（仅 `run_state.atk_coverage == true`）**：三类用例按
+       `execute-cases` 技能分别用 `scripts/execute_case_batches.py plan/launch/status/merge`
+       （`--class normal|special|invalid`，仅当 `run_state.atk_case_types` 含该类）分批执行，
+       异常值批次由 `apply_invalid_execution.py --output <iter>/atk_coverage/invalid_plan.executed.json` 回写；
+       未完成/硬故障时停在 EXECUTE，再次 `run` / `launch` 即续跑（没有 `--resume`），
+       不写合并结果，不进入 advance。
    - 执行完成后运行 `python scripts/flow_control.py advance --run-dir <run-dir>`
      （裁决 EXECUTE → GATE），随后再委派 `quality-reviewer`；gate 产出后由第 7 步的
-     `advance` 决定去向。
+     `advance` 决定去向。若 `run_state.atk_coverage == true` 且 `test_framework == atk`，
+     在 `quality_gate.json` 产出后、第 7 步 `advance` 之前再运行一次
+     `python scripts/atk_coverage_summary.py --iter-dir <iter>`（`current_iteration > 1`
+     时带 `--prev-iter-dir`）：此时三类执行结果已在，重算的总结论写进汇总报告并转述给用户
+     （只写报告，不改 `flow_control.py` 状态迁移）。
    - `quality-reviewer`
 7. 若基础产物可读、至少生成一条用例且执行器已完成运行，运行
    `python scripts/flow_control.py advance --run-dir <run-dir>`（推进器按 `quality_gate.json`

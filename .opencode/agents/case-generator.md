@@ -36,8 +36,8 @@ permission:
 3. 最终消息里报告：**`<iter>` 路径**、cases 路径、`test_framework`、count、platforms、生成子进程 `pid`，
    并明确告知主协调器："生成在脱离会话的进程里跑（pid=…）；主协调器用 bash 工具**前台阻塞**执行单条
    无 shell 包装的绝对路径命令 `<python> <repo>/scripts/generation_progress.py watch
-   --output-dir <iter> --interval 60`（给足 timeout），读取逐行 JSON；`complete` 后校验 cases，
-   `failed` 读取 `error`。禁止在命令里拼变量、管道或 `while`/`grep`/`sleep` 循环；超时未出
+   --output-dir <iter> --interval 60`（给足 timeout），读取逐行进度；
+   `complete` 后校验 cases，`failed` 读 `|` 后的错误首行（完整摘录用 `status --json` 的 `error` 字段）。禁止在命令里拼变量、管道或 `while`/`grep`/`sleep` 循环；超时未出
    事件就原样重跑同一条命令，不轮询、不 kill。"
 4. **然后结束本轮**。不等待、不轮询 stdout 或 `generation_progress.json`——
    等待与校验全由主协调器做。脱离会话的 `generate_cases.py` 子进程不随本 Agent 退出而死。
